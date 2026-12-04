@@ -609,7 +609,35 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
 
 /// How long a texture must go unused before it gives way to windows
 /// ([`textures_yield_for`]).
-const YIELD_IDLE_MS: u64 = 60_000;
+pub(crate) const YIELD_IDLE_MS: u64 = 60_000;
+/// A texture block (64 MiB) with more than this in use is left alone by the
+/// yield while the pool has [`YIELD_HOLES_ENOUGH`] free ([`yield_order`]).
+pub(crate) const YIELD_FULL_BLOCK: u64 = 48 << 20;
+pub(crate) const YIELD_HOLES_ENOUGH: u64 = 512 << 20;
+
+/// Which idle textures give way first ([`textures_yield_for`]): each
+/// candidate is its last use, its address and the bytes in use of its
+/// texture block (`None`: not in a block, its memory goes back at once).
+///
+/// Oldest first, as before, let go 59.8 GB of copies in 91 min on
+/// 2026-12-03 (`rockstche-20261203-233307`) and the card never came under
+/// the line: the pieces went out of blocks that stayed in use, so no block
+/// came back, the pool held 1.4-3.4 GB free inside its blocks, and the
+/// windows went to the PC's memory (4-5 GB) all the same. So: those out of
+/// any block first, then those of the emptiest blocks, which come back
+/// whole; of one block, the oldest first. While the pool has
+/// [`YIELD_HOLES_ENOUGH`] free, none of a block more than
+/// [`YIELD_FULL_BLOCK`] full goes (a hole there gives the card nothing back);
+/// with less, they go last, and their holes take the next textures instead
+/// of a new block. Returns the addresses in order, and how many were spared.
+pub(crate) fn yield_order(mut candidates: Vec<(u64, usize, Option<u64>)>, pool_free: u64) -> (Vec<usize>, usize) {
+    let roomy = pool_free >= YIELD_HOLES_ENOUGH;
+    let before = candidates.len();
+    candidates.retain(|&(_, _, block)| !(roomy && block.is_some_and(|used| used > YIELD_FULL_BLOCK)));
+    let spared = before - candidates.len();
+    candidates.sort_unstable_by_key(|&(used_at, at, block)| (block.unwrap_or(0), used_at, at));
+    (candidates.into_iter().map(|(_, at, _)| at).collect(), spared)
+}
 /// The most texture bytes let go for windows per sweep (one a second).
 const YIELD_STEP: u64 = 256 << 20;
 
@@ -680,6 +708,27 @@ mod tests {
         // Already letting go sooner: unchanged.
         assert_eq!(textures_yield_for(budget, 13_780 * MB, 88, (3_000, 900 * MB)), (3_000, 900 * MB));
         assert_eq!(textures_yield_for(0, 13_780 * MB, 88, kept), kept);
+    }
+
+    #[test]
+    fn idle_textures_yield_from_the_emptiest_blocks_and_spare_full_ones_while_the_pool_has_room() {
+        const MB: u64 = 1 << 20;
+        // (last use, address, bytes in use of its block)
+        let candidates = vec![
+            (10, 0xa, Some(60 * MB)), // oldest, but in a full block
+            (20, 0xb, Some(8 * MB)),
+            (30, 0xc, None), // out of any block: its memory goes back at once
+            (15, 0xd, Some(8 * MB)),
+            (5, 0xe, Some(30 * MB)),
+        ];
+        // The pool has room: the full block's texture stays.
+        let (order, spared) = yield_order(candidates.clone(), 1024 * MB);
+        assert_eq!(order, vec![0xc, 0xd, 0xb, 0xe]);
+        assert_eq!(spared, 1);
+        // Little room: it goes too, last.
+        let (order, spared) = yield_order(candidates, 100 * MB);
+        assert_eq!(order, vec![0xc, 0xd, 0xb, 0xe, 0xa]);
+        assert_eq!(spared, 0);
     }
 
     #[test]

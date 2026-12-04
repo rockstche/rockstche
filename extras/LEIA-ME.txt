@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.0.1 para Windows (04/12/2026)
+﻿ROCKSTCHE 1.1.0 para Windows (04/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -10,6 +10,10 @@ COMO USAR
 
 Na primeira partida, cada lugar novo ainda pode dar pequenas travadas enquanto os shaders são montados.
 Eles ficam guardados, e da segunda vez em diante fica mais liso.
+
+PERFIS DE SAVE
+Na tela inicial, em "Perfil de save", escolha qual save o jogo usa (com o jogo fechado).
+"Novo perfil" cria um save vazio com o nome que você digitar. O primeiro perfil, "Principal", é o save que você já tinha.
 
 REQUISITOS
 - Windows 11, placa com DirectX 12 (Shader Model 6.6) e driver de vídeo atualizado.

@@ -31,6 +31,9 @@ constexpr int GraphicsHint = 110;
 constexpr int HomeHint = 111;
 constexpr int ImportSaveButton = 112;
 constexpr int TitleField = 113;
+constexpr int SaveProfileLabel = 114;
+constexpr int SaveProfileCombo = 115;
+constexpr int NewProfileButton = 116;
 constexpr int GraphicsLabelFirst = 220;
 constexpr UINT_PTR PreloadTimer = 1;
 HANDLE preloadProcess = nullptr;
@@ -623,7 +626,7 @@ void Launch(HWND window, bool preload)
 
 void ShowGraphics(HWND window, bool show)
 {
-    for (int id : {SettingsButton, PlayButton, PreloadButton, HomeHint}) {
+    for (int id : {SettingsButton, PlayButton, PreloadButton, HomeHint, SaveProfileLabel, SaveProfileCombo, NewProfileButton}) {
         ShowWindow(GetDlgItem(window, id), show ? SW_HIDE : SW_SHOW);
     }
     for (int id : {GraphicsTitle, GraphicsHint, BackButton, ImportSaveButton, PathLabel, PathField, BrowseButton}) {
@@ -882,7 +885,256 @@ void DrawButton(const DRAWITEMSTRUCT& item)
 bool IsButton(int id)
 {
     return id == PlayButton || id == SettingsButton || id == PreloadButton || id == BackButton ||
-           id == ImportSaveButton || id == BrowseButton;
+           id == ImportSaveButton || id == BrowseButton || id == NewProfileButton;
+}
+
+// ---------------------------------------------------------------------------
+// Perfis de save: each profile has a whole `saves` folder of its own (the
+// game's autosave too), so two players never write over each other. The
+// profile in use lies where the engine reads it (`data\7952987A\saves`); the
+// others wait in `data\7952987A\perfis\<name>\saves`. Changing profile moves
+// the folders (renames on one disk: nothing is copied, nothing is lost); the
+// one in use is named in `save-profile.txt`.
+constexpr wchar_t DefaultProfile[] = L"Principal";
+
+std::filesystem::path TitleFolder() { return ProfileFolder() / L"data" / TitleId; }
+std::filesystem::path ProfilesFolder() { return TitleFolder() / L"perfis"; }
+
+std::wstring ActiveProfile()
+{
+    std::ifstream input(ProfileFolder() / L"save-profile.txt", std::ios::binary);
+    std::string saved;
+    if (std::getline(input, saved)) {
+        if (!saved.empty() && saved.back() == '\r') saved.pop_back();
+        if (!saved.empty()) return std::filesystem::u8path(saved).wstring();
+    }
+    return DefaultProfile;
+}
+
+void SetActiveProfile(const std::wstring& name)
+{
+    const auto profile = ProfileFolder();
+    std::filesystem::create_directories(profile);
+    wchar_t temporary[MAX_PATH]{};
+    if (!GetTempFileNameW(profile.c_str(), L"prf", 0, temporary)) {
+        throw std::runtime_error("temporary profile name unavailable");
+    }
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    output << std::filesystem::path(name).u8string();
+    output.close();
+    if (!output || !MoveFileExW(temporary, (profile / L"save-profile.txt").c_str(),
+                               MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temporary);
+        throw std::runtime_error("profile name save failed");
+    }
+}
+
+// The profile in use first, then the others by name.
+std::vector<std::wstring> SaveProfiles()
+{
+    const auto active = ActiveProfile();
+    std::vector<std::wstring> others;
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator(ProfilesFolder(), error)) {
+        const auto name = entry.path().filename().wstring();
+        if (entry.is_directory(error) && _wcsicmp(name.c_str(), active.c_str()) != 0) {
+            others.push_back(name);
+        }
+    }
+    std::sort(others.begin(), others.end(), [](const std::wstring& a, const std::wstring& b) {
+        return _wcsicmp(a.c_str(), b.c_str()) < 0;
+    });
+    others.insert(others.begin(), active);
+    return others;
+}
+
+bool ValidProfileName(const std::wstring& name)
+{
+    if (name.empty() || name.size() > 24 || name.front() == L' ' || name.back() == L' ') return false;
+    for (const wchar_t c : name) {
+        if (!(iswalnum(c) || c == L' ' || c == L'-' || c == L'_')) return false;
+    }
+    return true;
+}
+
+void FillProfiles(HWND window)
+{
+    HWND combo = GetDlgItem(window, SaveProfileCombo);
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    for (const auto& name : SaveProfiles()) {
+        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
+    }
+    SendMessageW(combo, CB_SETCURSEL, 0, 0);
+}
+
+// Puts `to`'s saves where the engine reads them and the ones in use in their
+// own profile's folder. Nothing changes if any step fails.
+bool SwitchProfile(HWND window, const std::wstring& to)
+{
+    if (VictoryIsRunning()) {
+        MessageBoxW(window, L"Feche o jogo antes de trocar o perfil de save.", L"ROCKSTCHE", MB_OK | MB_ICONINFORMATION);
+        return false;
+    }
+    const auto from = ActiveProfile();
+    if (_wcsicmp(from.c_str(), to.c_str()) == 0) return true;
+    const auto saves = TitleFolder() / L"saves";
+    const auto parkedFolder = ProfilesFolder() / from;
+    const auto parked = parkedFolder / L"saves";
+    const auto incoming = ProfilesFolder() / to / L"saves";
+    std::error_code error;
+    std::filesystem::create_directories(parkedFolder, error);
+    if (!error && std::filesystem::exists(parked, error)) {
+        // (Not expected: an older copy is kept aside, never written over.)
+        SYSTEMTIME t{};
+        GetLocalTime(&t);
+        wchar_t stamp[48]{};
+        swprintf_s(stamp, L"saves-antigo-%04u%02u%02u-%02u%02u%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+        std::filesystem::rename(parked, parkedFolder / stamp, error);
+    }
+    const bool hadSave = !error && std::filesystem::exists(saves, error);
+    if (!error && hadSave) {
+        std::filesystem::rename(saves, parked, error);
+    }
+    if (error) {
+        MessageBoxW(window, L"Não consegui guardar o save do perfil atual (a pasta está em uso?). Nada foi alterado.",
+                    L"ROCKSTCHE", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    if (std::filesystem::exists(incoming, error)) {
+        std::filesystem::rename(incoming, saves, error);
+        if (error) {
+            std::error_code ignored;
+            if (hadSave) std::filesystem::rename(parked, saves, ignored);
+            MessageBoxW(window, L"Não consegui trocar o save. O perfil anterior continua em uso.",
+                        L"ROCKSTCHE", MB_OK | MB_ICONERROR);
+            return false;
+        }
+    }
+    try {
+        SetActiveProfile(to);
+    } catch (const std::exception&) {
+        std::error_code ignored;
+        std::filesystem::rename(saves, incoming, ignored);
+        if (hadSave) std::filesystem::rename(parked, saves, ignored);
+        MessageBoxW(window, L"Não consegui gravar a troca de perfil. O perfil anterior continua em uso.",
+                    L"ROCKSTCHE", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    return true;
+}
+
+// A small window asking for the new profile's name; empty if cancelled.
+struct AskState { std::wstring text; bool done = false; bool ok = false; };
+AskState* asking = nullptr;
+constexpr int AskEdit = 301;
+
+LRESULT CALLBACK AskProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    switch (message) {
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL) {
+            if (asking) {
+                asking->ok = LOWORD(wParam) == IDOK;
+                wchar_t text[64]{};
+                GetDlgItemTextW(window, AskEdit, text, ARRAYSIZE(text));
+                asking->text = text;
+                asking->done = true;
+            }
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        if (asking) asking->done = true;
+        return 0;
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = reinterpret_cast<HDC>(wParam);
+        SetTextColor(dc, Foreground);
+        SetBkColor(dc, Background);
+        return reinterpret_cast<LRESULT>(backgroundBrush);
+    }
+    case WM_DRAWITEM: {
+        const auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+        if (item.CtlType != ODT_BUTTON) break;
+        DrawButton(item);
+        return TRUE;
+    }
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+std::wstring AskProfileName(HWND owner)
+{
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSW ask{};
+        ask.hInstance = GetModuleHandleW(nullptr);
+        ask.lpfnWndProc = AskProc;
+        ask.lpszClassName = L"RockstcheAskWindow";
+        ask.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        ask.hbrBackground = backgroundBrush;
+        registered = RegisterClassW(&ask) != 0;
+    }
+    RECT box{};
+    GetWindowRect(owner, &box);
+    constexpr int width = 400, height = 190;
+    HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME, L"RockstcheAskWindow", L"Novo perfil de save",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        (box.left + box.right - width) / 2, (box.top + box.bottom - height) / 2, width, height,
+        owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!window) return {};
+    const BOOL dark = TRUE;
+    DwmSetWindowAttribute(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
+    const COLORREF caption = Background;
+    DwmSetWindowAttribute(window, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof caption);
+    AddControl(window, L"STATIC", L"Nome do perfil (por exemplo, o nome de quem joga):", 0, 20, 16, 360, 20);
+    HWND edit = AddControl(window, L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 20, 42, 345, 28, AskEdit);
+    SendMessageW(edit, EM_LIMITTEXT, 24, 0);
+    AddControl(window, L"BUTTON", L"Criar", WS_TABSTOP | BS_OWNERDRAW, 20, 88, 165, 42, IDOK);
+    AddControl(window, L"BUTTON", L"Cancelar", WS_TABSTOP | BS_OWNERDRAW, 200, 88, 165, 42, IDCANCEL);
+    AskState state;
+    asking = &state;
+    EnableWindow(owner, FALSE);
+    ShowWindow(window, SW_SHOW);
+    SetFocus(edit);
+    MSG message{};
+    while (!state.done && GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(window, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    asking = nullptr;
+    EnableWindow(owner, TRUE);
+    DestroyWindow(window);
+    SetForegroundWindow(owner);
+    if (message.message == WM_QUIT) PostQuitMessage(static_cast<int>(message.wParam));
+    return state.ok ? state.text : std::wstring{};
+}
+
+void NewProfile(HWND window)
+{
+    std::wstring name = AskProfileName(window);
+    while (!name.empty() && name.back() == L' ') name.pop_back();
+    while (!name.empty() && name.front() == L' ') name.erase(name.begin());
+    if (name.empty()) return;
+    if (!ValidProfileName(name)) {
+        MessageBoxW(window, L"Use só letras, números, espaço, - ou _ (até 24).", L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    for (const auto& existing : SaveProfiles()) {
+        if (_wcsicmp(existing.c_str(), name.c_str()) == 0) {
+            MessageBoxW(window, L"Já existe um perfil com esse nome.", L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
+            return;
+        }
+    }
+    std::filesystem::create_directories(ProfilesFolder() / name);
+    if (MessageBoxW(window, (L"Perfil \"" + name + L"\" criado, sem save (o jogo começa do início).\n\n"
+                             L"Usar esse perfil agora?\nPara pôr um save nele, use depois Configurações → Importar save.").c_str(),
+                    L"ROCKSTCHE", MB_YESNO | MB_ICONQUESTION) == IDYES &&
+        SwitchProfile(window, name)) {
+        SetDlgItemTextW(window, StatusField, (L"Perfil de save: " + name + L".").c_str());
+    }
+    FillProfiles(window);
 }
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -944,6 +1196,12 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         AddControl(window, L"STATIC", L"F1 no jogo abre as configurações. F3 mostra os FPS.",
                    0, 30, 366, 414, 36, HomeHint);
         AddControl(window, L"STATIC", L"", 0, 30, 470, 414, 38, StatusField);
+        AddControl(window, L"STATIC", L"Perfil de save", 0, 30, 124, 270, 20, SaveProfileLabel);
+        AddControl(window, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                   30, 151, 270, 240, SaveProfileCombo);
+        AddControl(window, L"BUTTON", L"Novo perfil", WS_TABSTOP | BS_OWNERDRAW,
+                   306, 146, 138, 37, NewProfileButton);
+        try { FillProfiles(window); } catch (const std::exception&) {}
         ShowGraphics(window, false);
         SetTimer(window, HoverTimer, 40, nullptr);
         return 0;
@@ -1029,6 +1287,23 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             SetPropW(reinterpret_cast<HWND>(lParam), L"Changed", reinterpret_cast<HANDLE>(1));
             return 0;
         }
+        if (HIWORD(wParam) == CBN_SELCHANGE && LOWORD(wParam) == SaveProfileCombo) {
+            try {
+                wchar_t name[64]{};
+                HWND combo = reinterpret_cast<HWND>(lParam);
+                const auto selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+                if (selected > 0 && SendMessageW(combo, CB_GETLBTEXTLEN, selected, 0) < ARRAYSIZE(name)) {
+                    SendMessageW(combo, CB_GETLBTEXT, selected, reinterpret_cast<LPARAM>(name));
+                    if (SwitchProfile(window, name)) {
+                        SetDlgItemTextW(window, StatusField, (std::wstring(L"Perfil de save: ") + name + L". Já pode abrir o jogo.").c_str());
+                    }
+                }
+                FillProfiles(window);
+            } catch (const std::exception&) {
+                MessageBoxW(window, L"Não foi possível trocar o perfil de save.", L"ROCKSTCHE", MB_OK | MB_ICONERROR);
+            }
+            return 0;
+        }
         if (HIWORD(wParam) != BN_CLICKED) {
             break;
         }
@@ -1041,6 +1316,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 Launch(window, true);
             } else if (LOWORD(wParam) == ImportSaveButton) {
                 ImportSave(window);
+            } else if (LOWORD(wParam) == NewProfileButton) {
+                NewProfile(window);
             } else if (LOWORD(wParam) == SettingsButton || LOWORD(wParam) == BackButton) {
                 ShowGraphics(window, LOWORD(wParam) == SettingsButton);
             }

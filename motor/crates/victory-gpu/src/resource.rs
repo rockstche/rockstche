@@ -2334,6 +2334,31 @@ pub(crate) fn let_go_idle() {
         }
         PRESSURE_FROM.store(if pressure_scanned == PRESSURE_SWEEP_WINDOW { last_at + 1 } else { 0 }, Relaxed);
         by_age.sort_unstable();
+        // Giving way to the windows (`residency::textures_yield`): those of
+        // the emptiest texture blocks first, so that whole blocks come back
+        // to the card; none of a full block while the pool has room
+        // (`residency::yield_order`). The oldest `YIELD_LOOKED` of them.
+        const YIELD_LOOKED: usize = 8192;
+        if idle_ms == crate::residency::YIELD_IDLE_MS && !by_age.is_empty() {
+            by_age.truncate(YIELD_LOOKED);
+            let mut of: std::collections::HashMap<usize, Option<u64>> = std::collections::HashMap::with_capacity(by_age.len());
+            let mut keyed = Vec::with_capacity(by_age.len());
+            for &(used, at) in &by_age {
+                // SAFETY: as below.
+                let r = unsafe { &*(at as *const Resource) };
+                let texture = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                    .map(|(host, _)| windows::core::Interface::as_raw(&host.texture) as usize);
+                if let Some(texture) = texture {
+                    of.insert(texture, None);
+                    keyed.push((used, at, texture));
+                }
+            }
+            crate::pool::block_use(&mut of);
+            let candidates = keyed.into_iter().map(|(used, at, texture)| (used, at, of.get(&texture).copied().flatten())).collect();
+            let (order, spared) = crate::residency::yield_order(candidates, crate::pool::texture_room());
+            YIELD_SPARED.fetch_add(spared as u64, Relaxed);
+            by_age = order.into_iter().map(|at| (0, at)).collect();
+        }
     }
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
@@ -2509,8 +2534,9 @@ pub(crate) fn let_go_idle() {
         let said = YIELDED[2].load(Relaxed);
         if now >= said + 15_000 && YIELDED[2].compare_exchange(said, now, Relaxed, Relaxed).is_ok() {
             tracing::info!(
-                "textures yield to windows: {n} copies not used for a minute let go since the start ({} MB), {went} in this sweep",
-                b >> 20
+                "textures yield to windows: {n} copies not used for a minute let go since the start ({} MB), {went} in this sweep; {} spared in full blocks since the start",
+                b >> 20,
+                YIELD_SPARED.load(Relaxed)
             );
         }
     }
@@ -2524,6 +2550,11 @@ pub(crate) fn let_go_idle() {
         });
     }
 }
+
+/// Since the start: idle textures the yield left in full blocks
+/// ([`crate::residency::yield_order`]).
+#[cfg(windows)]
+static YIELD_SPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
 /// longest one's.

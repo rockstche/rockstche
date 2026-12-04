@@ -856,6 +856,24 @@ pub(crate) fn texture_room() -> u64 {
     lock(&TEXTURES).reusable_bytes(now())
 }
 
+/// The bytes in use of the block of each of `textures` (host textures'
+/// pointers) placed in one; those in none stay `None`
+/// ([`crate::residency::yield_order`]).
+pub(crate) fn block_use(textures: &mut std::collections::HashMap<usize, Option<u64>>) {
+    if textures.is_empty() {
+        return;
+    }
+    let pool = lock(&TEXTURES);
+    for block in pool.blocks.iter().flatten() {
+        let used = BLOCK - block.free_bytes;
+        for texture in &block.textures {
+            if let Some(slot) = textures.get_mut(texture) {
+                *slot = Some(used);
+            }
+        }
+    }
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 /// Texture blocks and the bytes their pieces hold (resting ones too), for
 /// the card census.

@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.0.1** (04/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.1.0** (04/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -65,6 +65,8 @@ O launcher tem duas telas: a **tela inicial** e a tela de **Configurações**.
 |---|---|
 | **Abrir jogo** | Abre o jogo com a pasta e as configurações escolhidas. O launcher some enquanto você joga e volta quando o jogo fecha. |
 | **Configurações** | Vai para a tela de configurações: pasta do jogo, gráficos e importar save. |
+| **Perfil de save** | Escolhe qual save o jogo vai usar (veja "Perfis de save" abaixo). |
+| **Novo perfil** | Cria um perfil de save novo, vazio, e passa a usar ele. |
 | **Pré-carregar shaders** | Monta os shaders antes de jogar, numa janela de comandos onde dá para acompanhar o progresso. Faça isso **antes da primeira partida** e depois de trocar de versão. Quando termina, aparece "Pré-carregamento concluído". |
 
 Dentro do jogo: **F1** abre as configurações do motor e **F3** mostra o painel de FPS e memória.
@@ -91,6 +93,16 @@ Serve para continuar no ROCKSTCHE um jogo salvo em outro launcher ou port.
 
 Se algo der errado na cópia, o save anterior é mantido como estava. Para voltar a um backup, importe a pasta `saves-backup-...` do mesmo jeito.
 
+### Perfis de save
+
+Dá para ter vários saves (por exemplo, um para cada pessoa da casa) e trocar entre eles sem importar nada.
+
+1. **Feche o jogo** (o launcher não deixa trocar com o jogo aberto).
+2. Na tela inicial, em **Perfil de save**, escolha o perfil. A troca é na hora.
+3. Para criar um perfil, clique em **Novo perfil** e digite o nome (até 24 letras ou números). Ele começa vazio: o jogo começa do zero, ou você usa **Importar save** com esse perfil escolhido.
+
+O primeiro perfil se chama **Principal** e é o save que você já tinha. O save do perfil escolhido fica em `data\7952987A\saves`. Os outros ficam guardados em `data\7952987A\perfis\<nome>\saves` e voltam para o lugar quando você os escolhe.
+
 ### Configurações de gráfico
 
 Cada opção começa em **Manter perfil**, que deixa como está (o que você escolheu antes, no launcher ou no F1 do jogo). A mudança vale na próxima vez que você clicar em **Abrir jogo**.
@@ -116,6 +128,8 @@ Tudo fica em `%LOCALAPPDATA%\ScarlettPC` (cole isso na barra de endereços do Ex
 | O quê | Onde |
 |---|---|
 | Saves | `data\7952987A\saves` |
+| Saves dos outros perfis | `data\7952987A\perfis\<nome>\saves` |
+| Perfil de save escolhido | `save-profile.txt` |
 | Backups de save (do Importar save) | `data\7952987A\saves-backup-<data>-<hora>` |
 | Pasta do jogo escolhida | `game-folder.txt` |
 | Configurações de gráfico | `scarlett-pc-settings.txt` |
@@ -174,7 +188,8 @@ cargo build --release --locked -p victory
 - **Ritmo de quadros:** menos travadas na montagem de shaders e no envio de trabalho para a placa.
 - **Texturas:** pool de memória de vídeo com blocos separados por tamanho, para reduzir buracos e o crescimento do pool.
 - **Memória:** cópias de memória do jogo que ficam paradas saem da placa e da RAM. As que o jogo usa muito ficam na placa quando há espaço.
-- **Launcher próprio,** em português, com pré-carregamento de shaders e pausa de programas em segundo plano.
+- **Texturas paradas (1.1.0):** quando a placa enche, o motor solta primeiro as texturas dos blocos mais vazios e deixa em paz os blocos cheios. Antes ele soltava e recarregava as mesmas texturas sem parar: num teste de 43 minutos, a troca caiu de ~40 GB para ~5 GB, e a parte da placa guardada na RAM do PC caiu cerca de 25%.
+- **Launcher próprio,** em português, com pré-carregamento de shaders, perfis de save e pausa de programas em segundo plano.
 
 O trabalho em andamento é reduzir o uso de RAM, para rodar bem em PCs de 16 GB.
 
@@ -185,6 +200,7 @@ O trabalho em andamento é reduzir o uso de RAM, para rodar bem em PCs de 16 GB.
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.1.0** (04/12/2026): Menos memória: quando a placa enche, o motor solta primeiro as texturas dos blocos mais vazios e para de soltar e recarregar as mesmas texturas sem parar (num teste de 43 min, a troca caiu de ~40 GB para ~5 GB e a parte da placa guardada na RAM do PC caiu cerca de 25%). Launcher com perfis de save: vários saves e troca na tela inicial, sem importar nada. Ainda em teste em partidas longas; a 1.0.1 continua disponível nas releases.
 - **1.0.1** (04/12/2026): Launcher com visual novo: título e marca nas cores do ROCKSTCHE, botões com efeito ao passar o mouse, barra de título escura e ícone próprio.
 - **1.0.0** (04/12/2026): primeira versão pública.
 
