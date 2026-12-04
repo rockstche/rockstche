@@ -42,20 +42,88 @@ O motor é derivado do projeto **VIctory** (camada de compatibilidade de Xbox Se
 
 ---
 
-## Como usar
+## Instalação (primeira vez)
 
-1. Baixe o zip da última versão em [Releases](../../releases) e extraia a pasta `ROCKSTCHE` inteira num SSD.
-2. Dê dois cliques em `aplicar-ajustes.cmd` (só na primeira vez). Ele liga os ajustes que reduzem as travadas. Para desfazer, use `remover-ajustes.cmd`.
-3. Abra `ROCKSTCHE.exe`, entre em **Configurações** e clique em **Escolher pasta**. Escolha a pasta da sua instalação, a que tem `game_scarlett_master.exe`.
-4. Antes da primeira partida, aperte **Pré-carregar shaders** e espere terminar (alguns minutos).
-5. Clique em **Voltar** e em **Abrir jogo**. A pasta escolhida fica lembrada.
+1. Baixe o zip da última versão em [Releases](../../releases).
+2. Extraia a pasta `ROCKSTCHE` inteira num SSD. `ROCKSTCHE.exe`, `ROCKSTCHE-motor.exe` e as pastas `fidelityfx` precisam ficar juntos.
+3. Dê dois cliques em `aplicar-ajustes.cmd` (só na primeira vez). Ele liga, só para o seu usuário do Windows, os ajustes que reduzem as travadas. Para desfazer, use `remover-ajustes.cmd`.
+4. Abra o `ROCKSTCHE.exe`. O Windows pode avisar que o editor é desconhecido: clique em "Mais informações" e depois em "Executar assim mesmo".
+
+---
+
+## Como usar o launcher
+
+O launcher tem duas telas: a **tela inicial** e a tela de **Configurações**.
+
+### Tela inicial
+
+| Botão | O que faz |
+|---|---|
+| **Abrir jogo** | Abre o jogo com a pasta e as configurações escolhidas. O launcher some enquanto você joga e volta quando o jogo fecha. |
+| **Configurações** | Vai para a tela de configurações: pasta do jogo, gráficos e importar save. |
+| **Pré-carregar shaders** | Monta os shaders antes de jogar, numa janela de comandos onde dá para acompanhar o progresso. Faça isso **antes da primeira partida** e depois de trocar de versão. Quando termina, aparece "Pré-carregamento concluído". |
+
+Dentro do jogo: **F1** abre as configurações do motor e **F3** mostra o painel de FPS e memória.
+
+### Escolher a pasta do jogo (carregar o jogo no launcher)
+
+1. Na tela inicial, clique em **Configurações**.
+2. Em **Pasta do jogo**, clique em **Escolher pasta**.
+3. Escolha a pasta da sua instalação, a que tem o arquivo `game_scarlett_master.exe`.
+4. Aparece "Pasta do jogo salva.". A pasta fica lembrada para as próximas vezes.
+5. Clique em **Voltar** e depois em **Abrir jogo**.
+
+Se a pasta do ROCKSTCHE estiver dentro da pasta do jogo, ao lado do `game_scarlett_master.exe`, o launcher já acha o jogo sozinho.
+
+### Importar save de outro launcher
+
+Serve para continuar no ROCKSTCHE um jogo salvo em outro launcher ou port.
+
+1. **Feche o jogo** (o launcher não deixa importar com o jogo aberto).
+2. Na tela inicial, clique em **Configurações** e depois em **Importar save**.
+3. Escolha a pasta **`saves`** do outro launcher. Pode ser também a pasta de cima: o launcher procura até alguns níveis abaixo as pastas do save, que se chamam `Player~...`, `SARC...~...` e `SettingsProfileSettings~...`. Se houver mais de um save, ele usa o da pasta `saves` mais recente.
+4. Confirme. Antes de copiar, o launcher guarda o save atual do ROCKSTCHE como backup, numa pasta `saves-backup-<data>-<hora>` ao lado dele.
+5. Aparece "Save importado. Já pode abrir o jogo.".
+
+Se algo der errado na cópia, o save anterior é mantido como estava. Para voltar a um backup, importe a pasta `saves-backup-...` do mesmo jeito.
+
+### Configurações de gráfico
+
+Cada opção começa em **Manter perfil**, que deixa como está (o que você escolheu antes, no launcher ou no F1 do jogo). A mudança vale na próxima vez que você clicar em **Abrir jogo**.
+
+| Opção | Escolhas |
+|---|---|
+| **Renderização** | Nativo AA (1440p) · Qualidade (1080p → 1440p) · Equilíbrio (960p → 1440p) · Desempenho (720p → 1440p) · 1080p nativo (sem upscale) · FSR (720p → 1080p) |
+| **Geração de quadros** | FSR 3 FG (2×) · FSR 4 FG (só RX 9000) · Desligada |
+| **Limite de FPS na tela** | 30 · 40 · 50 · 60 FPS |
+| **Painel F3 ao abrir** | Ligado · Desligado |
+| **Janela** | Tela cheia sem borda · Janela |
+
+A geração de quadros é escolhida à parte. Nas opções em 1080p ela fica desligada se você não escolher.
+
+### Modo espera (automático)
+
+Enquanto o jogo está aberto, o launcher baixa a prioridade e libera a memória de programas em segundo plano: navegadores (Chrome, Edge, Firefox, Opera, Brave, Vivaldi), Steam, Epic, OneDrive, Teams, WhatsApp, Telegram, Discord e Spotify. **Nada é fechado.** Quando o jogo fecha, tudo volta ao normal. O Windows, o Explorer e o antivírus nunca são mexidos.
+
+### Onde ficam os arquivos
+
+Tudo fica em `%LOCALAPPDATA%\ScarlettPC` (cole isso na barra de endereços do Explorer):
+
+| O quê | Onde |
+|---|---|
+| Saves | `data\7952987A\saves` |
+| Backups de save (do Importar save) | `data\7952987A\saves-backup-<data>-<hora>` |
+| Pasta do jogo escolhida | `game-folder.txt` |
+| Configurações de gráfico | `scarlett-pc-settings.txt` |
+| Registros (logs) do motor e do modo espera | `logs` |
 
 Os controles de teclado e mouse estão em [extras/GUIA-TECLADO-E-MOUSE.txt](extras/GUIA-TECLADO-E-MOUSE.txt).
 
 ### Dicas
 
-- Feche navegadores e outros programas pesados antes de jogar. O launcher já pausa alguns sozinho.
+- Feche os programas pesados que não estão na lista do modo espera antes de jogar.
 - Em partidas longas, se o jogo começar a ficar mais lento, salve, feche e abra de novo.
+- Se der algum problema, os registros em `%LOCALAPPDATA%\ScarlettPC\logs` ajudam a descobrir o motivo.
 
 ---
 
