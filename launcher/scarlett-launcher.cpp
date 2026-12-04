@@ -7,6 +7,8 @@
 #include <wrl/client.h>
 
 #include <gdiplus.h>
+#include <dwmapi.h>
+#pragma comment(lib, "dwmapi.lib")
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -28,6 +30,7 @@ constexpr int GraphicsTitle = 109;
 constexpr int GraphicsHint = 110;
 constexpr int HomeHint = 111;
 constexpr int ImportSaveButton = 112;
+constexpr int TitleField = 113;
 constexpr int GraphicsLabelFirst = 220;
 constexpr UINT_PTR PreloadTimer = 1;
 HANDLE preloadProcess = nullptr;
@@ -38,6 +41,9 @@ HBRUSH backgroundBrush = nullptr;
 HFONT titleFont = nullptr;
 HFONT buttonFont = nullptr;
 std::unique_ptr<Gdiplus::Image> artwork;
+// The button under the mouse (0: none), looked at by `HoverTimer`.
+int hoveredButton = 0;
+constexpr UINT_PTR HoverTimer = 2;
 
 struct Choice { const wchar_t* label; const char* value; };
 struct GraphicSetting { const wchar_t* label; const char* key; Choice options[7]; };
@@ -630,51 +636,260 @@ void ShowGraphics(HWND window, bool show)
     SetFocus(GetDlgItem(window, show ? BrowseButton : SettingsButton));
 }
 
+// The ROCKSTCHE colours (as extras/banner.svg): red, orange, amber.
+void SetBrandColours(Gdiplus::LinearGradientBrush& brush)
+{
+    const Gdiplus::Color colours[] = {Gdiplus::Color(237, 28, 36), Gdiplus::Color(255, 106, 61), Gdiplus::Color(255, 179, 71)};
+    const Gdiplus::REAL places[] = {0.0f, 0.5f, 1.0f};
+    brush.SetInterpolationColors(colours, places, 3);
+}
+
+// `text` from (x, y), letter by letter `spacing` apart, in the brand gradient;
+// returns where it ends.
+float DrawBrandText(Gdiplus::Graphics& canvas, const wchar_t* text, float x, float y, float size, float spacing)
+{
+    Gdiplus::FontFamily black(L"Segoe UI Black");
+    Gdiplus::FontFamily plain(L"Segoe UI");
+    const bool hasBlack = black.GetLastStatus() == Gdiplus::Ok;
+    Gdiplus::Font font(hasBlack ? &black : &plain, size, hasBlack ? Gdiplus::FontStyleItalic : Gdiplus::FontStyleBoldItalic, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat format(Gdiplus::StringFormat::GenericTypographic());
+    float width = 0;
+    std::vector<float> widths;
+    for (const wchar_t* c = text; *c; ++c) {
+        Gdiplus::RectF box;
+        canvas.MeasureString(c, 1, &font, Gdiplus::PointF(0, 0), &format, &box);
+        widths.push_back(box.Width);
+        width += box.Width + (c[1] ? spacing : 0);
+    }
+    // (Past the last letter's slant too: the gradient would start over there.)
+    Gdiplus::LinearGradientBrush brush(Gdiplus::PointF(x, 0), Gdiplus::PointF(x + width + size * 0.3f, 0), Gdiplus::Color(237, 28, 36), Gdiplus::Color(255, 179, 71));
+    SetBrandColours(brush);
+    brush.SetWrapMode(Gdiplus::WrapModeTileFlipX);
+    float at = x;
+    for (size_t i = 0; text[i]; ++i) {
+        canvas.DrawString(&text[i], 1, &font, Gdiplus::PointF(at, y), &format, &brush);
+        at += widths[i] + spacing;
+    }
+    return x + width;
+}
+
+// The title, as the banner: heavy italic letters in the brand gradient and a bar under them.
+void DrawTitle(const DRAWITEMSTRUCT& item)
+{
+    FillRect(item.hDC, &item.rcItem, backgroundBrush);
+    Gdiplus::Graphics canvas(item.hDC);
+    canvas.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    canvas.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+    const float x = static_cast<float>(item.rcItem.left) + 2;
+    const float end = DrawBrandText(canvas, L"ROCKSTCHE", x, static_cast<float>(item.rcItem.top), 52.0f, 3.0f);
+    Gdiplus::LinearGradientBrush bar(Gdiplus::PointF(x, 0), Gdiplus::PointF(end, 0), Gdiplus::Color(237, 28, 36), Gdiplus::Color(255, 179, 71));
+    SetBrandColours(bar);
+    const float top = static_cast<float>(item.rcItem.top) + 70;
+    Gdiplus::GraphicsPath shape;
+    shape.AddArc(x, top, 6.0f, 6.0f, 90, 180);
+    shape.AddArc(end - 6.0f, top, 6.0f, 6.0f, 270, 180);
+    shape.CloseFigure();
+    canvas.FillPath(&bar, &shape);
+}
+
+void RoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float d)
+{
+    path.AddArc(x, y, d, d, 180, 90);
+    path.AddArc(x + w - d, y, d, d, 270, 90);
+    path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+    path.AddArc(x, y + h - d, d, d, 90, 90);
+    path.CloseFigure();
+}
+
+// The ROCKSTCHE mark (as rockstche-marca.ico): a dark card with the R, on a soft shadow.
+void DrawMark(Gdiplus::Graphics& canvas, float x, float y, float s)
+{
+    const float r = s * 0.36f;
+    for (int i = 4; i >= 1; --i) {
+        Gdiplus::GraphicsPath shadow;
+        const float grow = static_cast<float>(i) * 4.0f;
+        RoundedRect(shadow, x - grow + 6, y - grow + 12, s + grow * 2, s + grow * 2, r + grow * 2);
+        Gdiplus::SolidBrush dark(Gdiplus::Color(static_cast<BYTE>(34 - i * 6), 0, 0, 0));
+        canvas.FillPath(&dark, &shadow);
+    }
+    Gdiplus::GraphicsPath card;
+    RoundedRect(card, x, y, s, s, r);
+    Gdiplus::LinearGradientBrush back(Gdiplus::PointF(x, y), Gdiplus::PointF(x + s, y + s), Gdiplus::Color(13, 17, 23), Gdiplus::Color(27, 36, 48));
+    canvas.FillPath(&back, &card);
+    Gdiplus::LinearGradientBrush rim(Gdiplus::PointF(x, y), Gdiplus::PointF(x + s, y + s), Gdiplus::Color(150, 255, 106, 61), Gdiplus::Color(30, 255, 179, 71));
+    Gdiplus::Pen edge(&rim, 1.5f);
+    canvas.DrawPath(&edge, &card);
+    Gdiplus::FontFamily black(L"Segoe UI Black");
+    Gdiplus::FontFamily plain(L"Segoe UI");
+    const bool hasBlack = black.GetLastStatus() == Gdiplus::Ok;
+    Gdiplus::Font font(hasBlack ? &black : &plain, s * 0.62f, hasBlack ? Gdiplus::FontStyleItalic : Gdiplus::FontStyleBoldItalic, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat centre;
+    centre.SetAlignment(Gdiplus::StringAlignmentCenter);
+    centre.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    Gdiplus::LinearGradientBrush letter(Gdiplus::PointF(x, y), Gdiplus::PointF(x + s, y), Gdiplus::Color(237, 28, 36), Gdiplus::Color(255, 179, 71));
+    SetBrandColours(letter);
+    canvas.DrawString(L"R", 1, &font, Gdiplus::RectF(x, y - s * 0.04f, s, s), &centre, &letter);
+    canvas.FillRectangle(&letter, x + s * 0.22f, y + s * 0.80f, s * 0.56f, s * 0.05f);
+}
+
+// Beside the buttons: the artwork if there is one (rockstche-avatar.png), or
+// the mark on an orange glow with speed streaks, and the line of the banner.
+void DrawPanel(HDC target, int left, int top, int width, int height)
+{
+    HDC dc = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, width, height);
+    const auto previous = SelectObject(dc, bitmap);
+    RECT all{0, 0, width, height};
+    FillRect(dc, &all, backgroundBrush);
+    {
+        Gdiplus::Graphics canvas(dc);
+        canvas.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        canvas.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        canvas.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        if (artwork && artwork->GetLastStatus() == Gdiplus::Ok) {
+            canvas.DrawImage(artwork.get(), Gdiplus::Rect(0, 0, width, height));
+        } else {
+            const float w = static_cast<float>(width);
+            const float size = 250.0f, markX = (w - size) / 2, markY = 52.0f;
+            Gdiplus::GraphicsPath glowShape;
+            glowShape.AddEllipse(w / 2 - 205, markY + size / 2 - 175, 410.0f, 350.0f);
+            Gdiplus::PathGradientBrush glow(&glowShape);
+            glow.SetCenterColor(Gdiplus::Color(78, 255, 96, 48));
+            Gdiplus::Color edge(0, 255, 96, 48);
+            int count = 1;
+            glow.SetSurroundColors(&edge, &count);
+            canvas.FillPath(&glow, &glowShape);
+            // Streaks, slanted like the letters, trailing off to the left.
+            const float streaks[][3] = {{78, 150, 0.55f}, {104, 105, 0.35f}, {196, 170, 0.6f}, {232, 120, 0.4f}, {258, 85, 0.3f}};
+            for (const auto& s : streaks) {
+                const float y = markY + s[0], length = s[1];
+                const float right = markX + 14;
+                Gdiplus::LinearGradientBrush streak(Gdiplus::PointF(right - length, 0), Gdiplus::PointF(right, 0),
+                    Gdiplus::Color(0, 255, 106, 61), Gdiplus::Color(static_cast<BYTE>(255 * s[2]), 255, 140, 66));
+                Gdiplus::GraphicsPath bar;
+                RoundedRect(bar, right - length, y, length, 5.0f, 5.0f);
+                canvas.FillPath(&streak, &bar);
+            }
+            DrawMark(canvas, markX, markY, size);
+            Gdiplus::FontFamily plain(L"Segoe UI");
+            Gdiplus::Font note(&plain, 15.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::StringFormat centre;
+            centre.SetAlignment(Gdiplus::StringAlignmentCenter);
+            Gdiplus::SolidBrush grey(Gdiplus::Color(150, 167, 182));
+            canvas.DrawString(L"motor e launcher · otimizado para AMD Radeon", -1, &note,
+                              Gdiplus::RectF(0, markY + size + 40, w, 24), &centre, &grey);
+        }
+    }
+    BitBlt(target, left, top, width, height, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, previous);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+
+// A thin bar in the brand gradient along the window's bottom edge.
+void DrawBottomLine(HDC dc, const RECT& client)
+{
+    Gdiplus::Graphics canvas(dc);
+    const float w = static_cast<float>(client.right);
+    Gdiplus::LinearGradientBrush line(Gdiplus::PointF(0, 0), Gdiplus::PointF(w, 0), Gdiplus::Color(237, 28, 36), Gdiplus::Color(255, 179, 71));
+    SetBrandColours(line);
+    canvas.FillRectangle(&line, 0.0f, static_cast<float>(client.bottom) - 3, w, 3.0f);
+}
+
+Gdiplus::Color Mix(Gdiplus::Color a, Gdiplus::Color b, float t)
+{
+    auto m = [t](BYTE x, BYTE y) { return static_cast<BYTE>(x + (y - x) * t); };
+    return Gdiplus::Color(m(a.GetA(), b.GetA()), m(a.GetR(), b.GetR()), m(a.GetG(), b.GetG()), m(a.GetB(), b.GetB()));
+}
+
+// Buttons: "Abrir jogo" in the brand gradient, the others dark with a gradient
+// rim; lighter under the mouse ([`hoveredButton`]), darker while pressed.
 void DrawButton(const DRAWITEMSTRUCT& item)
 {
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;
     const bool primary = item.CtlID == PlayButton;
-    const COLORREF fill = disabled ? RGB(53, 81, 92) : pressed ? RGB(102, 181, 215) :
-        primary ? RGB(151, 222, 252) : RGB(123, 199, 232);
-    FillRect(item.hDC, &item.rcItem, backgroundBrush);
+    const bool hover = !disabled && !pressed && hoveredButton == static_cast<int>(item.CtlID);
+    const int width = item.rcItem.right - item.rcItem.left;
+    const int height = item.rcItem.bottom - item.rcItem.top;
+    HDC dc = CreateCompatibleDC(item.hDC);
+    HBITMAP bitmap = CreateCompatibleBitmap(item.hDC, width, height);
+    const auto previous = SelectObject(dc, bitmap);
+    RECT all{0, 0, width, height};
+    FillRect(dc, &all, backgroundBrush);
     {
-        Gdiplus::Graphics canvas(item.hDC);
+        Gdiplus::Graphics canvas(dc);
         canvas.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        const int x = item.rcItem.left + 1;
-        const int y = item.rcItem.top + 1;
-        const int w = item.rcItem.right - x - 1;
-        const int h = item.rcItem.bottom - y - 1;
-        constexpr int diameter = 20;
+        const float x = 1.5f, y = 1.5f, w = static_cast<float>(width) - 3, h = static_cast<float>(height) - 3;
         Gdiplus::GraphicsPath shape;
-        shape.AddArc(x, y, diameter, diameter, 180, 90);
-        shape.AddArc(x + w - diameter, y, diameter, diameter, 270, 90);
-        shape.AddArc(x + w - diameter, y + h - diameter, diameter, diameter, 0, 90);
-        shape.AddArc(x, y + h - diameter, diameter, diameter, 90, 90);
-        shape.CloseFigure();
-        Gdiplus::SolidBrush brush(Gdiplus::Color(GetRValue(fill), GetGValue(fill), GetBValue(fill)));
-        canvas.FillPath(&brush, &shape);
-        if (item.itemState & ODS_FOCUS) {
-            Gdiplus::Pen focus(Gdiplus::Color(232, 248, 255), 2.0f);
-            canvas.DrawPath(&focus, &shape);
+        RoundedRect(shape, x, y, w, h, 18.0f);
+        const Gdiplus::Color white(255, 255, 255), black(0, 0, 0);
+        if (disabled) {
+            Gdiplus::SolidBrush grey(Gdiplus::Color(38, 50, 60));
+            canvas.FillPath(&grey, &shape);
+        } else if (primary) {
+            const float light = hover ? 0.18f : 0.0f, dark = pressed ? 0.22f : 0.0f;
+            const Gdiplus::Color colours[] = {
+                Mix(Mix(Gdiplus::Color(237, 28, 36), white, light), black, dark),
+                Mix(Mix(Gdiplus::Color(255, 106, 61), white, light), black, dark),
+                Mix(Mix(Gdiplus::Color(255, 179, 71), white, light), black, dark)};
+            const Gdiplus::REAL places[] = {0.0f, 0.5f, 1.0f};
+            Gdiplus::LinearGradientBrush fill(Gdiplus::PointF(x, 0), Gdiplus::PointF(x + w, 0), colours[0], colours[2]);
+            fill.SetInterpolationColors(colours, places, 3);
+            canvas.FillPath(&fill, &shape);
+            // A gloss on the upper half.
+            Gdiplus::GraphicsPath gloss;
+            RoundedRect(gloss, x + 2, y + 2, w - 4, h / 2 - 1, 14.0f);
+            Gdiplus::LinearGradientBrush shine(Gdiplus::PointF(0, y), Gdiplus::PointF(0, y + h / 2 + 2),
+                Gdiplus::Color(pressed ? 20 : 70, 255, 255, 255), Gdiplus::Color(0, 255, 255, 255));
+            shine.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+            canvas.FillPath(&shine, &gloss);
+        } else {
+            const Gdiplus::Color top = pressed ? Gdiplus::Color(14, 20, 28) : hover ? Gdiplus::Color(44, 58, 74) : Gdiplus::Color(28, 39, 52);
+            const Gdiplus::Color bottom = pressed ? Gdiplus::Color(20, 28, 38) : hover ? Gdiplus::Color(28, 38, 50) : Gdiplus::Color(18, 26, 35);
+            Gdiplus::LinearGradientBrush fill(Gdiplus::PointF(0, y), Gdiplus::PointF(0, y + h), top, bottom);
+            canvas.FillPath(&fill, &shape);
+        }
+        if (!disabled && !primary) {
+            Gdiplus::LinearGradientBrush rim(Gdiplus::PointF(x, 0), Gdiplus::PointF(x + w, 0), Gdiplus::Color(237, 28, 36), Gdiplus::Color(255, 179, 71));
+            SetBrandColours(rim);
+            Gdiplus::Pen edge(&rim, hover ? 2.2f : 1.4f);
+            canvas.DrawPath(&edge, &shape);
+        }
+        if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT)) {
+            Gdiplus::GraphicsPath inner;
+            RoundedRect(inner, x + 3, y + 3, w - 6, h - 6, 14.0f);
+            Gdiplus::Pen focus(Gdiplus::Color(110, 255, 255, 255), 1.0f);
+            focus.SetDashStyle(Gdiplus::DashStyleDot);
+            canvas.DrawPath(&focus, &inner);
         }
     }
-
     wchar_t label[128]{};
     GetWindowTextW(item.hwndItem, label, ARRAYSIZE(label));
-    const auto previousFont = SelectObject(item.hDC, buttonFont);
-    SetBkMode(item.hDC, TRANSPARENT);
-    SetTextColor(item.hDC, disabled ? Foreground : Background);
-    RECT rect = item.rcItem;
-    DrawTextW(item.hDC, label, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(item.hDC, previousFont);
+    const auto previousFont = SelectObject(dc, buttonFont);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, disabled ? RGB(110, 128, 140) : primary || hover ? RGB(255, 255, 255) : Foreground);
+    RECT text = all;
+    if (pressed) OffsetRect(&text, 0, 1);
+    DrawTextW(dc, label, -1, &text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, previousFont);
+    BitBlt(item.hDC, item.rcItem.left, item.rcItem.top, width, height, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, previous);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
 }
+
+bool IsButton(int id)
+{
+    return id == PlayButton || id == SettingsButton || id == PreloadButton || id == BackButton ||
+           id == ImportSaveButton || id == BrowseButton;
+}
+
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 {
     switch (message) {
     case WM_CREATE: {
-        HWND title = AddControl(window, L"STATIC", L"ROCKSTCHE", 0, 28, 24, 390, 55);
-        SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(titleFont), TRUE);
+        AddControl(window, L"STATIC", L"ROCKSTCHE", SS_OWNERDRAW, 28, 18, 420, 78, TitleField);
         std::filesystem::path folder;
         try { folder = LoadGameFolder(); } catch (const std::exception&) {}
         AddControl(window, L"STATIC", L"Pasta do jogo", 0, 30, 124, 410, 20, PathLabel);
@@ -730,16 +945,22 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                    0, 30, 366, 414, 36, HomeHint);
         AddControl(window, L"STATIC", L"", 0, 30, 470, 414, 38, StatusField);
         ShowGraphics(window, false);
+        SetTimer(window, HoverTimer, 40, nullptr);
         return 0;
     }
+    case WM_SETCURSOR:
+        if (IsButton(GetDlgCtrlID(reinterpret_cast<HWND>(wParam))) && IsWindowEnabled(reinterpret_cast<HWND>(wParam))) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
     case WM_PAINT: {
         PAINTSTRUCT paint{};
         HDC dc = BeginPaint(window, &paint);
-        if (artwork && artwork->GetLastStatus() == Gdiplus::Ok) {
-            Gdiplus::Graphics canvas(dc);
-            canvas.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-            canvas.DrawImage(artwork.get(), Gdiplus::Rect(466, 48, 412, 412));
-        }
+        DrawPanel(dc, 466, 48, 412, 412);
+        RECT client{};
+        GetClientRect(window, &client);
+        DrawBottomLine(dc, client);
         EndPaint(window, &paint);
         return 0;
     }
@@ -751,11 +972,32 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
     case WM_DRAWITEM: {
         const auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+        if (item.CtlType == ODT_STATIC && item.CtlID == TitleField) {
+            DrawTitle(item);
+            return TRUE;
+        }
         if (item.CtlType != ODT_BUTTON) break;
         DrawButton(item);
         return TRUE;
     }
     case WM_TIMER:
+        if (wParam == HoverTimer) {
+            POINT cursor{};
+            int now = 0;
+            if (GetForegroundWindow() == window && GetCursorPos(&cursor)) {
+                HWND under = WindowFromPoint(cursor);
+                if (under && GetParent(under) == window && IsWindowVisible(under) && IsButton(GetDlgCtrlID(under))) {
+                    now = GetDlgCtrlID(under);
+                }
+            }
+            if (now != hoveredButton) {
+                const int before = hoveredButton;
+                hoveredButton = now;
+                if (before) InvalidateRect(GetDlgItem(window, before), nullptr, FALSE);
+                if (now) InvalidateRect(GetDlgItem(window, now), nullptr, FALSE);
+            }
+            return 0;
+        }
         if (wParam == PreloadTimer && preloadProcess) {
             const DWORD wait = WaitForSingleObject(preloadProcess, 0);
             if (wait != WAIT_TIMEOUT) {
@@ -808,6 +1050,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         return 0;
     case WM_DESTROY:
+        KillTimer(window, HoverTimer);
         if (preloadProcess) {
             KillTimer(window, PreloadTimer);
             CloseHandle(preloadProcess);
@@ -846,6 +1089,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     windowClass.lpszClassName = L"ScarlettLauncherWindow";
     windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     windowClass.hbrBackground = backgroundBrush;
+    // The mark in the title bar and on the taskbar, when it lies beside the launcher.
+    try {
+        const auto mark = LauncherFolder() / L"rockstche-marca.ico";
+        windowClass.hIcon = static_cast<HICON>(LoadImageW(nullptr, mark.c_str(), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE));
+    } catch (const std::exception&) {}
     if (!RegisterClassW(&windowClass)) {
         return 1;
     }
@@ -855,6 +1103,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     if (!window) {
         return 1;
     }
+    // A dark title bar in the launcher's colour (Windows 11; older ones ignore it).
+    const BOOL dark = TRUE;
+    DwmSetWindowAttribute(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
+    const COLORREF caption = Background;
+    DwmSetWindowAttribute(window, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof caption);
     ShowWindow(window, show);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {

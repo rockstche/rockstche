@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.0.0** (04/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.0.1** (04/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -56,6 +56,8 @@ O motor é derivado do projeto **VIctory** (camada de compatibilidade de Xbox Se
 ## Como usar o launcher
 
 O launcher tem duas telas: a **tela inicial** e a tela de **Configurações**.
+
+<p align="center"><img src="extras/launcher.png" alt="Tela inicial do launcher ROCKSTCHE" width="720"></p>
 
 ### Tela inicial
 
@@ -137,6 +139,7 @@ Os controles de teclado e mouse estão em [extras/GUIA-TECLADO-E-MOUSE.txt](extr
 | `ROCKSTCHE-motor.exe` | O motor |
 | `fidelityfx\` e `fidelityfx-fsr4\` | Bibliotecas AMD FidelityFX (FSR), com a licença da AMD em cada pasta |
 | `aplicar-ajustes.cmd` / `remover-ajustes.cmd` | Ligam e desligam os ajustes de desempenho (variáveis de ambiente do seu usuário do Windows) |
+| `rockstche-marca.ico` | Ícone do ROCKSTCHE (o launcher usa na barra de título e na barra de tarefas; serve também para um atalho) |
 | `fontes\` | Código-fonte do motor e do launcher, o mesmo deste repositório |
 | `LEIA-ME.txt` e `GUIA-TECLADO-E-MOUSE.txt` | Instruções |
 
@@ -182,6 +185,7 @@ O trabalho em andamento é reduzir o uso de RAM, para rodar bem em PCs de 16 GB.
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.0.1** (04/12/2026): Launcher com visual novo: título e marca nas cores do ROCKSTCHE, botões com efeito ao passar o mouse, barra de título escura e ícone próprio.
 - **1.0.0** (04/12/2026): primeira versão pública.
 
 ---
