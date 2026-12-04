@@ -2,6 +2,8 @@
 
 # ROCKSTCHE · AMD Radeon
 
+**Versão atual: 1.0.0** (04/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
 O motor é derivado do projeto **VIctory** (camada de compatibilidade de Xbox Series para PC) e segue a mesma licença, **GPL-3.0-or-later** (veja [LICENSE](LICENSE)).
@@ -172,6 +174,15 @@ cargo build --release --locked -p victory
 - **Launcher próprio,** em português, com pré-carregamento de shaders e pausa de programas em segundo plano.
 
 O trabalho em andamento é reduzir o uso de RAM, para rodar bem em PCs de 16 GB.
+
+---
+
+## Versões
+
+O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
+
+<!-- versoes -->
+- **1.0.0** (04/12/2026): primeira versão pública.
 
 ---
 
