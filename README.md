@@ -12,7 +12,7 @@ O motor é derivado do projeto **VIctory** (camada de compatibilidade de Xbox Se
 
 ## Situação atual (dezembro de 2026)
 
-| | |
+| Item | Situação |
 |---|---|
 | **Placa de vídeo** | **Otimizado apenas para AMD Radeon** (RDNA2, RDNA3 e RDNA4). NVIDIA e Intel **não são suportadas** por enquanto. |
 | **Memória RAM** | **No momento, pede 32 GB.** Com 16 GB o jogo abre, mas trava bastante. A redução de memória é o trabalho em andamento. |
