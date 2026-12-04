@@ -17,7 +17,7 @@ O motor é derivado do projeto **VIctory** (camada de compatibilidade de Xbox Se
 | **Placa de vídeo** | **Otimizado apenas para AMD Radeon** (RDNA2, RDNA3 e RDNA4). NVIDIA e Intel **não são suportadas** por enquanto. |
 | **Memória RAM** | **No momento, pede 32 GB.** Com 16 GB o jogo abre, mas trava bastante. A redução de memória é o trabalho em andamento. |
 | **Memória de vídeo** | 16 GB recomendados. Com menos, o motor joga mais coisa para a RAM e trava mais. |
-| **Resolução** | Testado em 1440p nativo e com FSR 4. |
+| **Resolução** | Todos os modos do launcher foram testados: Nativo AA (1440p), Qualidade (1080p → 1440p), Equilíbrio (960p → 1440p), Desempenho (720p → 1440p), 1080p nativo e FSR (720p → 1080p), com e sem geração de quadros. |
 | **Desempenho de referência** | Ryzen 7 9800X3D + RX 7800 XT 16 GB + 32 GB DDR5, 1440p: cerca de 20 a 25 FPS, sem device-lost em partidas de mais de 1h30. |
 | **Estado** | Experimental. Jogável, mas com os problemas listados abaixo. |
 
