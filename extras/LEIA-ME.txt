@@ -1,0 +1,33 @@
+﻿ROCKSTCHE top1 para Windows (03/12/2026)
+
+COMO USAR
+1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
+2. Dê dois cliques em aplicar-ajustes.cmd (só na primeira vez). Ele liga os ajustes que reduzem as travadas.
+3. Abra ROCKSTCHE.exe, entre em Configurações e clique em Escolher pasta.
+4. Escolha a pasta da sua instalação compatível, onde está game_scarlett_master.exe.
+5. Antes da primeira partida, aperte "Pré-carregar shaders" e espere terminar (alguns minutos).
+6. Clique em Voltar e em Abrir jogo. A pasta escolhida fica lembrada.
+
+Na primeira partida, cada lugar novo ainda pode dar pequenas travadas enquanto os shaders são montados.
+Eles ficam guardados, e da segunda vez em diante fica mais liso.
+
+REQUISITOS
+- Windows 11, placa com DirectX 12 (Shader Model 6.6) e driver de vídeo atualizado.
+- 32 GB de RAM recomendados (Series X em 1440p).
+- Arquivo de paginação do Windows ligado.
+- Microsoft Visual C++ Redistributable 2015-2022 (x64). A maioria dos PCs já tem; se o motor
+  reclamar de VCRUNTIME140.dll ou MSVCP140.dll, instale pelo site da Microsoft.
+
+O QUE VEM NO PACOTE
+- ROCKSTCHE.exe: o launcher.
+- ROCKSTCHE-motor.exe: o motor (baseado no VIctory, GPL-3.0).
+- fidelityfx\ e fidelityfx-fsr4\: bibliotecas AMD FidelityFX (licença em cada pasta).
+- fontes\: código-fonte do motor (fontes\motor) e do launcher (fontes\scarlett-launcher.cpp).
+- aplicar-ajustes.cmd / remover-ajustes.cmd: ligam e desligam os ajustes de desempenho.
+
+Os arquivos do jogo e os saves não vêm no pacote: ficam na sua própria instalação.
+
+COMPILAR O MOTOR
+Instale o Visual Studio (Desenvolvimento para desktop com C++) e o Rust (https://rustup.rs).
+Na pasta fontes\motor: cargo build --release --locked -p victory
+Renomeie target\release\victory.exe para ROCKSTCHE-motor.exe e coloque-o ao lado do ROCKSTCHE.exe.

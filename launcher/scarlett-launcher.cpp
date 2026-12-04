@@ -1,0 +1,872 @@
+#define UNICODE
+#define _UNICODE
+#include <windows.h>
+#include <shlobj.h>
+#include <tlhelp32.h>
+#include <psapi.h>
+#include <wrl/client.h>
+
+#include <gdiplus.h>
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace {
+constexpr int PathField = 101;
+constexpr int BrowseButton = 102;
+constexpr int PlayButton = 103;
+constexpr int PreloadButton = 104;
+constexpr int StatusField = 105;
+constexpr int SettingsButton = 106;
+constexpr int BackButton = 107;
+constexpr int PathLabel = 108;
+constexpr int GraphicsTitle = 109;
+constexpr int GraphicsHint = 110;
+constexpr int HomeHint = 111;
+constexpr int ImportSaveButton = 112;
+constexpr int GraphicsLabelFirst = 220;
+constexpr UINT_PTR PreloadTimer = 1;
+HANDLE preloadProcess = nullptr;
+constexpr int GraphicsFirst = 200;
+constexpr COLORREF Background = RGB(8, 23, 29);
+constexpr COLORREF Foreground = RGB(224, 240, 247);
+HBRUSH backgroundBrush = nullptr;
+HFONT titleFont = nullptr;
+HFONT buttonFont = nullptr;
+std::unique_ptr<Gdiplus::Image> artwork;
+
+struct Choice { const wchar_t* label; const char* value; };
+struct GraphicSetting { const wchar_t* label; const char* key; Choice options[7]; };
+constexpr GraphicSetting Settings[] = {
+    // The RTche engine's own settings (read by `ROCKSTCHE-motor.exe play`, also changed by F1 in the game).
+    {L"Renderização", "RTCHE_FSR", {{L"Nativo AA (1440p)", "nativo"}, {L"Qualidade (1080p → 1440p)", "qualidade"}, {L"Equilíbrio (960p → 1440p)", "equilibrio"}, {L"Desempenho (720p → 1440p)", "desempenho"}, {L"1080p nativo (sem upscale)", "1080nativo"}, {L"FSR (720p → 1080p)", "720p1080"}}},
+    {L"Geração de quadros", "RTCHE_FG", {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"Desligada", "0"}}},
+    {L"Limite de FPS na tela", "RTCHE_FPS", {{L"30 FPS", "30"}, {L"40 FPS", "40"}, {L"50 FPS", "50"}, {L"60 FPS", "60"}}},
+    {L"Painel F3 ao abrir", "RTCHE_PANEL", {{L"Ligado", "1"}, {L"Desligado", "0"}}},
+    {L"Janela", "RTCHE_WINDOW", {{L"Tela cheia sem borda", "borderless"}, {L"Janela", "windowed"}}},
+};
+
+std::filesystem::path LauncherFolder()
+{
+    wchar_t path[32768]{};
+    const DWORD size = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
+    if (!size || size >= ARRAYSIZE(path)) {
+        throw std::runtime_error("launcher path unavailable");
+    }
+    return std::filesystem::path(path).parent_path();
+}
+
+std::filesystem::path ProfileFolder()
+{
+    wchar_t path[MAX_PATH]{};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, path))) {
+        throw std::runtime_error("profile folder unavailable");
+    }
+    return std::filesystem::path(path) / L"ScarlettPC";
+}
+
+bool IsSettingLine(const std::string& line, const std::string& key)
+{
+    return line.compare(0, key.size(), key) == 0 &&
+           line.size() > key.size() && line[key.size()] == '=';
+}
+
+void SaveGraphics(HWND window, const std::filesystem::path& folder)
+{
+    const auto profile = folder / L"scarlett-pc-settings.txt";
+    std::map<std::string, std::string> changes;
+    for (int i = 0; i < ARRAYSIZE(Settings); ++i) {
+        if (!GetPropW(GetDlgItem(window, GraphicsFirst + i), L"Changed")) {
+            continue;
+        }
+        const auto selected = SendDlgItemMessageW(window, GraphicsFirst + i, CB_GETCURSEL, 0, 0);
+        if (selected > 0) {
+            changes.emplace(Settings[i].key, Settings[i].options[selected - 1].value);
+        }
+    }
+    if (changes.empty()) {
+        return;
+    }
+
+    std::string contents;
+    if (std::filesystem::exists(profile)) {
+        std::ifstream input(profile, std::ios::binary);
+        if (!input) {
+            throw std::runtime_error("profile unreadable");
+        }
+        for (std::string line; std::getline(input, line);) {
+            bool replaced = false;
+            for (const auto& change : changes) {
+                if (IsSettingLine(line, change.first)) {
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                contents += line + "\r\n";
+            }
+        }
+        if (input.bad()) {
+            throw std::runtime_error("profile read failed");
+        }
+    }
+    for (const auto& [key, value] : changes) {
+        contents += key + "=" + value + "\r\n";
+    }
+
+    std::filesystem::create_directories(folder);
+    wchar_t temporary[MAX_PATH]{};
+    if (!GetTempFileNameW(folder.c_str(), L"gfx", 0, temporary)) {
+        throw std::runtime_error("temporary profile unavailable");
+    }
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    output << contents;
+    output.close();
+    if (!output || !MoveFileExW(temporary, profile.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temporary);
+        throw std::runtime_error("profile save failed");
+    }
+}
+constexpr wchar_t GameExe[] = L"game_scarlett_master.exe";
+
+std::filesystem::path LoadGameFolder()
+{
+    std::ifstream input(ProfileFolder() / L"game-folder.txt", std::ios::binary);
+    std::string saved;
+    if (std::getline(input, saved) && !saved.empty()) {
+        return std::filesystem::u8path(saved);
+    }
+    const auto beside = LauncherFolder();
+    return std::filesystem::is_regular_file(beside / GameExe) ? beside : std::filesystem::path{};
+}
+
+void SaveGameFolder(const std::filesystem::path& path)
+{
+    const auto profile = ProfileFolder();
+    std::filesystem::create_directories(profile);
+    wchar_t temporary[MAX_PATH]{};
+    if (!GetTempFileNameW(profile.c_str(), L"dir", 0, temporary)) {
+        throw std::runtime_error("temporary folder setting unavailable");
+    }
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    output << path.u8string();
+    output.close();
+    if (!output || !MoveFileExW(temporary, (profile / L"game-folder.txt").c_str(),
+                               MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temporary);
+        throw std::runtime_error("folder setting save failed");
+    }
+}
+
+HWND AddControl(HWND parent, const wchar_t* type, const wchar_t* text, DWORD style,
+                int x, int y, int width, int height, int id = 0)
+{
+    const DWORD edge = id == PathField ? WS_EX_CLIENTEDGE : 0;
+    HWND control = CreateWindowExW(edge, type, text, WS_CHILD | WS_VISIBLE | style,
+        x, y, width, height, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+        GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+    return control;
+}
+
+bool VictoryIsRunning()
+{
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("process enumeration failed");
+    }
+    PROCESSENTRY32W process{sizeof(process)};
+    bool found = false;
+    if (Process32FirstW(snapshot, &process)) {
+        do {
+            found = _wcsicmp(process.szExeFile, L"victory.exe") == 0 ||
+                    _wcsicmp(process.szExeFile, L"ScarlettPC-victory.exe") == 0 ||
+                    _wcsicmp(process.szExeFile, L"ROCKSTCHE-motor.exe") == 0;
+        } while (!found && Process32NextW(snapshot, &process));
+    }
+    CloseHandle(snapshot);
+    return found;
+}
+
+// ---------------------------------------------------------------------------
+// Modo espera: while the game runs, background programs get low CPU priority
+// and their memory is trimmed (it comes back from the page file when they
+// are used). Nothing is closed. Everything is put back when the game exits.
+// Never touched: Windows itself, Explorer, the antivirus, Claude.
+constexpr UINT GameEnded = WM_APP + 1;
+
+struct Standby {
+    const wchar_t* exe;
+    bool efficiency; // also Windows "efficiency mode" (EcoQoS); not for audio/voice apps
+};
+constexpr Standby StandbyApps[] = {
+    {L"ChatGPT.exe", true},        {L"chrome.exe", true},          {L"msedge.exe", true},
+    {L"firefox.exe", true},        {L"opera.exe", true},           {L"brave.exe", true},
+    {L"vivaldi.exe", true},        {L"OneDrive.exe", true},        {L"steam.exe", true},
+    {L"steamwebhelper.exe", true}, {L"EpicGamesLauncher.exe", true}, {L"EpicWebHelper.exe", true},
+    {L"ms-teams.exe", true},       {L"Teams.exe", true},           {L"WhatsApp.exe", true},
+    {L"Telegram.exe", true},       {L"Discord.exe", false},        {L"Spotify.exe", false},
+};
+
+struct Lowered {
+    HANDLE process;
+    DWORD oldPriority;
+    bool efficiency;
+};
+std::vector<Lowered> lowered;
+HANDLE gameProcess = nullptr;
+
+void StandbyLog(const std::wstring& line)
+{
+    try {
+        const auto folder = ProfileFolder() / L"logs";
+        std::filesystem::create_directories(folder);
+        std::wofstream log(folder / L"modo-espera.log", std::ios::app);
+        SYSTEMTIME t{};
+        GetLocalTime(&t);
+        wchar_t stamp[32]{};
+        swprintf_s(stamp, L"%02u:%02u:%02u ", t.wHour, t.wMinute, t.wSecond);
+        log << stamp << line << L"\n";
+    } catch (...) {
+    }
+}
+
+void SetEfficiency(HANDLE process, bool on)
+{
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    // On: execution speed throttled (EcoQoS). Off: back to Windows' own choice.
+    state.ControlMask = on ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
+    state.StateMask = on ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
+    SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state));
+}
+
+void StandbyOn(DWORD gamePid)
+{
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W entry{sizeof(entry)};
+    size_t freed = 0;
+    int count = 0;
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (entry.th32ProcessID == gamePid) continue;
+            const Standby* app = nullptr;
+            for (const auto& s : StandbyApps) {
+                if (_wcsicmp(entry.szExeFile, s.exe) == 0) { app = &s; break; }
+            }
+            if (!app) continue;
+            HANDLE process = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA |
+                                         SYNCHRONIZE, FALSE, entry.th32ProcessID);
+            if (!process) continue;
+            const DWORD old = GetPriorityClass(process);
+            if (!old) { CloseHandle(process); continue; }
+            PROCESS_MEMORY_COUNTERS memory{sizeof(memory)};
+            const bool measured = GetProcessMemoryInfo(process, &memory, sizeof(memory)) != 0;
+            SetPriorityClass(process, app->efficiency ? IDLE_PRIORITY_CLASS : BELOW_NORMAL_PRIORITY_CLASS);
+            if (app->efficiency) SetEfficiency(process, true);
+            EmptyWorkingSet(process);
+            PROCESS_MEMORY_COUNTERS after{sizeof(after)};
+            if (measured && GetProcessMemoryInfo(process, &after, sizeof(after)) && after.WorkingSetSize < memory.WorkingSetSize) {
+                freed += memory.WorkingSetSize - after.WorkingSetSize;
+            }
+            lowered.push_back({process, old, app->efficiency});
+            ++count;
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    StandbyLog(L"jogo aberto: " + std::to_wstring(count) + L" processos em modo espera, " +
+               std::to_wstring(freed >> 20) + L" MB de RAM liberados");
+}
+
+void StandbyOff()
+{
+    int count = 0;
+    for (const auto& l : lowered) {
+        // Programs closed meanwhile are skipped.
+        if (WaitForSingleObject(l.process, 0) == WAIT_TIMEOUT) {
+            SetPriorityClass(l.process, l.oldPriority);
+            if (l.efficiency) SetEfficiency(l.process, false);
+            ++count;
+        }
+        CloseHandle(l.process);
+    }
+    lowered.clear();
+    StandbyLog(L"jogo fechado: " + std::to_wstring(count) + L" processos voltaram ao normal");
+}
+
+DWORD WINAPI WaitForGame(void* window)
+{
+    WaitForSingleObject(gameProcess, INFINITE);
+    PostMessageW(static_cast<HWND>(window), GameEnded, 0, 0);
+    return 0;
+}
+
+void Browse(HWND window)
+{
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IFileOpenDialog> dialog;
+    DWORD options = 0;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(dialog.GetAddressOf()))) ||
+        FAILED(dialog->GetOptions(&options)) ||
+        FAILED(dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST))) {
+        throw std::runtime_error("folder picker unavailable");
+    }
+    dialog->SetTitle(L"Selecione a pasta do jogo");
+    const auto current = LoadGameFolder();
+    ComPtr<IShellItem> initial;
+    if (!current.empty() &&
+        SUCCEEDED(SHCreateItemFromParsingName(current.c_str(), nullptr, IID_PPV_ARGS(initial.GetAddressOf())))) {
+        dialog->SetFolder(initial.Get());
+    }
+    const HRESULT result = dialog->Show(window);
+    if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+        return;
+    }
+    ComPtr<IShellItem> item;
+    PWSTR raw = nullptr;
+    if (FAILED(result) || FAILED(dialog->GetResult(item.GetAddressOf())) ||
+        FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw))) {
+        throw std::runtime_error("folder selection failed");
+    }
+    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> path(raw, CoTaskMemFree);
+    const std::filesystem::path folder(path.get());
+    if (!std::filesystem::is_regular_file(folder / GameExe)) {
+        MessageBoxW(window, L"Escolha a pasta que contém game_scarlett_master.exe.",
+                    L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    SaveGameFolder(folder);
+    SetDlgItemTextW(window, PathField, folder.c_str());
+    SetDlgItemTextW(window, StatusField, L"Pasta do jogo salva.");
+}
+
+// ---------------------------------------------------------------------------
+// Importar save: copies another launcher's save (VIctory or another launcher,
+// or an older layout with the slots straight in `saves`) into this profile.
+// The save in use is kept beside it as `saves-backup-<date>` first.
+constexpr wchar_t TitleId[] = L"7952987A";
+constexpr wchar_t SaveUser[] = L"0009000000000001";
+constexpr wchar_t SaveContainer[] = L"00000000-0000-0000-0000-00007952987a";
+
+bool IsSlotFolder(const std::filesystem::path& folder)
+{
+    const auto name = folder.filename().wstring();
+    return name.rfind(L"Player~", 0) == 0 || name.rfind(L"SARC", 0) == 0 ||
+           name.rfind(L"SettingsProfileSettings~", 0) == 0;
+}
+
+// The newest file written under `folder`'s slots.
+std::filesystem::file_time_type NewestIn(const std::filesystem::path& folder)
+{
+    std::filesystem::file_time_type newest{};
+    std::error_code error;
+    for (auto it = std::filesystem::recursive_directory_iterator(folder, error);
+         !error && it != std::filesystem::recursive_directory_iterator(); it.increment(error)) {
+        if (it->is_regular_file(error)) {
+            newest = (std::max)(newest, it->last_write_time(error));
+        }
+    }
+    return newest;
+}
+
+// The folder whose subfolders are the save slots, searched from `start` down
+// a few levels (the user may pick `7952987A`, `saves` or the slots' folder).
+// A copied `7952987A` also holds old copies beside `saves` (`saves-backup-...`,
+// `saves-stage-old-slots-...`, `saves-import-...`): the slots under a folder
+// named `saves` come first, any under a `saves-...` copy last, and among equals
+// the most recently written.
+std::filesystem::path FindSlots(const std::filesystem::path& start)
+{
+    std::vector<std::filesystem::path> found;
+    std::vector<std::filesystem::path> level{start};
+    for (int depth = 0; depth < 5 && !level.empty(); ++depth) {
+        std::vector<std::filesystem::path> next;
+        for (const auto& folder : level) {
+            std::error_code error;
+            bool slots = false;
+            std::vector<std::filesystem::path> below;
+            for (const auto& entry : std::filesystem::directory_iterator(folder, error)) {
+                if (!entry.is_directory(error)) continue;
+                if (IsSlotFolder(entry.path())) {
+                    slots = true;
+                } else {
+                    below.push_back(entry.path());
+                }
+            }
+            if (slots) {
+                found.push_back(folder);
+            } else {
+                next.insert(next.end(), below.begin(), below.end());
+            }
+        }
+        level = std::move(next);
+    }
+    auto rank = [&](const std::filesystem::path& folder) {
+        int copy = 0, saves = 0;
+        for (const auto& part : std::filesystem::relative(folder, start)) {
+            const auto name = part.wstring();
+            if (_wcsnicmp(name.c_str(), L"saves-", 6) == 0) copy = 1;
+            if (_wcsicmp(name.c_str(), L"saves") == 0) saves = 1;
+        }
+        return std::make_pair(saves - copy * 2, NewestIn(folder));
+    };
+    std::filesystem::path best;
+    std::pair<int, std::filesystem::file_time_type> bestRank{};
+    for (const auto& folder : found) {
+        const auto r = rank(folder);
+        if (best.empty() || r > bestRank) {
+            best = folder;
+            bestRank = r;
+        }
+    }
+    return best;
+}
+
+bool Inside(const std::filesystem::path& path, const std::filesystem::path& folder)
+{
+    std::error_code error;
+    const auto a = std::filesystem::weakly_canonical(path, error).wstring();
+    const auto b = std::filesystem::weakly_canonical(folder, error).wstring();
+    return !b.empty() && a.size() >= b.size() && _wcsnicmp(a.c_str(), b.c_str(), b.size()) == 0 &&
+           (a.size() == b.size() || a[b.size()] == L'\\' || a[b.size()] == L'/');
+}
+
+void ImportSave(HWND window)
+{
+    using Microsoft::WRL::ComPtr;
+    if (VictoryIsRunning()) {
+        MessageBoxW(window, L"Feche o jogo antes de importar um save.", L"ROCKSTCHE", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    ComPtr<IFileOpenDialog> dialog;
+    DWORD options = 0;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(dialog.GetAddressOf()))) ||
+        FAILED(dialog->GetOptions(&options)) ||
+        FAILED(dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST))) {
+        throw std::runtime_error("folder picker unavailable");
+    }
+    dialog->SetTitle(L"Selecione a pasta do save (por exemplo a pasta saves do outro launcher)");
+    const HRESULT result = dialog->Show(window);
+    if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+        return;
+    }
+    ComPtr<IShellItem> item;
+    PWSTR raw = nullptr;
+    if (FAILED(result) || FAILED(dialog->GetResult(item.GetAddressOf())) ||
+        FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw))) {
+        throw std::runtime_error("folder selection failed");
+    }
+    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> picked(raw, CoTaskMemFree);
+    const std::filesystem::path chosen(picked.get());
+
+    const auto slots = FindSlots(chosen);
+    if (slots.empty()) {
+        MessageBoxW(window,
+                    L"Não encontrei um save nessa pasta.\n\nEscolha a pasta \"saves\" do outro launcher "
+                    L"(nela ou dentro dela ficam pastas como Player~... e SARC...~...).",
+                    L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    const auto title = ProfileFolder() / L"data" / TitleId;
+    const auto saves = title / L"saves";
+    // A `saves-backup-...` beside it may be imported back; the save in use not.
+    if (Inside(slots, saves)) {
+        MessageBoxW(window, L"Essa pasta já é o save do ROCKSTCHE. Escolha a pasta do outro launcher.",
+                    L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if (MessageBoxW(window,
+                    (L"Importar o save de:\n" + slots.wstring() +
+                     L"\n\nO save atual do ROCKSTCHE será guardado como backup, ao lado dele.").c_str(),
+                    L"ROCKSTCHE", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) {
+        return;
+    }
+
+    SYSTEMTIME t{};
+    GetLocalTime(&t);
+    wchar_t stamp[32]{};
+    swprintf_s(stamp, L"%04u%02u%02u-%02u%02u%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    const auto backup = title / (std::wstring(L"saves-backup-") + stamp);
+    std::error_code error;
+    const bool hadSave = std::filesystem::exists(saves, error);
+    if (hadSave) {
+        std::filesystem::rename(saves, backup, error);
+        if (error) {
+            MessageBoxW(window, L"Não consegui guardar o save atual (a pasta está em uso?). Nada foi alterado.",
+                        L"ROCKSTCHE", MB_OK | MB_ICONERROR);
+            return;
+        }
+    }
+    const auto target = saves / SaveUser / SaveContainer;
+    std::filesystem::create_directories(target, error);
+    if (!error) {
+        for (const auto& entry : std::filesystem::directory_iterator(slots, error)) {
+            if (error) break;
+            const auto to = target / entry.path().filename();
+            if (entry.is_directory(error)) {
+                std::filesystem::copy(entry.path(), to, std::filesystem::copy_options::recursive |
+                                                       std::filesystem::copy_options::overwrite_existing, error);
+            } else {
+                std::filesystem::copy_file(entry.path(), to, std::filesystem::copy_options::overwrite_existing, error);
+            }
+            if (error) break;
+        }
+    }
+    if (error) {
+        // Put the save in use back as it was.
+        std::error_code ignored;
+        std::filesystem::remove_all(saves, ignored);
+        if (hadSave) std::filesystem::rename(backup, saves, ignored);
+        MessageBoxW(window, L"A cópia do save falhou. O save anterior foi mantido.", L"ROCKSTCHE", MB_OK | MB_ICONERROR);
+        return;
+    }
+    const std::wstring done = hadSave
+        ? L"Save importado. O save anterior está guardado em:\n" + backup.wstring()
+        : std::wstring(L"Save importado.");
+    MessageBoxW(window, done.c_str(), L"ROCKSTCHE", MB_OK | MB_ICONINFORMATION);
+    SetDlgItemTextW(window, StatusField, L"Save importado. Já pode abrir o jogo.");
+}
+
+void ShowGraphics(HWND window, bool show);
+
+void Launch(HWND window, bool preload)
+{
+    const auto folder = LoadGameFolder();
+    const auto game = folder / GameExe;
+    const auto launcher = LauncherFolder();
+    const auto victory = launcher / L"ROCKSTCHE-motor.exe";
+    if (folder.empty() || !std::filesystem::is_regular_file(game)) {
+        ShowGraphics(window, true);
+        MessageBoxW(window, L"Selecione em Configurações a pasta que contém game_scarlett_master.exe.",
+                    L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if (victory.empty() || !std::filesystem::is_regular_file(victory)) {
+        MessageBoxW(window, L"Mantenha ROCKSTCHE-motor.exe na mesma pasta que ROCKSTCHE.exe.",
+                    L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if (VictoryIsRunning()) {
+        MessageBoxW(window, L"Já há uma sessão do jogo ou um pré-carregamento em andamento.", L"ROCKSTCHE", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    const auto data = ProfileFolder();
+    SaveGraphics(window, data);
+    if (!SetEnvironmentVariableW(L"VICTORY_HOME", data.c_str()) ||
+        !SetEnvironmentVariableW(L"SCARLETT_PC_PROFILE", L"1")) {
+        MessageBoxW(window, L"Não foi possível preparar o perfil do ROCKSTCHE.",
+                    L"ROCKSTCHE", MB_OK | MB_ICONERROR);
+        return;
+    }
+    for (const wchar_t* name : {L"VICTORY_CONFIG", L"VICTORY_GAME_DIR", L"VICTORY_CACHE_DIR",
+                               L"VICTORY_DATA_DIR", L"VICTORY_LOG", L"VICTORY_LOG_FILE",
+                               L"VICTORY_FIDELITYFX_DIR", L"VICTORY_STREAMLINE_DIR"}) {
+        SetEnvironmentVariableW(name, nullptr);
+    }
+    // The RTche engine reads its settings (RTCHE_*) from the profile itself.
+    std::wstring command = L"\"" + victory.wstring() + L"\" play \"" + game.wstring() + L"\"";
+    if (preload) {
+        command += L" --preload-only";
+    }
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(victory.c_str(), command.data(), nullptr, nullptr, FALSE, preload ? CREATE_NEW_CONSOLE : 0, nullptr,
+                        game.parent_path().c_str(), &startup, &process)) {
+        const std::wstring error = L"Falha ao iniciar o motor do ROCKSTCHE. Código do Windows: " +
+                                   std::to_wstring(GetLastError());
+        MessageBoxW(window, error.c_str(), L"ROCKSTCHE", MB_OK | MB_ICONERROR);
+        return;
+    }
+    CloseHandle(process.hThread);
+    if (preload && SetTimer(window, PreloadTimer, 500, nullptr)) {
+        preloadProcess = process.hProcess;
+        EnableWindow(GetDlgItem(window, PlayButton), FALSE);
+        EnableWindow(GetDlgItem(window, PreloadButton), FALSE);
+        SetDlgItemTextW(window, StatusField, L"Pré-carregando. Acompanhe o progresso na janela de comandos.");
+        return;
+    }
+    if (preload) {
+        CloseHandle(process.hProcess);
+        SetDlgItemTextW(window, StatusField, L"Acompanhe o pré-carregamento na janela de comandos.");
+        return;
+    }
+    // Modo espera while the game runs; the launcher waits hidden and puts
+    // everything back when the game closes.
+    StandbyOn(process.dwProcessId);
+    gameProcess = process.hProcess;
+    ShowWindow(window, SW_HIDE);
+    HANDLE waiter = CreateThread(nullptr, 0, WaitForGame, window, 0, nullptr);
+    if (waiter) {
+        CloseHandle(waiter);
+    } else {
+        StandbyOff();
+        CloseHandle(gameProcess);
+        gameProcess = nullptr;
+        DestroyWindow(window);
+    }
+}
+
+void ShowGraphics(HWND window, bool show)
+{
+    for (int id : {SettingsButton, PlayButton, PreloadButton, HomeHint}) {
+        ShowWindow(GetDlgItem(window, id), show ? SW_HIDE : SW_SHOW);
+    }
+    for (int id : {GraphicsTitle, GraphicsHint, BackButton, ImportSaveButton, PathLabel, PathField, BrowseButton}) {
+        ShowWindow(GetDlgItem(window, id), show ? SW_SHOW : SW_HIDE);
+    }
+    for (int i = 0; i < ARRAYSIZE(Settings); ++i) {
+        ShowWindow(GetDlgItem(window, GraphicsFirst + i), show ? SW_SHOW : SW_HIDE);
+        ShowWindow(GetDlgItem(window, GraphicsLabelFirst + i), show ? SW_SHOW : SW_HIDE);
+    }
+    SetFocus(GetDlgItem(window, show ? BrowseButton : SettingsButton));
+}
+
+void DrawButton(const DRAWITEMSTRUCT& item)
+{
+    const bool disabled = (item.itemState & ODS_DISABLED) != 0;
+    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+    const bool primary = item.CtlID == PlayButton;
+    const COLORREF fill = disabled ? RGB(53, 81, 92) : pressed ? RGB(102, 181, 215) :
+        primary ? RGB(151, 222, 252) : RGB(123, 199, 232);
+    FillRect(item.hDC, &item.rcItem, backgroundBrush);
+    {
+        Gdiplus::Graphics canvas(item.hDC);
+        canvas.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        const int x = item.rcItem.left + 1;
+        const int y = item.rcItem.top + 1;
+        const int w = item.rcItem.right - x - 1;
+        const int h = item.rcItem.bottom - y - 1;
+        constexpr int diameter = 20;
+        Gdiplus::GraphicsPath shape;
+        shape.AddArc(x, y, diameter, diameter, 180, 90);
+        shape.AddArc(x + w - diameter, y, diameter, diameter, 270, 90);
+        shape.AddArc(x + w - diameter, y + h - diameter, diameter, diameter, 0, 90);
+        shape.AddArc(x, y + h - diameter, diameter, diameter, 90, 90);
+        shape.CloseFigure();
+        Gdiplus::SolidBrush brush(Gdiplus::Color(GetRValue(fill), GetGValue(fill), GetBValue(fill)));
+        canvas.FillPath(&brush, &shape);
+        if (item.itemState & ODS_FOCUS) {
+            Gdiplus::Pen focus(Gdiplus::Color(232, 248, 255), 2.0f);
+            canvas.DrawPath(&focus, &shape);
+        }
+    }
+
+    wchar_t label[128]{};
+    GetWindowTextW(item.hwndItem, label, ARRAYSIZE(label));
+    const auto previousFont = SelectObject(item.hDC, buttonFont);
+    SetBkMode(item.hDC, TRANSPARENT);
+    SetTextColor(item.hDC, disabled ? Foreground : Background);
+    RECT rect = item.rcItem;
+    DrawTextW(item.hDC, label, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(item.hDC, previousFont);
+}
+LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    switch (message) {
+    case WM_CREATE: {
+        HWND title = AddControl(window, L"STATIC", L"ROCKSTCHE", 0, 28, 24, 390, 55);
+        SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(titleFont), TRUE);
+        std::filesystem::path folder;
+        try { folder = LoadGameFolder(); } catch (const std::exception&) {}
+        AddControl(window, L"STATIC", L"Pasta do jogo", 0, 30, 124, 410, 20, PathLabel);
+        AddControl(window, L"EDIT", folder.c_str(), WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY,
+                   30, 148, 270, 33, PathField);
+        AddControl(window, L"BUTTON", L"Escolher pasta", WS_TABSTOP | BS_OWNERDRAW,
+                   306, 146, 138, 37, BrowseButton);
+
+        std::map<std::string, std::string> saved;
+        try {
+            std::ifstream input(ProfileFolder() / L"scarlett-pc-settings.txt");
+            for (std::string line; std::getline(input, line);) {
+                const auto delimiter = line.find('=');
+                if (delimiter != std::string::npos) {
+                    saved[line.substr(0, delimiter)] = line.substr(delimiter + 1);
+                }
+            }
+        } catch (const std::exception&) {
+            // The profile directory may not exist until the first run.
+        }
+
+        AddControl(window, L"STATIC", L"Configurações", 0, 30, 96, 410, 22, GraphicsTitle);
+        for (int i = 0; i < ARRAYSIZE(Settings); ++i) {
+            const int row = 195 + i * 36;
+            const auto& setting = Settings[i];
+            AddControl(window, L"STATIC", setting.label, 0, 30, row + 3, 248, 20, GraphicsLabelFirst + i);
+            HWND combo = AddControl(window, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                    281, row, 163, 195, GraphicsFirst + i);
+            SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Manter perfil"));
+            int selected = 0;
+            for (int option = 0; setting.options[option].label; ++option) {
+                const auto& choice = setting.options[option];
+                SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(choice.label));
+                if (saved[setting.key] == choice.value) {
+                    selected = option + 1;
+                }
+            }
+            SendMessageW(combo, CB_SETCURSEL, selected, 0);
+        }
+        AddControl(window, L"STATIC", L"Escolha a geração de quadros separadamente. As opções em 1080p deixam o FG desligado se você não escolher. Vale ao abrir o jogo.",
+                   0, 30, 372, 414, 32, GraphicsHint);
+        AddControl(window, L"BUTTON", L"Voltar", WS_TABSTOP | BS_OWNERDRAW,
+                   30, 408, 170, 44, BackButton);
+        AddControl(window, L"BUTTON", L"Importar save", WS_TABSTOP | BS_OWNERDRAW,
+                   214, 408, 230, 44, ImportSaveButton);
+        AddControl(window, L"BUTTON", L"Abrir jogo", WS_TABSTOP | BS_OWNERDRAW,
+                   30, 217, 414, 57, PlayButton);
+        AddControl(window, L"BUTTON", L"Configurações", WS_TABSTOP | BS_OWNERDRAW,
+                   30, 292, 199, 46, SettingsButton);
+        AddControl(window, L"BUTTON", L"Pré-carregar shaders", WS_TABSTOP | BS_OWNERDRAW,
+                   245, 292, 199, 46, PreloadButton);
+        AddControl(window, L"STATIC", L"F1 no jogo abre as configurações. F3 mostra os FPS.",
+                   0, 30, 366, 414, 36, HomeHint);
+        AddControl(window, L"STATIC", L"", 0, 30, 470, 414, 38, StatusField);
+        ShowGraphics(window, false);
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(window, &paint);
+        if (artwork && artwork->GetLastStatus() == Gdiplus::Ok) {
+            Gdiplus::Graphics canvas(dc);
+            canvas.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            canvas.DrawImage(artwork.get(), Gdiplus::Rect(466, 48, 412, 412));
+        }
+        EndPaint(window, &paint);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = reinterpret_cast<HDC>(wParam);
+        SetTextColor(dc, Foreground);
+        SetBkColor(dc, Background);
+        return reinterpret_cast<LRESULT>(backgroundBrush);
+    }
+    case WM_DRAWITEM: {
+        const auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+        if (item.CtlType != ODT_BUTTON) break;
+        DrawButton(item);
+        return TRUE;
+    }
+    case WM_TIMER:
+        if (wParam == PreloadTimer && preloadProcess) {
+            const DWORD wait = WaitForSingleObject(preloadProcess, 0);
+            if (wait != WAIT_TIMEOUT) {
+                DWORD result = 1;
+                const bool done = wait == WAIT_OBJECT_0 &&
+                    GetExitCodeProcess(preloadProcess, &result) && result == 0;
+                CloseHandle(preloadProcess);
+                preloadProcess = nullptr;
+                KillTimer(window, PreloadTimer);
+                EnableWindow(GetDlgItem(window, PlayButton), TRUE);
+                EnableWindow(GetDlgItem(window, PreloadButton), TRUE);
+                SetDlgItemTextW(window, StatusField, done
+                    ? L"Pré-carregamento concluído. Você já pode abrir o jogo."
+                    : L"Pré-carregamento interrompido ou com erro. Você pode tentar novamente.");
+            }
+        }
+        return 0;
+    case GameEnded:
+        StandbyOff();
+        if (gameProcess) {
+            CloseHandle(gameProcess);
+            gameProcess = nullptr;
+        }
+        DestroyWindow(window);
+        return 0;
+    case WM_COMMAND:
+        if (HIWORD(wParam) == CBN_SELCHANGE &&
+            LOWORD(wParam) >= GraphicsFirst && LOWORD(wParam) < GraphicsFirst + ARRAYSIZE(Settings)) {
+            SetPropW(reinterpret_cast<HWND>(lParam), L"Changed", reinterpret_cast<HANDLE>(1));
+            return 0;
+        }
+        if (HIWORD(wParam) != BN_CLICKED) {
+            break;
+        }
+        try {
+            if (LOWORD(wParam) == BrowseButton) {
+                Browse(window);
+            } else if (LOWORD(wParam) == PlayButton) {
+                Launch(window, false);
+            } else if (LOWORD(wParam) == PreloadButton) {
+                Launch(window, true);
+            } else if (LOWORD(wParam) == ImportSaveButton) {
+                ImportSave(window);
+            } else if (LOWORD(wParam) == SettingsButton || LOWORD(wParam) == BackButton) {
+                ShowGraphics(window, LOWORD(wParam) == SettingsButton);
+            }
+        } catch (const std::exception&) {
+            MessageBoxW(window, L"Não foi possível acessar os arquivos do jogo ou salvar as configurações.",
+                        L"ROCKSTCHE", MB_OK | MB_ICONERROR);
+        }
+        return 0;
+    case WM_DESTROY:
+        if (preloadProcess) {
+            KillTimer(window, PreloadTimer);
+            CloseHandle(preloadProcess);
+        }
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
+{
+    struct Apartment {
+        const HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        ~Apartment() { if (SUCCEEDED(result)) CoUninitialize(); }
+    } apartment;
+    Gdiplus::GdiplusStartupInput imageInput;
+    ULONG_PTR imageToken = 0;
+    if (Gdiplus::GdiplusStartup(&imageToken, &imageInput, nullptr) == Gdiplus::Ok) {
+        try {
+            const auto path = LauncherFolder() / L"rockstche-avatar.png";
+            artwork = std::make_unique<Gdiplus::Image>(path.c_str());
+        } catch (const std::exception&) {
+            // The launcher also works without the optional artwork.
+        }
+    }
+    backgroundBrush = CreateSolidBrush(Background);
+    titleFont = CreateFontW(-43, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                            0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    buttonFont = CreateFontW(-17, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    WNDCLASSW windowClass{};
+    windowClass.hInstance = instance;
+    windowClass.lpfnWndProc = WindowProc;
+    windowClass.lpszClassName = L"ScarlettLauncherWindow";
+    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    windowClass.hbrBackground = backgroundBrush;
+    if (!RegisterClassW(&windowClass)) {
+        return 1;
+    }
+    HWND window = CreateWindowW(windowClass.lpszClassName, L"ROCKSTCHE",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        CW_USEDEFAULT, CW_USEDEFAULT, 910, 558, nullptr, nullptr, instance, nullptr);
+    if (!window) {
+        return 1;
+    }
+    ShowWindow(window, show);
+    MSG message{};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(window, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    artwork.reset();
+    if (imageToken) Gdiplus::GdiplusShutdown(imageToken);
+    DeleteObject(titleFont);
+    DeleteObject(buttonFont);
+    DeleteObject(backgroundBrush);
+    return static_cast<int>(message.wParam);
+}

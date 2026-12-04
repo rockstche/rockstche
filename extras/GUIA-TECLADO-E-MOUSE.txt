@@ -1,0 +1,83 @@
+GUIA DE TECLADO E MOUSE - ROCKSTCHE (RTche)
+===========================================
+
+Para quem joga no teclado e mouse: cada tecla abaixo faz o mesmo que o
+botao do controle de Xbox indicado ao lado.
+
+ANTES DE COMECAR
+----------------
+- Clique com o botao esquerdo dentro da janela do jogo para prender o
+  mouse e controlar a camera. (Esse primeiro clique nao atira.)
+- Esc solta o mouse. F2 ou a tecla ' (aspas, ao lado do 1) prende e
+  solta o mouse quando quiser.
+- Se um controle estiver ligado, ele tambem funciona ao mesmo tempo.
+
+
+A PE
+----
+Tecla / Mouse              Controle        O que faz
+-------------------------  --------------  ---------------------------------
+W A S D                    Analogico esq.  Andar
+Mover o mouse              Analogico dir.  Mexer a camera / mirar
+Botao esquerdo do mouse    RT              Atirar / atacar
+Botao direito do mouse     LT              Mirar
+Botao do meio (rodinha)    R3              Olhar para tras / especial
+Girar a rodinha            LB (segurar)    Abre a roda de armas
+Shift (esq. ou dir.)       A               Correr
+Espaco                     X               Pular / escalar
+R                          B               Recarregar / golpe corpo a corpo
+F                          Y               Entrar / sair de veiculo
+Tab                        LB              Roda de armas
+Q                          RB              Se proteger (cobertura)
+Ctrl (esq. ou dir.)        L3              Agachar / modo furtivo
+C ou Caps Lock             R3              Olhar para tras / especial
+E                          Direcional ->   Interagir / conversar
+G                          Direcional <-   Arremessar
+M  ou  seta para cima      Direcional ^    Celular
+Z  ou  seta para baixo     Direcional v    Minimapa / roda de personagem
+V                          View            Trocar a camera
+P  ou  Esc                 Menu            Pausa / mapa
+
+
+DIRIGINDO (depois de entrar no veiculo com F)
+---------------------------------------------
+Tecla / Mouse              Controle        O que faz
+-------------------------  --------------  ---------------------------------
+W                          RT              Acelerar
+S                          LT              Frear / dar re
+A e D                      Analogico esq.  Virar
+Mover o mouse              Analogico dir.  Camera
+Q                          RB              Freio de mao
+Ctrl                       L3              Buzina
+Segurar botao direito      RB              Mirar de dentro do carro
+Segurar direito + esquerdo RT              Atirar de dentro do carro
+F                          Y               Sair do veiculo
+
+B                          (nada)          Corrige o modo: troca entre
+                                           "a pe" e "carro" sem apertar
+                                           nada no jogo
+
+Obs.: o jogo nao avisa ao motor quando voce entra ou sai do carro; a
+tecla F e que troca entre "a pe" e "dirigindo". Toda vez que o modo
+muda aparece um aviso no alto da tela: "MODO CARRO" (W acelera, S freia
+e da re) ou "MODO A PE" (mouse atira e mira).
+Se o modo ficar errado (por exemplo, o mouse acelerando o carro ou W
+nao acelerando), aperte B uma vez. O B so troca o modo e nao faz
+nada dentro do jogo, entao voce nao sai do carro.
+
+
+MENUS DO JOGO
+-------------
+Tecla                      Controle        O que faz
+-------------------------  --------------  ---------------------------------
+Setas                      Direcional      Andar pelas opcoes
+Enter                      A               Confirmar
+Backspace                  B               Voltar / cancelar
+Esc                        Menu            Fechar / pausar
+
+
+TECLAS DO MOTOR (nao sao do jogo)
+---------------------------------
+F1                         Menu de configuracoes do ROCKSTCHE
+F3                         Mostra / esconde o painel de desempenho
+F2 ou '                    Prende / solta o mouse
