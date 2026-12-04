@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.1.0** (04/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.2.0** (04/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -48,7 +48,7 @@ O motor é derivado do projeto **VIctory** (camada de compatibilidade de Xbox Se
 
 1. Baixe o zip da última versão em [Releases](../../releases).
 2. Extraia a pasta `ROCKSTCHE` inteira num SSD. `ROCKSTCHE.exe`, `ROCKSTCHE-motor.exe` e as pastas `fidelityfx` precisam ficar juntos.
-3. Dê dois cliques em `aplicar-ajustes.cmd` (só na primeira vez). Ele liga, só para o seu usuário do Windows, os ajustes que reduzem as travadas. Para desfazer, use `remover-ajustes.cmd`.
+3. (Opcional) Dê dois cliques em `aplicar-ajustes.cmd`, só na primeira vez. Ele liga, só para o seu usuário do Windows, os ajustes que reduzem as travadas. Desde a 1.2.0, o motor já escolhe sozinho quantas threads do processador usar. Para desfazer, use `remover-ajustes.cmd`.
 4. Abra o `ROCKSTCHE.exe`. O Windows pode avisar que o editor é desconhecido: clique em "Mais informações" e depois em "Executar assim mesmo".
 
 ---
@@ -186,6 +186,7 @@ cargo build --release --locked -p victory
 ## O que o ROCKSTCHE mudou no motor
 
 - **Ritmo de quadros:** menos travadas na montagem de shaders e no envio de trabalho para a placa.
+- **Processador (1.2.0):** o motor vê quantas threads o processador tem e divide o trabalho entre elas: metade traduz os comandos de desenho, um quarto cuida do terreno, e com 12 threads ou mais as threads de apoio ganham prioridade e dois quadros são preparados com antecedência. Num processador de 16 threads isso dá os mesmos valores do `aplicar-ajustes.cmd`, que deixou de ser necessário para isso.
 - **Texturas:** pool de memória de vídeo com blocos separados por tamanho, para reduzir buracos e o crescimento do pool.
 - **Memória:** cópias de memória do jogo que ficam paradas saem da placa e da RAM. As que o jogo usa muito ficam na placa quando há espaço.
 - **Texturas paradas (1.1.0):** quando a placa enche, o motor solta primeiro as texturas dos blocos mais vazios e deixa em paz os blocos cheios. Antes ele soltava e recarregava as mesmas texturas sem parar: num teste de 43 minutos, a troca caiu de ~40 GB para ~5 GB, e a parte da placa guardada na RAM do PC caiu cerca de 25%.
@@ -200,6 +201,7 @@ O trabalho em andamento é reduzir o uso de RAM, para rodar bem em PCs de 16 GB.
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.2.0** (04/12/2026): O motor vê quantas threads o processador tem e usa a maior parte delas: metade traduz os comandos de desenho, um quarto cuida do terreno, e com 12 threads ou mais as threads de apoio ganham prioridade e dois quadros são preparados com antecedência. Num teste, jogar com menos threads derrubou o FPS. O aplicar-ajustes.cmd passou a ser opcional.
 - **1.1.0** (04/12/2026): Menos memória: quando a placa enche, o motor solta primeiro as texturas dos blocos mais vazios e para de soltar e recarregar as mesmas texturas sem parar (num teste de 43 min, a troca caiu de ~40 GB para ~5 GB e a parte da placa guardada na RAM do PC caiu cerca de 25%). Launcher com perfis de save: vários saves e troca na tela inicial, sem importar nada. Ainda em teste em partidas longas; a 1.0.1 continua disponível nas releases.
 - **1.0.1** (04/12/2026): Launcher com visual novo: título e marca nas cores do ROCKSTCHE, botões com efeito ao passar o mouse, barra de título escura e ícone próprio.
 - **1.0.0** (04/12/2026): primeira versão pública.

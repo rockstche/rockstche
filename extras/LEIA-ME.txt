@@ -1,8 +1,9 @@
-﻿ROCKSTCHE 1.1.0 para Windows (04/12/2026)
+﻿ROCKSTCHE 1.2.0 para Windows (04/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
-2. Dê dois cliques em aplicar-ajustes.cmd (só na primeira vez). Ele liga os ajustes que reduzem as travadas.
+2. (Opcional) Dê dois cliques em aplicar-ajustes.cmd (só na primeira vez). Ele liga os ajustes que reduzem as travadas.
+   O motor já escolhe sozinho quantas threads do processador usar.
 3. Abra ROCKSTCHE.exe, entre em Configurações e clique em Escolher pasta.
 4. Escolha a pasta da sua instalação compatível, onde está game_scarlett_master.exe.
 5. Antes da primeira partida, aperte "Pré-carregar shaders" e espere terminar (alguns minutos).

@@ -143,6 +143,12 @@ pub(crate) fn prepare(args: &[String]) -> Result<Play> {
             set(k, &v);
         }
     }
+    // The work threads follow the processor (before the fixed settings, which
+    // then only fill what is left; a value already in the environment wins).
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+    for (k, v) in threads_for(threads) {
+        set(k, &v);
+    }
     for (k, v) in SETTINGS {
         set(k, v);
     }
@@ -164,6 +170,43 @@ pub(crate) fn prepare(args: &[String]) -> Result<Play> {
         set(k, &v.to_string_lossy());
     }
     Ok(Play { game, preload_only })
+}
+
+/// How many of the engine's work threads a processor with `threads` logical
+/// processors gets, so the game uses most of any CPU: half of them translate
+/// draw lists, a quarter lands, the submission is cut in as many parts as
+/// there are threads. With 12 or more, the helpers run at raised priority and
+/// two frames may be in flight. On 16 threads this is what the 04/12 test kept
+/// (8 / 4 / 16 / raised / 2: the game ran worse without it).
+fn threads_for(threads: usize) -> [(&'static str, String); 5] {
+    let many = threads >= 12;
+    [
+        ("VICTORY_THIN_THREADS", (threads / 2).clamp(2, 16).to_string()),
+        ("VICTORY_LAND_THREADS", (threads / 4).clamp(1, 8).to_string()),
+        ("VICTORY_JOIN_PARTS", threads.clamp(12, 32).to_string()),
+        ("VICTORY_HELPER_PRIORITY", if many { "1" } else { "0" }.to_owned()),
+        ("VICTORY_SUBMIT_FRAMES", if many { "2" } else { "1" }.to_owned()),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::threads_for;
+
+    fn values(threads: usize) -> Vec<String> {
+        threads_for(threads).into_iter().map(|(_, v)| v).collect()
+    }
+
+    #[test]
+    fn work_threads_follow_the_processor() {
+        // The 16-thread values the 04/12 test kept.
+        assert_eq!(values(16), ["8", "4", "16", "1", "2"]);
+        assert_eq!(values(12), ["6", "3", "12", "1", "2"]);
+        assert_eq!(values(8), ["4", "2", "12", "0", "1"]);
+        assert_eq!(values(4), ["2", "1", "12", "0", "1"]);
+        assert_eq!(values(32), ["16", "8", "32", "1", "2"]);
+        assert_eq!(values(64), ["16", "8", "32", "1", "2"]);
+    }
 }
 
 /// The profile file the launcher and the F1 menu write (`KEY=value` lines).
