@@ -1,0 +1,9 @@
+# 6871d6e4b3ac9a10.compute.hlsl: CS_TransmissionVolumetrics (a agua vista de cima). The program does not translate (a lane mask
+# read as data); the interface is the console layout's (user data 4 the table at slot 0, 5 the table at
+# slot 1, t252 and t253) and these lines. Sampler words from the samplers the .hlsl declares (s0-s5).
+sampler 0 00000092 00c00000 14000000 00000000  # samp_a
+sampler 1 00000092 00c00000 14500000 00000000  # samp_b
+sampler 2 00000000 00c00000 18500000 00000000  # samp_e
+sampler 3 000001b6 00c00000 18500000 00000000  # samp_d
+sampler 4 00003092 00c00000 18500000 00000000 compare  # samp_f: the comparison sampler
+sampler 5 00000092 00c00000 18500000 00000000  # samp_c
