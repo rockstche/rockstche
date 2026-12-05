@@ -1,0 +1,192 @@
+//! `play <game> [--preload-only]`: what the ROCKSTCHE launcher starts
+//! (`ROCKSTCHE-motor.exe play "<game>"`, with `VICTORY_HOME` its profile
+//! folder, `%LOCALAPPDATA%\ScarlettPC`).
+//!
+//! The launcher's choices are the `RTCHE_*` lines of the profile's
+//! `scarlett-pc-settings.txt` (its Configurações tab writes them); here they
+//! become this engine's own settings (`ROCKSTCHE_*`, the F10 menu's options)
+//! and the arguments of the `run` they stand for. A value already in the
+//! environment wins.
+//!
+//! Kept from the ROCKSTCHE engine: the picture fills a wider screen (the
+//! stretch), every logical core works, textures are never made coarser, the
+//! menus in Portuguese, the log beside the profile's other logs.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+/// The ROCKSTCHE profile file (`KEY=value` lines).
+const PROFILE: &str = "scarlett-pc-settings.txt";
+
+/// The title's id: its saves' folder under the data folder.
+const TITLE: &str = "7952987A";
+
+/// If this is a `play` command, sets the environment for it and returns the
+/// arguments of the `run` it stands for. Must run before logging starts: it
+/// names the log.
+pub(crate) fn args() -> Option<Result<Vec<String>>> {
+    let args: Vec<String> = std::env::args().collect();
+    (args.get(1).map(String::as_str) == Some("play")).then(|| prepare(&args))
+}
+
+fn prepare(args: &[String]) -> Result<Vec<String>> {
+    let game = PathBuf::from(args.get(2).context("play: the game's executable is missing")?);
+    let preload_only = args.iter().any(|a| a == "--preload-only");
+    let home = std::env::var_os("VICTORY_HOME").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("ScarlettPC")
+    });
+    let text = std::fs::read_to_string(home.join(PROFILE)).unwrap_or_default();
+    let get = |key: &str| {
+        text.lines()
+            .filter_map(|l| l.trim().split_once('='))
+            .filter(|(k, _)| k.trim() == key)
+            .map(|(_, v)| v.trim().to_owned())
+            .next_back()
+            .filter(|v| !v.is_empty())
+    };
+
+    let mut env: Vec<(&str, String)> = Vec::new();
+    let mut set = |k: &'static str, v: &str| env.push((k, v.to_owned()));
+
+    // Rendering: output size, upscaler and the scene's part of the output.
+    // "nativo" (the launcher's default): 1440p, FSR as anti-aliasing only.
+    let (output, upscaler, scale) = match get("RTCHE_FSR").as_deref() {
+        Some("qualidade") => ("2560x1440", "fsr", "0.667"),
+        Some("equilibrio") => ("2560x1440", "fsr", "0.58"),
+        Some("desempenho") => ("2560x1440", "fsr", "0.5"),
+        Some("1080nativo") => ("1920x1080", "off", ""),
+        Some("720p1080") => ("1920x1080", "fsr", "0.667"),
+        // A 4K output, the scene at 2560x1440.
+        Some("4kqualidade") => ("3840x2160", "fsr", "0.667"),
+        // A 4K output, the scene at 1920x1080 (as the game itself runs as a Series X).
+        Some("4kdesempenho") => ("3840x2160", "fsr", "0.5"),
+        _ => ("2560x1440", "fsr", "1.0"),
+    };
+    set("ROCKSTCHE_RESOLUTION", output);
+    set("ROCKSTCHE_UPSCALER", upscaler);
+    if !scale.is_empty() {
+        set("ROCKSTCHE_UPSCALER_SCALE", scale);
+    }
+    // Frame generation: FSR's (one picture between two frames).
+    match get("RTCHE_FG").as_deref() {
+        Some("fsr3" | "fsr4") if upscaler == "fsr" => {
+            set("ROCKSTCHE_FRAME_GENERATION", "2x");
+            set("ROCKSTCHE_FRAME_GENERATOR", "fsr");
+        }
+        _ => set("ROCKSTCHE_FRAME_GENERATION", "off"),
+    }
+    let fps = get("RTCHE_FPS").filter(|v| matches!(v.as_str(), "30" | "40" | "50" | "60"));
+    set("ROCKSTCHE_FRAME_RATE", fps.as_deref().unwrap_or("60"));
+    let windowed = get("RTCHE_WINDOW").as_deref() == Some("windowed");
+    set("ROCKSTCHE_DISPLAY_MODE", if windowed { "windowed" } else { "borderless" });
+    // The picture fills a wider screen, as the ROCKSTCHE engine's does.
+    set("ROCKSTCHE_STRETCH", "1");
+    if let Some(sens) = get("RTCHE_MOUSE").filter(|v| v.parse::<f32>().is_ok_and(|s| s > 0.0)) {
+        set("ROCKSTCHE_MOUSE_SENS", &sens);
+    }
+    // The launcher's "Painel F3 ao abrir": the performance panel from the start.
+    if get("RTCHE_PANEL").as_deref() == Some("1") {
+        set("ROCKSTCHE_PERF_OVERLAY", "1");
+    }
+    set("ROCKSTCHE_MOUSE_INVERT_Y", if get("RTCHE_INVERT").as_deref() == Some("1") { "1" } else { "0" });
+    // Never coarser textures than the game asks for.
+    set("ROCKSTCHE_TEXTURE_DETAIL", "0");
+    // Every logical core: shader making and storage reads.
+    set("ROCKSTCHE_PRELOAD_THREADS", "max");
+    set("ROCKSTCHE_LANGUAGE", "pt-BR");
+    set("ROCKSTCHE_PROMPTS", "auto");
+    set("ROCKSTCHE_DS_TRIGGERS", "1");
+
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    let logs = home.join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let game_dir = game.parent().map(Path::to_path_buf).unwrap_or_default();
+    // The saves where the launcher keeps them (its save profiles move
+    // `data\<title>\saves`).
+    let data = home.join("data");
+    let folders = [
+        ("ROCKSTCHE_GAME_DIR", game_dir),
+        ("ROCKSTCHE_CACHE_DIR", home.join("cache-rtche")),
+        ("ROCKSTCHE_DATA_DIR", data.clone()),
+        ("ROCKSTCHE_FSR_PATH", exe_dir.join("fidelityfx-fsr4")),
+        ("ROCKSTCHE_LOG_FILE", logs.join(format!("rockstche-{stamp}.log"))),
+    ];
+
+    for (k, v) in env {
+        if std::env::var_os(k).is_none_or(|v| v.is_empty()) {
+            // SAFETY: nothing else runs yet.
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+    for (k, v) in folders {
+        if std::env::var_os(k).is_none_or(|v| v.is_empty()) {
+            // SAFETY: nothing else runs yet.
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+    // The 70% save that comes with the package (`save-70`): for a player
+    // with no saves, the saves of the profile "perfil70", in use; for one
+    // with saves, that profile beside theirs, to pick in the launcher's
+    // Perfis. Never over a save there is.
+    let data = std::env::var_os("ROCKSTCHE_DATA_DIR").map_or(data, PathBuf::from);
+    let shipped = exe_dir.join("save-70");
+    if shipped.is_dir() {
+        let title = data.join(TITLE);
+        let saves = title.join("saves");
+        let profile = title.join("perfis").join("perfil70");
+        if !saves.exists() {
+            if copy_dir(&shipped, &saves).is_ok() {
+                let _ = std::fs::create_dir_all(&profile);
+                let marker = home.join("save-profile.txt");
+                if !marker.exists() {
+                    let _ = std::fs::write(marker, "perfil70\n");
+                }
+            }
+        } else if !profile.exists() {
+            let _ = copy_dir(&shipped, &profile.join("saves"));
+        }
+    }
+    let _ = std::env::set_current_dir(&exe_dir);
+
+    let me = args.first().cloned().unwrap_or_else(|| "rockstche".to_owned());
+    Ok(if preload_only {
+        // Every pipeline of earlier runs made, with no game running.
+        vec![me, "preload".to_owned()]
+    } else {
+        vec![me, "run".to_owned(), game.to_string_lossy().into_owned(), "--execute".to_owned(), "--".to_owned(), "-skipToIIS".to_owned()]
+    })
+}
+
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Leaves the console window Windows made for this process when the
+/// launcher started it (nothing else shares it): the log is in its file.
+pub(crate) fn hide_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    let mut ids = [0u32; 4];
+    // SAFETY: a buffer of that many ids.
+    let sharing = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
+    if sharing == 1 {
+        // SAFETY: no handle of the console is held.
+        unsafe { FreeConsole() };
+    }
+}

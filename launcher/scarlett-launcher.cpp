@@ -1,4 +1,4 @@
-#define UNICODE
+﻿#define UNICODE
 #define _UNICODE
 #include <windows.h>
 #include <shlobj.h>
@@ -98,20 +98,20 @@ struct GraphicSetting {
     const wchar_t* help;
     const char* key;
     int section;
-    Choice options[7];
+    Choice options[9]; // the last stays empty: the lists end there
 };
 // The RTche engine's own settings (read by `ROCKSTCHE-motor.exe play`, also
-// changed by F1 in the game). The first entry of each list, "Padrão", leaves
+// changed by F10 in the game). The first entry of each list, "Padrão", leaves
 // the profile without the line: the engine's own value.
 constexpr GraphicSetting Settings[] = {
     {L"Janela", L"Tela cheia sem borda ocupa o monitor todo. Em janela dá para ver a área de trabalho.",
      "RTCHE_WINDOW", 0, {{L"Tela cheia sem borda", "borderless"}, {L"Janela", "windowed"}}},
-    {L"Limite de FPS na tela", L"O máximo de quadros por segundo que o jogo mostra. Também muda pelo F1.",
+    {L"Limite de FPS na tela", L"O máximo de quadros por segundo que o jogo mostra. Também muda pelo F10.",
      "RTCHE_FPS", 0, {{L"30 FPS", "30"}, {L"40 FPS", "40"}, {L"50 FPS", "50"}, {L"60 FPS", "60"}}},
     {L"Painel F3 ao abrir", L"FPS, memória e processador no canto da tela. F3 liga e desliga no jogo.",
      "RTCHE_PANEL", 0, {{L"Ligado", "1"}, {L"Desligado", "0"}}},
     {L"Renderização", L"Em que resolução a cena é desenhada. Nativo dá a melhor imagem; os outros ganham FPS com o FSR 4.",
-     "RTCHE_FSR", 1, {{L"Nativo AA (1440p)", "nativo"}, {L"Qualidade (1080p → 1440p)", "qualidade"}, {L"Equilíbrio (960p → 1440p)", "equilibrio"}, {L"Desempenho (720p → 1440p)", "desempenho"}, {L"1080p nativo (sem upscale)", "1080nativo"}, {L"FSR (720p → 1080p)", "720p1080"}}},
+     "RTCHE_FSR", 1, {{L"Nativo AA (1440p)", "nativo"}, {L"Qualidade (1080p → 1440p)", "qualidade"}, {L"Equilíbrio (960p → 1440p)", "equilibrio"}, {L"Desempenho (720p → 1440p)", "desempenho"}, {L"1080p nativo (sem upscale)", "1080nativo"}, {L"FSR (720p → 1080p)", "720p1080"}, {L"Qualidade 4K (1440p → 4K)", "4kqualidade"}, {L"Desempenho 4K (1080p → 4K)", "4kdesempenho"}}},
     {L"Geração de quadros", L"Cria quadros entre os reais: mais FPS na tela, um pouco mais de atraso. FSR 4 FG só nas RX 9000.",
      "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"Desligada", "0"}}},
     {L"Sensibilidade do mouse", L"A velocidade da câmera com o mouse.",
@@ -282,7 +282,7 @@ bool VictoryIsRunning()
 
 // ---------------------------------------------------------------------------
 // Modo espera: while the game runs, background programs get low CPU priority
-// and their memory is trimmed (it comes back from the page file when they
+// and their memory is trimmed (and every other program of the session's, again each minute) (it comes back from the page file when they
 // are used). Nothing is closed. Everything is put back when the game exits.
 // Never touched: Windows itself, Explorer, the antivirus, Claude.
 constexpr UINT GameEnded = WM_APP + 1;
@@ -333,6 +333,63 @@ void SetEfficiency(HANDLE process, bool on)
     SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state));
 }
 
+// Never trimmed: the game and this launcher, Windows' own desktop, sound,
+// input and security, the console windows and Claude.
+constexpr const wchar_t* NeverTrim[] = {
+    L"ROCKSTCHE-motor.exe", L"ROCKSTCHE.exe", L"explorer.exe", L"dwm.exe", L"csrss.exe", L"winlogon.exe",
+    L"audiodg.exe", L"MsMpEng.exe", L"NisSrv.exe", L"SecurityHealthService.exe", L"SecurityHealthSystray.exe",
+    L"ctfmon.exe", L"TextInputHost.exe", L"conhost.exe", L"OpenConsole.exe", L"WindowsTerminal.exe",
+    L"claude.exe", L"fontdrvhost.exe", L"sihost.exe", L"LogonUI.exe",
+};
+
+// Every other process of this session gives its memory back (Windows keeps
+// it in the page file and brings it back when the program uses it): nothing
+// is closed, nothing changes in Windows' settings. Returns the bytes freed.
+size_t TrimEverything(DWORD gamePid)
+{
+    DWORD session = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return 0;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W entry{sizeof(entry)};
+    size_t freed = 0;
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (entry.th32ProcessID == gamePid || entry.th32ProcessID == GetCurrentProcessId()) continue;
+            DWORD theirs = 0;
+            if (!ProcessIdToSessionId(entry.th32ProcessID, &theirs) || theirs != session) continue;
+            bool skip = false;
+            for (const wchar_t* name : NeverTrim) {
+                if (_wcsicmp(entry.szExeFile, name) == 0) { skip = true; break; }
+            }
+            if (skip) continue;
+            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, FALSE, entry.th32ProcessID);
+            if (!process) continue;
+            PROCESS_MEMORY_COUNTERS before{sizeof(before)};
+            const bool measured = GetProcessMemoryInfo(process, &before, sizeof(before)) != 0;
+            EmptyWorkingSet(process);
+            PROCESS_MEMORY_COUNTERS after{sizeof(after)};
+            if (measured && GetProcessMemoryInfo(process, &after, sizeof(after)) && after.WorkingSetSize < before.WorkingSetSize) {
+                freed += before.WorkingSetSize - after.WorkingSetSize;
+            }
+            CloseHandle(process);
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return freed;
+}
+
+// While the game runs: the trim again every minute (programs grow back).
+DWORD WINAPI KeepTrimming(void* game)
+{
+    const DWORD pid = GetProcessId(static_cast<HANDLE>(game));
+    while (WaitForSingleObject(static_cast<HANDLE>(game), 60000) == WAIT_TIMEOUT) {
+        TrimEverything(pid);
+    }
+    CloseHandle(static_cast<HANDLE>(game));
+    return 0;
+}
+
 void StandbyOn(DWORD gamePid)
 {
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -369,6 +426,8 @@ void StandbyOn(DWORD gamePid)
     CloseHandle(snapshot);
     StandbyLog(L"jogo aberto: " + std::to_wstring(count) + L" processos em modo espera, " +
                std::to_wstring(freed >> 20) + L" MB de RAM liberados");
+    const size_t all = TrimEverything(gamePid);
+    StandbyLog(L"todos os outros programas da sessão enxugados: " + std::to_wstring(all >> 20) + L" MB de RAM liberados");
 }
 
 void StandbyOff()
@@ -689,6 +748,12 @@ void Launch(HWND window, bool preload)
     // everything back when the game closes.
     StandbyOn(process.dwProcessId);
     gameProcess = process.hProcess;
+    HANDLE watched = nullptr;
+    if (DuplicateHandle(GetCurrentProcess(), gameProcess, GetCurrentProcess(), &watched,
+                        SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
+        HANDLE trimmer = CreateThread(nullptr, 0, KeepTrimming, watched, 0, nullptr);
+        if (trimmer) CloseHandle(trimmer); else CloseHandle(watched);
+    }
     ShowWindow(window, SW_HIDE);
     HANDLE waiter = CreateThread(nullptr, 0, WaitForGame, window, 0, nullptr);
     if (waiter) {
@@ -1139,7 +1204,7 @@ void PaintSettings(HWND window, Gdiplus::Graphics& g)
     // At the foot of the list: when the choices count.
     Accent(g, 24, bottom - 104, 3, 16);
     Txt(g, L"QUANDO VALE", Gdiplus::RectF(34, bottom - 106, SideW - 58.0f, 18), 11.5f, 1, Orange);
-    Txt(g, L"Ao abrir o jogo. No jogo, o F1 muda as mesmas opções.",
+    Txt(g, L"Ao abrir o jogo. No jogo, o F10 muda as mesmas opções.",
         Gdiplus::RectF(24, bottom - 82, SideW - 48.0f, 60), 12.5f, 0, Grey, Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentNear, true);
 
     const auto& section = Sections[currentSection];
@@ -1465,7 +1530,7 @@ void DefaultStatus()
 {
     std::wstring profile;
     try { profile = ActiveProfile(); } catch (const std::exception&) {}
-    statusText = L"Perfil de save: " + profile + L".  F1 no jogo abre as configurações, F3 mostra os FPS.";
+    statusText = L"Perfil de save: " + profile + L".  F10 no jogo abre as configurações, F3 mostra os FPS.";
     statusTitle.clear();
 }
 

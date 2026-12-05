@@ -1,83 +1,49 @@
-GUIA DE TECLADO E MOUSE - ROCKSTCHE (RTche)
-===========================================
+GUIA DE TECLADO E MOUSE - ROCKSTCHE
+===================================
 
-Para quem joga no teclado e mouse: cada tecla abaixo faz o mesmo que o
-botao do controle de Xbox indicado ao lado.
+Cada tecla abaixo faz o mesmo que o botao do controle de Xbox indicado ao lado.
 
 ANTES DE COMECAR
 ----------------
-- Clique com o botao esquerdo dentro da janela do jogo para prender o
-  mouse e controlar a camera. (Esse primeiro clique nao atira.)
-- Esc solta o mouse. F2 ou a tecla ' (aspas, ao lado do 1) prende e
-  solta o mouse quando quiser.
-- Se um controle estiver ligado, ele tambem funciona ao mesmo tempo.
+- Espere os shaders terminarem de montar (a contagem no alto da tela) e
+  clique com o botao esquerdo dentro da janela do jogo para prender o mouse.
+- Para soltar o mouse: F10 (abre as configuracoes do motor) ou Alt + Tab.
+- Se um controle estiver ligado, ele tambem funciona (Xbox, DualSense e DualShock 4).
 
 
-A PE
-----
-Tecla / Mouse              Controle        O que faz
--------------------------  --------------  ---------------------------------
-W A S D                    Analogico esq.  Andar
-Mover o mouse              Analogico dir.  Mexer a camera / mirar
-Botao esquerdo do mouse    RT              Atirar / atacar
-Botao direito do mouse     LT              Mirar
-Botao do meio (rodinha)    R3              Olhar para tras / especial
-Girar a rodinha            LB (segurar)    Abre a roda de armas
-Shift (esq. ou dir.)       A               Correr
-Espaco                     X               Pular / escalar
-R                          B               Recarregar / golpe corpo a corpo
-F                          Y               Entrar / sair de veiculo
-Tab                        LB              Roda de armas
-Q                          RB              Se proteger (cobertura)
-Ctrl (esq. ou dir.)        L3              Agachar / modo furtivo
-C ou Caps Lock             R3              Olhar para tras / especial
-E                          Direcional ->   Interagir / conversar
-G                          Direcional <-   Arremessar
-M  ou  seta para cima      Direcional ^    Celular
-Z  ou  seta para baixo     Direcional v    Minimapa / roda de personagem
-V                          View            Trocar a camera
-P  ou  Esc                 Menu            Pausa / mapa
-
-
-DIRIGINDO (depois de entrar no veiculo com F)
----------------------------------------------
-Tecla / Mouse              Controle        O que faz
--------------------------  --------------  ---------------------------------
-W                          RT              Acelerar
-S                          LT              Frear / dar re
-A e D                      Analogico esq.  Virar
-Mover o mouse              Analogico dir.  Camera
-Q                          RB              Freio de mao
-Ctrl                       L3              Buzina
-Segurar botao direito      RB              Mirar de dentro do carro
-Segurar direito + esquerdo RT              Atirar de dentro do carro
-F                          Y               Sair do veiculo
-
-B                          (nada)          Corrige o modo: troca entre
-                                           "a pe" e "carro" sem apertar
-                                           nada no jogo
-
-Obs.: o jogo nao avisa ao motor quando voce entra ou sai do carro; a
-tecla F e que troca entre "a pe" e "dirigindo". Toda vez que o modo
-muda aparece um aviso no alto da tela: "MODO CARRO" (W acelera, S freia
-e da re) ou "MODO A PE" (mouse atira e mira).
-Se o modo ficar errado (por exemplo, o mouse acelerando o carro ou W
-nao acelerando), aperte B uma vez. O B so troca o modo e nao faz
-nada dentro do jogo, entao voce nao sai do carro.
+A PE E DIRIGINDO
+----------------
+Tecla / Mouse                    Controle        O que faz
+-------------------------------  --------------  -----------------------------------
+W A S D                          Analogico esq.  Andar / virar o carro
+Mover o mouse (ou I J K L)       Analogico dir.  Camera / mirar
+Botao esquerdo (ou X)            RT              Atirar / acelerar
+Botao direito (ou Z)             LT              Mirar / frear e dar re
+Shift esquerdo                   A               Correr
+Espaco                           X               Pular / freio de mao
+R ou Backspace                   B               Recarregar / voltar
+F                                Y               Entrar / sair de veiculo
+E                                Direcional ->   Interagir
+Tab ou botao lateral 4           LB              Roda de armas
+Q ou botao lateral 5             RB              Se proteger (cobertura)
+Rodinha do mouse                 Direcional <->  Trocar de arma
+Ctrl esquerdo                    L3              Agachar / modo furtivo
+C ou botao do meio               R3              Olhar para tras
+1 2 3 4 (ou as setas)            Direcional      Celular e direcional
+V                                View            Trocar a camera
+Esc, P ou M                      Menu            Pausa / mapa
 
 
 MENUS DO JOGO
 -------------
-Tecla                      Controle        O que faz
--------------------------  --------------  ---------------------------------
-Setas                      Direcional      Andar pelas opcoes
-Enter                      A               Confirmar
-Backspace                  B               Voltar / cancelar
-Esc                        Menu            Fechar / pausar
+Setas                            Direcional      Andar pelas opcoes
+Enter                            A               Confirmar
+Backspace                        B               Voltar / cancelar
+Esc                              Menu            Fechar / pausar
 
 
 TECLAS DO MOTOR (nao sao do jogo)
 ---------------------------------
-F1                         Menu de configuracoes do ROCKSTCHE
-F3                         Mostra / esconde o painel de desempenho
-F2 ou '                    Prende / solta o mouse
+F10                              Configuracoes do ROCKSTCHE (solta o mouse)
+F3                               Mostra / esconde o painel de desempenho
+Alt + Enter                      Troca entre janela e tela cheia

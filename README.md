@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.3.0** (05/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.4.0** (05/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -16,30 +16,27 @@ O motor é derivado do projeto **VIctory** (camada de compatibilidade de Xbox Se
 
 | Item | Situação |
 |---|---|
-| **Placa de vídeo** | **Otimizado apenas para AMD Radeon** (RDNA2, RDNA3 e RDNA4). NVIDIA e Intel **não são suportadas** por enquanto. |
-| **Memória RAM** | **No momento, pede 32 GB.** Com 16 GB o jogo abre, mas trava bastante. A redução de memória é o trabalho em andamento. |
-| **Memória de vídeo** | 16 GB recomendados. Com menos, o motor joga mais coisa para a RAM e trava mais. |
-| **Resolução** | Todos os modos do launcher foram testados: Nativo AA (1440p), Qualidade (1080p → 1440p), Equilíbrio (960p → 1440p), Desempenho (720p → 1440p), 1080p nativo e FSR (720p → 1080p), com e sem geração de quadros. |
-| **Desempenho de referência** | Ryzen 7 9800X3D + RX 7800 XT 16 GB + 32 GB DDR5, 1440p: cerca de 20 a 25 FPS, sem device-lost em partidas de mais de 1h30. |
-| **Estado** | Experimental. Jogável, mas com os problemas listados abaixo. |
+| **Placa de vídeo** | **No momento funciona só em AMD Radeon** (RDNA2, RDNA3 e RDNA4). **A versão para NVIDIA está sendo ajustada.** Intel não é suportada. |
+| **Memória RAM** | **Cerca de 12 GB em uso durante o jogo** (antes eram ~25 GB). 16 GB de RAM já bastam. |
+| **Memória de vídeo** | 16 GB recomendados. Num teste de 10 minutos em 4K, só ~1 GB da placa foi para a RAM do PC. |
+| **Resolução** | Nativo AA (1440p), Qualidade (1080p → 1440p), Equilíbrio, Desempenho, 1080p nativo, FSR (720p → 1080p), Qualidade 4K (1440p → 4K) e Desempenho 4K (1080p → 4K), com e sem geração de quadros. |
+| **Desempenho de referência** | Ryzen 7 9800X3D + RX 7800 XT 16 GB + 32 GB DDR5, Qualidade 4K: cerca de 21-22 FPS estáveis, pior momento 17 FPS, poucas travadas. |
+| **Estado** | Experimental. Jogável. |
 
 ### Problemas conhecidos
 
-- **A memória cresce com o tempo de jogo.** Depois de 40-50 minutos, o uso de RAM e de VRAM aumenta e o FPS pode cair de ~25 para ~18. Fechar e abrir o jogo de novo resolve na hora. É o principal foco de trabalho agora.
-- **Neblina azul com pontos brancos** dentro de algumas lojas e academias **de dia** (à noite não aparece). É um defeito de desenho do efeito de luz e ainda não foi resolvido.
-- **Travadas na primeira vez que se visita um lugar,** enquanto os shaders são montados. Da segunda vez em diante fica mais liso. Use "Pré-carregar shaders" antes da primeira partida.
-- De vez em quando: rostos de NPC com aparência "pintada" e vértices piscando por um instante em algum veículo.
+- **Na primeira vez, o pré-carregamento dos shaders demora** (são mais de 97 mil). Depois fica guardado: da segunda vez em diante leva poucos minutos, e o jogo chega ao menu em segundos.
+- O pré-carregamento é refeito quando o motor muda de versão ou quando o driver da AMD é atualizado.
 
 ---
-
 ## Requisitos
 
 - **Windows 11** (o Windows 10 pode funcionar, mas não é testado).
-- **Placa AMD Radeon** com DirectX 12 Ultimate (Shader Model 6.6 e mesh shaders): RX 6000, RX 7000 ou RX 9000, com o **driver AMD Adrenalin atualizado**.
-- **32 GB de RAM** (veja "Situação atual").
+- **Placa AMD Radeon** com DirectX 12 Ultimate (Shader Model 6.6 e mesh shaders): RX 6000, RX 7000 ou RX 9000, com o **driver AMD Adrenalin atualizado**. NVIDIA ainda não (está sendo ajustada).
+- **16 GB de RAM** ou mais (o jogo usa cerca de 12 GB).
 - **Arquivo de paginação do Windows ligado**, de preferência num SSD.
 - **SSD** para a pasta do ROCKSTCHE e para o jogo.
-- **Microsoft Visual C++ Redistributable 2015-2022 (x64).** A maioria dos PCs já tem. Se aparecer erro de `VCRUNTIME140.dll` ou `MSVCP140.dll`, instale pelo site da Microsoft.
+- As bibliotecas do Visual C++ e o DirectX 12 atualizado (Agility SDK) já vêm no zip.
 - A sua própria instalação compatível do jogo, a pasta que tem `game_scarlett_master.exe`.
 
 ---
@@ -47,8 +44,8 @@ O motor é derivado do projeto **VIctory** (camada de compatibilidade de Xbox Se
 ## Instalação (primeira vez)
 
 1. Baixe o zip da última versão em [Releases](../../releases).
-2. Extraia a pasta `ROCKSTCHE` inteira num SSD. `ROCKSTCHE.exe`, `ROCKSTCHE-motor.exe` e as pastas `fidelityfx` precisam ficar juntos.
-3. (Opcional) Dê dois cliques em `aplicar-ajustes.cmd`, só na primeira vez. Ele liga, só para o seu usuário do Windows, os ajustes que reduzem as travadas. Desde a 1.2.0, o motor já escolhe sozinho quantas threads do processador usar. Para desfazer, use `remover-ajustes.cmd`.
+2. Extraia a pasta `ROCKSTCHE` inteira num SSD. Tudo o que vem nela precisa ficar junto.
+3. Clique em **Pré-carregar shaders** antes da primeira partida (veja abaixo).
 4. Abra o `ROCKSTCHE.exe`. O Windows pode avisar que o editor é desconhecido: clique em "Mais informações" e depois em "Executar assim mesmo".
 
 ---
@@ -67,12 +64,12 @@ Embaixo da capa ficam quatro quadros. Cada um tem um atalho em laranja que leva 
 |---|---|
 | **Perfil de save** | Qual save o jogo vai usar, com a lista para trocar. **Gerenciar ›** abre a aba Perfis. |
 | **Tela e renderização** | A renderização, a geração de quadros, o limite de FPS e a janela escolhidos. **Configurar ›** abre as configurações. |
-| **Shaders e cache** | **Pré-carregar ›** monta os shaders antes de jogar, numa janela de comandos onde dá para acompanhar o progresso. Faça isso **antes da primeira partida** e depois de trocar de versão ou de driver. Quando termina, aparece "Pré-carregamento concluído". |
+| **Shaders e cache** | **Pré-carregar ›** monta todos os shaders antes de jogar, com todos os núcleos do processador e sem abrir o jogo, numa janela que mostra quantos já estão prontos e quantos faltam. Faça isso **antes da primeira partida** e depois de trocar de versão ou de driver. Com tudo pronto, o jogo chega ao menu em segundos. |
 | **Pasta do jogo** | "Encontrada", em verde, com o caminho, ou "Não escolhida". **Alterar ›** abre a escolha da pasta. |
 
 **ABRIR JOGO** abre o jogo com a pasta e as configurações escolhidas. O launcher some enquanto você joga e volta quando o jogo fecha.
 
-Dentro do jogo: **F1** abre as configurações do motor e **F3** mostra o painel de FPS e memória.
+Dentro do jogo: **F10** abre as configurações do motor, **F3** mostra o painel de FPS e memória (RAM e placa) e **Alt + Enter** troca entre janela e tela cheia.
 
 ### Escolher a pasta do jogo (carregar o jogo no launcher)
 
@@ -105,20 +102,20 @@ Dá para ter vários saves (por exemplo, um para cada pessoa da casa) e trocar e
 3. Para criar um perfil, clique em **Novo perfil** (aba Perfis) e digite o nome (até 24 letras ou números). Ele começa vazio: o jogo começa do zero, ou você usa **Importar save** com esse perfil escolhido.
 4. **Abrir pasta dos saves** abre no Explorer a pasta do save em uso.
 
-O primeiro perfil se chama **Principal** e é o save que você já tinha. O save do perfil escolhido fica em `data\7952987A\saves`. Os outros ficam guardados em `data\7952987A\perfis\<nome>\saves` e voltam para o lugar quando você os escolhe.
+O zip traz um **save com 70% do jogo** para testar, no perfil **perfil70**. Se você ainda não tem save, ele vira o seu save; se já tem, o seu fica como está e o perfil70 aparece na aba Perfis para escolher. O primeiro perfil, **Principal**, é o save que você já tinha. O save do perfil escolhido fica em `data\7952987A\saves`. Os outros ficam guardados em `data\7952987A\perfis\<nome>\saves` e voltam para o lugar quando você os escolhe.
 
 ### Aba Configurações
 
-À esquerda ficam as seções. Cada opção tem uma explicação curta, e embaixo o **Resumo ativo** mostra com o que o jogo vai abrir. A opção é salva na hora em que você troca e vale na próxima vez que clicar em **ABRIR JOGO**. Dentro do jogo, o **F1** muda as mesmas opções.
+À esquerda ficam as seções. Cada opção tem uma explicação curta, e embaixo o **Resumo ativo** mostra com o que o jogo vai abrir. A opção é salva na hora em que você troca e vale na próxima vez que clicar em **ABRIR JOGO**. Dentro do jogo, o **F10** muda as mesmas opções.
 
-Cada opção começa em **Padrão**, que deixa a escolha do motor (ou a que você fez antes no F1 do jogo).
+Cada opção começa em **Padrão**, que deixa a escolha do motor (ou a que você fez antes no F10 do jogo).
 
 | Seção | Opção | Escolhas |
 |---|---|---|
 | **Tela e saída** | **Janela** | Tela cheia sem borda · Janela |
 | | **Limite de FPS na tela** | 30 · 40 · 50 · 60 FPS |
 | | **Painel F3 ao abrir** | Ligado · Desligado |
-| **Renderização** | **Renderização** | Nativo AA (1440p) · Qualidade (1080p → 1440p) · Equilíbrio (960p → 1440p) · Desempenho (720p → 1440p) · 1080p nativo (sem upscale) · FSR (720p → 1080p) |
+| **Renderização** | **Renderização** | Nativo AA (1440p) · Qualidade (1080p → 1440p) · Equilíbrio (960p → 1440p) · Desempenho (720p → 1440p) · 1080p nativo (sem upscale) · FSR (720p → 1080p) · Qualidade 4K (1440p → 4K) · Desempenho 4K (1080p → 4K) |
 | | **Geração de quadros** | FSR 3 FG (2×) · FSR 4 FG (só RX 9000) · Desligada |
 | **Controles** | **Sensibilidade do mouse** | 1.0 · 1.5 · 2.0 · 2.5 · 3.0 · 4.0 |
 | | **Inverter mouse Y** | Não · Sim |
@@ -128,7 +125,7 @@ A geração de quadros é escolhida à parte. Nas opções em 1080p ela fica des
 
 ### Modo espera (automático)
 
-Enquanto o jogo está aberto, o launcher baixa a prioridade e libera a memória de programas em segundo plano: navegadores (Chrome, Edge, Firefox, Opera, Brave, Vivaldi), Steam, Epic, OneDrive, Teams, WhatsApp, Telegram, Discord e Spotify. **Nada é fechado.** Quando o jogo fecha, tudo volta ao normal. O Windows, o Explorer e o antivírus nunca são mexidos.
+Enquanto o jogo está aberto, o launcher baixa a prioridade dos programas em segundo plano (navegadores, Steam, Epic, OneDrive, Teams, WhatsApp, Telegram, Discord, Spotify) e, a cada minuto, libera a memória parada de todos os outros programas abertos. **Nada é fechado.** Quando o jogo fecha, tudo volta ao normal. O Windows, o Explorer e o antivírus nunca são mexidos.
 
 ### Onde ficam os arquivos
 
@@ -160,8 +157,11 @@ Os controles de teclado e mouse estão em [extras/GUIA-TECLADO-E-MOUSE.txt](extr
 |---|---|
 | `ROCKSTCHE.exe` | O launcher |
 | `ROCKSTCHE-motor.exe` | O motor |
-| `fidelityfx\` e `fidelityfx-fsr4\` | Bibliotecas AMD FidelityFX (FSR), com a licença da AMD em cada pasta |
-| `aplicar-ajustes.cmd` / `remover-ajustes.cmd` | Ligam e desligam os ajustes de desempenho (variáveis de ambiente do seu usuário do Windows) |
+| `fidelityfx-fsr4\` | Bibliotecas AMD FidelityFX (FSR), com a licença da AMD |
+| `D3D12\` | Agility SDK da Microsoft (DirectX 12 atualizado, usado só pelo motor) |
+| `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` | Bibliotecas do Visual C++ da Microsoft |
+| `shader-replace\` | Shaders corrigidos que o motor usa no lugar de alguns do jogo |
+| `save-70\` | Save com 70% do jogo, para testar (perfil `perfil70`) |
 | `rockstche-marca.ico` | Ícone do ROCKSTCHE (o launcher usa na barra de título e na barra de tarefas; serve também para um atalho) |
 | `fontes\` | Código-fonte do motor e do launcher, o mesmo deste repositório |
 | `LEIA-ME.txt` e `GUIA-TECLADO-E-MOUSE.txt` | Instruções |
@@ -174,9 +174,9 @@ Os controles de teclado e mouse estão em [extras/GUIA-TECLADO-E-MOUSE.txt](extr
 |---|---|
 | `motor/` | Código-fonte do motor (Rust) |
 | `launcher/` | Código-fonte do launcher `ROCKSTCHE.exe` (C++) |
-| `extras/` | Leia-me, guia de controles, scripts de ajuste e banner |
+| `extras/` | Leia-me, guia de controles e banner |
 
-Os executáveis e as DLLs da AMD não ficam no repositório, só no zip das releases.
+Os executáveis, as DLLs e o save não ficam no repositório, só no zip das releases.
 
 ### Compilar o motor
 
@@ -185,31 +185,29 @@ Os executáveis e as DLLs da AMD não ficam no repositório, só no zip das rele
 3. Na pasta `motor`, rode:
 
 ```
-cargo build --release --locked -p victory
+cargo build --release --locked -p rockstche
 ```
 
-4. Renomeie `target\release\victory.exe` para `ROCKSTCHE-motor.exe` e coloque-o ao lado do `ROCKSTCHE.exe`.
+4. Renomeie `target\release\rockstche.exe` para `ROCKSTCHE-motor.exe` e coloque-o ao lado do `ROCKSTCHE.exe`.
 
 ---
 
 ## O que o ROCKSTCHE mudou no motor
 
-- **Ritmo de quadros:** menos travadas na montagem de shaders e no envio de trabalho para a placa.
-- **Processador (1.2.0):** o motor vê quantas threads o processador tem e divide o trabalho entre elas: metade traduz os comandos de desenho, um quarto cuida do terreno, e com 12 threads ou mais as threads de apoio ganham prioridade e dois quadros são preparados com antecedência. Num processador de 16 threads isso dá os mesmos valores do `aplicar-ajustes.cmd`, que deixou de ser necessário para isso.
-- **Texturas:** pool de memória de vídeo com blocos separados por tamanho, para reduzir buracos e o crescimento do pool.
-- **Memória:** cópias de memória do jogo que ficam paradas saem da placa e da RAM. As que o jogo usa muito ficam na placa quando há espaço.
-- **Texturas paradas (1.1.0):** quando a placa enche, o motor solta primeiro as texturas dos blocos mais vazios e deixa em paz os blocos cheios. Antes ele soltava e recarregava as mesmas texturas sem parar: num teste de 43 minutos, a troca caiu de ~40 GB para ~5 GB, e a parte da placa guardada na RAM do PC caiu cerca de 25%.
-- **Launcher próprio,** em português, com pré-carregamento de shaders, perfis de save e pausa de programas em segundo plano.
-
-O trabalho em andamento é reduzir o uso de RAM, para rodar bem em PCs de 16 GB.
+- **Motor novo (1.4.0), também baseado no VIctory:** usa cerca de **12 GB de RAM** em vez de ~25 GB. As texturas saem da RAM do PC depois de irem para a placa, e a memória do jogo só é ocupada quando é usada. A placa é mantida abaixo do limite dela, e só ~1 GB transborda para a RAM do PC.
+- **Menos travadas:** num teste de 10 minutos em 4K, 9 quadros acima de 100 ms (antes, 30), com FPS estável.
+- **Pré-carregamento de verdade:** o botão do launcher monta todas as pipelines (mais de 97 mil) com todos os núcleos, sem abrir o jogo. Com elas prontas, o jogo chega ao menu em segundos.
+- **Cache que dura mais:** mudar só os comentários ou a organização do código não obriga mais a montar os shaders de novo.
+- **Painel de desempenho no F3,** com visual ROCKSTCHE: FPS, tempo de quadro, piores quadros, RAM, memória da placa e pipelines.
+- **Launcher próprio,** em português, com pré-carregamento, perfis de save, perfis 4K e modo espera que libera a memória dos outros programas enquanto o jogo roda.
 
 ---
-
 ## Versões
 
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.4.0** (05/12/2026): Motor novo, também baseado no VIctory. RAM: cerca de 12 GB em uso no jogo (antes ~25 GB), e só ~1 GB da placa vai para a RAM do PC. Menos travadas: em 10 min em 4K, 9 quadros acima de 100 ms (antes 30), com 21-22 FPS estáveis numa RX 7800 XT. Pré-carregar shaders de verdade: monta as mais de 97 mil pipelines com todos os núcleos, sem abrir o jogo, e depois o jogo chega ao menu em segundos (na primeira vez demora mais). Painel de desempenho no F3 com visual novo; configurações do motor no F10. Perfis 4K (1440p → 4K e 1080p → 4K). O modo espera libera a memória dos outros programas enquanto o jogo roda. Vem um save de 70% para testar (perfil perfil70).
 - **1.3.0** (05/12/2026): Launcher novo com abas JOGAR, CONFIGURAÇÕES e PERFIS, capa nova e opções com explicação em português: tela, renderização, geração de quadros, mouse, pasta do jogo, shaders e logs. Cada opção é salva na hora e o resumo mostra com o que o jogo vai abrir. O motor é o mesmo da 1.2.0.
 - **1.2.0** (04/12/2026): O motor vê quantas threads o processador tem e usa a maior parte delas: metade traduz os comandos de desenho, um quarto cuida do terreno, e com 12 threads ou mais as threads de apoio ganham prioridade e dois quadros são preparados com antecedência. Num teste, jogar com menos threads derrubou o FPS. O aplicar-ajustes.cmd passou a ser opcional.
 - **1.1.0** (04/12/2026): Menos memória: quando a placa enche, o motor solta primeiro as texturas dos blocos mais vazios e para de soltar e recarregar as mesmas texturas sem parar (num teste de 43 min, a troca caiu de ~40 GB para ~5 GB e a parte da placa guardada na RAM do PC caiu cerca de 25%). Launcher com perfis de save: vários saves e troca na tela inicial, sem importar nada. Ainda em teste em partidas longas; a 1.0.1 continua disponível nas releases.
@@ -221,5 +219,5 @@ O número da versão muda a cada atualização publicada: o do meio sobe quando 
 ## Licença
 
 - Motor e launcher: **GPL-3.0-or-later** ([LICENSE](LICENSE)). Quem distribuir uma versão modificada precisa distribuir também o código-fonte.
-- Partes portadas de outros projetos mantêm o aviso de licença no próprio arquivo.
+- O motor é baseado no VIctory e segue a mesma licença.
 - AMD FidelityFX: licença da AMD, incluída no zip.
