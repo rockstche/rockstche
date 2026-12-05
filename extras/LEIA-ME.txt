@@ -1,19 +1,20 @@
-﻿ROCKSTCHE 1.2.0 para Windows (04/12/2026)
+﻿ROCKSTCHE 1.3.0 para Windows (05/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
 2. (Opcional) Dê dois cliques em aplicar-ajustes.cmd (só na primeira vez). Ele liga os ajustes que reduzem as travadas.
    O motor já escolhe sozinho quantas threads do processador usar.
-3. Abra ROCKSTCHE.exe, entre em Configurações e clique em Escolher pasta.
+3. Abra ROCKSTCHE.exe, vá na aba Configurações → Jogo e cache e clique em Escolher pasta.
 4. Escolha a pasta da sua instalação compatível, onde está game_scarlett_master.exe.
 5. Antes da primeira partida, aperte "Pré-carregar shaders" e espere terminar (alguns minutos).
-6. Clique em Voltar e em Abrir jogo. A pasta escolhida fica lembrada.
+6. Volte à aba Jogar e clique em Abrir jogo. A pasta escolhida fica lembrada.
+   As opções de tela, renderização e mouse ficam na aba Configurações e valem ao abrir o jogo.
 
 Na primeira partida, cada lugar novo ainda pode dar pequenas travadas enquanto os shaders são montados.
 Eles ficam guardados, e da segunda vez em diante fica mais liso.
 
 PERFIS DE SAVE
-Na tela inicial, em "Perfil de save", escolha qual save o jogo usa (com o jogo fechado).
+Na aba Jogar (quadro "Perfil de save") ou na aba Perfis, escolha qual save o jogo usa (com o jogo fechado).
 "Novo perfil" cria um save vazio com o nome que você digitar. O primeiro perfil, "Principal", é o save que você já tinha.
 
 REQUISITOS
@@ -24,7 +25,7 @@ REQUISITOS
   reclamar de VCRUNTIME140.dll ou MSVCP140.dll, instale pelo site da Microsoft.
 
 O QUE VEM NO PACOTE
-- ROCKSTCHE.exe: o launcher.
+- ROCKSTCHE.exe: o launcher (rockstche-capa.png é a imagem da aba Jogar).
 - ROCKSTCHE-motor.exe: o motor (baseado no VIctory, GPL-3.0).
 - fidelityfx\ e fidelityfx-fsr4\: bibliotecas AMD FidelityFX (licença em cada pasta).
 - fontes\: código-fonte do motor (fontes\motor) e do launcher (fontes\scarlett-launcher.cpp).

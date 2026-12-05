@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.2.0** (04/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.3.0** (05/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -55,29 +55,32 @@ O motor é derivado do projeto **VIctory** (camada de compatibilidade de Xbox Se
 
 ## Como usar o launcher
 
-O launcher tem duas telas: a **tela inicial** e a tela de **Configurações**.
+O launcher tem três abas no alto: **JOGAR**, **CONFIGURAÇÕES** e **PERFIS**. O botão **ABRIR JOGO** fica sempre embaixo, à direita, e a barra de baixo mostra o que aconteceu por último.
 
-<p align="center"><img src="extras/launcher.png" alt="Tela inicial do launcher ROCKSTCHE" width="720"></p>
+<p align="center"><img src="extras/launcher.png" alt="Aba Jogar do launcher ROCKSTCHE" width="720"></p>
 
-### Tela inicial
+### Aba Jogar
 
-| Botão | O que faz |
+Embaixo da capa ficam quatro quadros. Cada um tem um atalho em laranja que leva à aba certa.
+
+| Quadro | O que mostra |
 |---|---|
-| **Abrir jogo** | Abre o jogo com a pasta e as configurações escolhidas. O launcher some enquanto você joga e volta quando o jogo fecha. |
-| **Configurações** | Vai para a tela de configurações: pasta do jogo, gráficos e importar save. |
-| **Perfil de save** | Escolhe qual save o jogo vai usar (veja "Perfis de save" abaixo). |
-| **Novo perfil** | Cria um perfil de save novo, vazio, e passa a usar ele. |
-| **Pré-carregar shaders** | Monta os shaders antes de jogar, numa janela de comandos onde dá para acompanhar o progresso. Faça isso **antes da primeira partida** e depois de trocar de versão. Quando termina, aparece "Pré-carregamento concluído". |
+| **Perfil de save** | Qual save o jogo vai usar, com a lista para trocar. **Gerenciar ›** abre a aba Perfis. |
+| **Tela e renderização** | A renderização, a geração de quadros, o limite de FPS e a janela escolhidos. **Configurar ›** abre as configurações. |
+| **Shaders e cache** | **Pré-carregar ›** monta os shaders antes de jogar, numa janela de comandos onde dá para acompanhar o progresso. Faça isso **antes da primeira partida** e depois de trocar de versão ou de driver. Quando termina, aparece "Pré-carregamento concluído". |
+| **Pasta do jogo** | "Encontrada", em verde, com o caminho, ou "Não escolhida". **Alterar ›** abre a escolha da pasta. |
+
+**ABRIR JOGO** abre o jogo com a pasta e as configurações escolhidas. O launcher some enquanto você joga e volta quando o jogo fecha.
 
 Dentro do jogo: **F1** abre as configurações do motor e **F3** mostra o painel de FPS e memória.
 
 ### Escolher a pasta do jogo (carregar o jogo no launcher)
 
-1. Na tela inicial, clique em **Configurações**.
+1. Vá em **CONFIGURAÇÕES → Jogo e cache** (ou clique em **Alterar ›** na aba Jogar).
 2. Em **Pasta do jogo**, clique em **Escolher pasta**.
 3. Escolha a pasta da sua instalação, a que tem o arquivo `game_scarlett_master.exe`.
 4. Aparece "Pasta do jogo salva.". A pasta fica lembrada para as próximas vezes.
-5. Clique em **Voltar** e depois em **Abrir jogo**.
+5. Clique em **ABRIR JOGO**.
 
 Se a pasta do ROCKSTCHE estiver dentro da pasta do jogo, ao lado do `game_scarlett_master.exe`, o launcher já acha o jogo sozinho.
 
@@ -86,7 +89,7 @@ Se a pasta do ROCKSTCHE estiver dentro da pasta do jogo, ao lado do `game_scarle
 Serve para continuar no ROCKSTCHE um jogo salvo em outro launcher ou port.
 
 1. **Feche o jogo** (o launcher não deixa importar com o jogo aberto).
-2. Na tela inicial, clique em **Configurações** e depois em **Importar save**.
+2. Na aba **PERFIS**, clique em **Importar save**. O save vai para o perfil em uso.
 3. Escolha a pasta **`saves`** do outro launcher. Pode ser também a pasta de cima: o launcher procura até alguns níveis abaixo as pastas do save, que se chamam `Player~...`, `SARC...~...` e `SettingsProfileSettings~...`. Se houver mais de um save, ele usa o da pasta `saves` mais recente.
 4. Confirme. Antes de copiar, o launcher guarda o save atual do ROCKSTCHE como backup, numa pasta `saves-backup-<data>-<hora>` ao lado dele.
 5. Aparece "Save importado. Já pode abrir o jogo.".
@@ -98,22 +101,28 @@ Se algo der errado na cópia, o save anterior é mantido como estava. Para volta
 Dá para ter vários saves (por exemplo, um para cada pessoa da casa) e trocar entre eles sem importar nada.
 
 1. **Feche o jogo** (o launcher não deixa trocar com o jogo aberto).
-2. Na tela inicial, em **Perfil de save**, escolha o perfil. A troca é na hora.
-3. Para criar um perfil, clique em **Novo perfil** e digite o nome (até 24 letras ou números). Ele começa vazio: o jogo começa do zero, ou você usa **Importar save** com esse perfil escolhido.
+2. Escolha o perfil na aba **PERFIS** ou no quadro **Perfil de save** da aba Jogar. A troca é na hora.
+3. Para criar um perfil, clique em **Novo perfil** (aba Perfis) e digite o nome (até 24 letras ou números). Ele começa vazio: o jogo começa do zero, ou você usa **Importar save** com esse perfil escolhido.
+4. **Abrir pasta dos saves** abre no Explorer a pasta do save em uso.
 
 O primeiro perfil se chama **Principal** e é o save que você já tinha. O save do perfil escolhido fica em `data\7952987A\saves`. Os outros ficam guardados em `data\7952987A\perfis\<nome>\saves` e voltam para o lugar quando você os escolhe.
 
-### Configurações de gráfico
+### Aba Configurações
 
-Cada opção começa em **Manter perfil**, que deixa como está (o que você escolheu antes, no launcher ou no F1 do jogo). A mudança vale na próxima vez que você clicar em **Abrir jogo**.
+À esquerda ficam as seções. Cada opção tem uma explicação curta, e embaixo o **Resumo ativo** mostra com o que o jogo vai abrir. A opção é salva na hora em que você troca e vale na próxima vez que clicar em **ABRIR JOGO**. Dentro do jogo, o **F1** muda as mesmas opções.
 
-| Opção | Escolhas |
-|---|---|
-| **Renderização** | Nativo AA (1440p) · Qualidade (1080p → 1440p) · Equilíbrio (960p → 1440p) · Desempenho (720p → 1440p) · 1080p nativo (sem upscale) · FSR (720p → 1080p) |
-| **Geração de quadros** | FSR 3 FG (2×) · FSR 4 FG (só RX 9000) · Desligada |
-| **Limite de FPS na tela** | 30 · 40 · 50 · 60 FPS |
-| **Painel F3 ao abrir** | Ligado · Desligado |
-| **Janela** | Tela cheia sem borda · Janela |
+Cada opção começa em **Padrão**, que deixa a escolha do motor (ou a que você fez antes no F1 do jogo).
+
+| Seção | Opção | Escolhas |
+|---|---|---|
+| **Tela e saída** | **Janela** | Tela cheia sem borda · Janela |
+| | **Limite de FPS na tela** | 30 · 40 · 50 · 60 FPS |
+| | **Painel F3 ao abrir** | Ligado · Desligado |
+| **Renderização** | **Renderização** | Nativo AA (1440p) · Qualidade (1080p → 1440p) · Equilíbrio (960p → 1440p) · Desempenho (720p → 1440p) · 1080p nativo (sem upscale) · FSR (720p → 1080p) |
+| | **Geração de quadros** | FSR 3 FG (2×) · FSR 4 FG (só RX 9000) · Desligada |
+| **Controles** | **Sensibilidade do mouse** | 1.0 · 1.5 · 2.0 · 2.5 · 3.0 · 4.0 |
+| | **Inverter mouse Y** | Não · Sim |
+| **Jogo e cache** | | Pasta do jogo, pré-carregar shaders e abrir a pasta de logs (os registros de cada partida, que servem para achar a causa de travadas). |
 
 A geração de quadros é escolhida à parte. Nas opções em 1080p ela fica desligada se você não escolher.
 
@@ -201,6 +210,7 @@ O trabalho em andamento é reduzir o uso de RAM, para rodar bem em PCs de 16 GB.
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.3.0** (05/12/2026): Launcher novo com abas JOGAR, CONFIGURAÇÕES e PERFIS, capa nova e opções com explicação em português: tela, renderização, geração de quadros, mouse, pasta do jogo, shaders e logs. Cada opção é salva na hora e o resumo mostra com o que o jogo vai abrir. O motor é o mesmo da 1.2.0.
 - **1.2.0** (04/12/2026): O motor vê quantas threads o processador tem e usa a maior parte delas: metade traduz os comandos de desenho, um quarto cuida do terreno, e com 12 threads ou mais as threads de apoio ganham prioridade e dois quadros são preparados com antecedência. Num teste, jogar com menos threads derrubou o FPS. O aplicar-ajustes.cmd passou a ser opcional.
 - **1.1.0** (04/12/2026): Menos memória: quando a placa enche, o motor solta primeiro as texturas dos blocos mais vazios e para de soltar e recarregar as mesmas texturas sem parar (num teste de 43 min, a troca caiu de ~40 GB para ~5 GB e a parte da placa guardada na RAM do PC caiu cerca de 25%). Launcher com perfis de save: vários saves e troca na tela inicial, sem importar nada. Ainda em teste em partidas longas; a 1.0.1 continua disponível nas releases.
 - **1.0.1** (04/12/2026): Launcher com visual novo: título e marca nas cores do ROCKSTCHE, botões com efeito ao passar o mouse, barra de título escura e ícone próprio.

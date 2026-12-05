@@ -2,13 +2,16 @@
 #define _UNICODE
 #include <windows.h>
 #include <shlobj.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
 #include <psapi.h>
+#include <uxtheme.h>
 #include <wrl/client.h>
 
 #include <gdiplus.h>
 #include <dwmapi.h>
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "uxtheme.lib")
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -18,45 +21,112 @@
 #include <vector>
 
 namespace {
+// Controls. Text, cards and panels are painted by the window itself
+// ([`Paint`]); only what is clicked or chosen is a child window.
 constexpr int PathField = 101;
 constexpr int BrowseButton = 102;
 constexpr int PlayButton = 103;
 constexpr int PreloadButton = 104;
-constexpr int StatusField = 105;
-constexpr int SettingsButton = 106;
-constexpr int BackButton = 107;
-constexpr int PathLabel = 108;
-constexpr int GraphicsTitle = 109;
-constexpr int GraphicsHint = 110;
-constexpr int HomeHint = 111;
+constexpr int LogsButton = 105;
 constexpr int ImportSaveButton = 112;
-constexpr int TitleField = 113;
-constexpr int SaveProfileLabel = 114;
 constexpr int SaveProfileCombo = 115;
 constexpr int NewProfileButton = 116;
-constexpr int GraphicsLabelFirst = 220;
-constexpr UINT_PTR PreloadTimer = 1;
-HANDLE preloadProcess = nullptr;
+constexpr int SavesFolderButton = 117;
+constexpr int ProfilesCombo = 118;
+// Tabs (Jogar, Configurações, Perfis), the settings' sections, and the
+// links of the play page's cards.
+constexpr int TabFirst = 401;
+constexpr int TabCount = 3;
+constexpr int SideFirst = 411;
+constexpr int SideCount = 4;
+constexpr int LinkProfiles = 421;
+constexpr int LinkSettings = 422;
+constexpr int LinkShaders = 423;
+constexpr int LinkFolder = 424;
 constexpr int GraphicsFirst = 200;
-constexpr COLORREF Background = RGB(8, 23, 29);
+constexpr UINT_PTR PreloadTimer = 1;
+constexpr UINT_PTR HoverTimer = 2;
+HANDLE preloadProcess = nullptr;
+
+constexpr wchar_t Version[] = L"v1.3.0";
+
+// The ROCKSTCHE colours: dark blue-grey surfaces, the red-orange-amber of
+// the mark for what matters.
+constexpr COLORREF Background = RGB(11, 17, 23);
+constexpr COLORREF BarBack = RGB(7, 11, 15);
+constexpr COLORREF SideBack = RGB(13, 20, 27);
+constexpr COLORREF StripBack = RGB(12, 18, 24);
+constexpr COLORREF CardBack = RGB(16, 24, 32);
+constexpr COLORREF FieldBack = RGB(20, 29, 38);
+constexpr COLORREF LineColour = RGB(32, 44, 56);
 constexpr COLORREF Foreground = RGB(224, 240, 247);
+constexpr COLORREF Grey = RGB(138, 154, 168);
+constexpr COLORREF Dim = RGB(96, 112, 126);
+constexpr COLORREF Orange = RGB(255, 138, 69);
+constexpr COLORREF Amber = RGB(255, 179, 71);
+constexpr COLORREF Green = RGB(88, 214, 141);
+
+// Layout of the client area (1180 x 690).
+constexpr int ClientW = 1180;
+constexpr int ClientH = 690;
+constexpr int TopH = 56;
+constexpr int BannerH = 380;
+constexpr int BottomY = 600;
+constexpr int SideW = 250;
+
 HBRUSH backgroundBrush = nullptr;
-HFONT titleFont = nullptr;
+HBRUSH fieldBrush = nullptr;
 HFONT buttonFont = nullptr;
-std::unique_ptr<Gdiplus::Image> artwork;
+HFONT controlFont = nullptr;
+std::unique_ptr<Gdiplus::Image> banner;
 // The button under the mouse (0: none), looked at by `HoverTimer`.
 int hoveredButton = 0;
-constexpr UINT_PTR HoverTimer = 2;
+// The page shown (0 Jogar, 1 Configurações, 2 Perfis) and the settings' section.
+int currentPage = 0;
+int currentSection = 0;
+// The line at the bottom: what happened last.
+std::wstring statusText;
+std::wstring statusTitle;
+std::wstring gpuName;
+
+void SetStatus(HWND window, const std::wstring& text, const std::wstring& title = {});
+void GoTo(HWND window, int page, int section = -1);
 
 struct Choice { const wchar_t* label; const char* value; };
-struct GraphicSetting { const wchar_t* label; const char* key; Choice options[7]; };
+struct GraphicSetting {
+    const wchar_t* label;
+    const wchar_t* help;
+    const char* key;
+    int section;
+    Choice options[7];
+};
+// The RTche engine's own settings (read by `ROCKSTCHE-motor.exe play`, also
+// changed by F1 in the game). The first entry of each list, "Padrão", leaves
+// the profile without the line: the engine's own value.
 constexpr GraphicSetting Settings[] = {
-    // The RTche engine's own settings (read by `ROCKSTCHE-motor.exe play`, also changed by F1 in the game).
-    {L"Renderização", "RTCHE_FSR", {{L"Nativo AA (1440p)", "nativo"}, {L"Qualidade (1080p → 1440p)", "qualidade"}, {L"Equilíbrio (960p → 1440p)", "equilibrio"}, {L"Desempenho (720p → 1440p)", "desempenho"}, {L"1080p nativo (sem upscale)", "1080nativo"}, {L"FSR (720p → 1080p)", "720p1080"}}},
-    {L"Geração de quadros", "RTCHE_FG", {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"Desligada", "0"}}},
-    {L"Limite de FPS na tela", "RTCHE_FPS", {{L"30 FPS", "30"}, {L"40 FPS", "40"}, {L"50 FPS", "50"}, {L"60 FPS", "60"}}},
-    {L"Painel F3 ao abrir", "RTCHE_PANEL", {{L"Ligado", "1"}, {L"Desligado", "0"}}},
-    {L"Janela", "RTCHE_WINDOW", {{L"Tela cheia sem borda", "borderless"}, {L"Janela", "windowed"}}},
+    {L"Janela", L"Tela cheia sem borda ocupa o monitor todo. Em janela dá para ver a área de trabalho.",
+     "RTCHE_WINDOW", 0, {{L"Tela cheia sem borda", "borderless"}, {L"Janela", "windowed"}}},
+    {L"Limite de FPS na tela", L"O máximo de quadros por segundo que o jogo mostra. Também muda pelo F1.",
+     "RTCHE_FPS", 0, {{L"30 FPS", "30"}, {L"40 FPS", "40"}, {L"50 FPS", "50"}, {L"60 FPS", "60"}}},
+    {L"Painel F3 ao abrir", L"FPS, memória e processador no canto da tela. F3 liga e desliga no jogo.",
+     "RTCHE_PANEL", 0, {{L"Ligado", "1"}, {L"Desligado", "0"}}},
+    {L"Renderização", L"Em que resolução a cena é desenhada. Nativo dá a melhor imagem; os outros ganham FPS com o FSR 4.",
+     "RTCHE_FSR", 1, {{L"Nativo AA (1440p)", "nativo"}, {L"Qualidade (1080p → 1440p)", "qualidade"}, {L"Equilíbrio (960p → 1440p)", "equilibrio"}, {L"Desempenho (720p → 1440p)", "desempenho"}, {L"1080p nativo (sem upscale)", "1080nativo"}, {L"FSR (720p → 1080p)", "720p1080"}}},
+    {L"Geração de quadros", L"Cria quadros entre os reais: mais FPS na tela, um pouco mais de atraso. FSR 4 FG só nas RX 9000.",
+     "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"Desligada", "0"}}},
+    {L"Sensibilidade do mouse", L"A velocidade da câmera com o mouse.",
+     "RTCHE_MOUSE", 2, {{L"1.0", "1.0"}, {L"1.5", "1.5"}, {L"2.0", "2.0"}, {L"2.5", "2.5"}, {L"3.0", "3.0"}, {L"4.0", "4.0"}}},
+    {L"Inverter mouse Y", L"Mouse para cima olha para baixo.",
+     "RTCHE_INVERT", 2, {{L"Não", "0"}, {L"Sim", "1"}}},
+};
+constexpr int SettingCount = static_cast<int>(ARRAYSIZE(Settings));
+
+struct Section { const wchar_t* name; const wchar_t* title; const wchar_t* subtitle; int count; };
+constexpr Section Sections[SideCount] = {
+    {L"Tela e saída", L"TELA E SAÍDA", L"Janela, limite de FPS e painel de desempenho", 3},
+    {L"Renderização", L"RENDERIZAÇÃO", L"Resolução da cena e geração de quadros", 2},
+    {L"Controles", L"CONTROLES", L"Mouse", 2},
+    {L"Jogo e cache", L"JOGO E CACHE", L"Pasta do jogo, shaders e registros", 3},
 };
 
 std::filesystem::path LauncherFolder()
@@ -84,17 +154,20 @@ bool IsSettingLine(const std::string& line, const std::string& key)
            line.size() > key.size() && line[key.size()] == '=';
 }
 
+// Writes the settings chosen since the last call to the profile: a value
+// replaces its line, "Padrão" (the first entry) takes the line away.
 void SaveGraphics(HWND window, const std::filesystem::path& folder)
 {
     const auto profile = folder / L"scarlett-pc-settings.txt";
     std::map<std::string, std::string> changes;
-    for (int i = 0; i < ARRAYSIZE(Settings); ++i) {
-        if (!GetPropW(GetDlgItem(window, GraphicsFirst + i), L"Changed")) {
+    for (int i = 0; i < SettingCount; ++i) {
+        HWND combo = GetDlgItem(window, GraphicsFirst + i);
+        if (!GetPropW(combo, L"Changed")) {
             continue;
         }
-        const auto selected = SendDlgItemMessageW(window, GraphicsFirst + i, CB_GETCURSEL, 0, 0);
-        if (selected > 0) {
-            changes.emplace(Settings[i].key, Settings[i].options[selected - 1].value);
+        const auto selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+        if (selected >= 0) {
+            changes.emplace(Settings[i].key, selected > 0 ? Settings[i].options[selected - 1].value : "");
         }
     }
     if (changes.empty()) {
@@ -125,7 +198,9 @@ void SaveGraphics(HWND window, const std::filesystem::path& folder)
         }
     }
     for (const auto& [key, value] : changes) {
-        contents += key + "=" + value + "\r\n";
+        if (!value.empty()) {
+            contents += key + "=" + value + "\r\n";
+        }
     }
 
     std::filesystem::create_directories(folder);
@@ -140,7 +215,21 @@ void SaveGraphics(HWND window, const std::filesystem::path& folder)
         DeleteFileW(temporary);
         throw std::runtime_error("profile save failed");
     }
+    for (int i = 0; i < SettingCount; ++i) {
+        RemovePropW(GetDlgItem(window, GraphicsFirst + i), L"Changed");
+    }
 }
+
+HWND AddControl(HWND parent, const wchar_t* type, const wchar_t* text, DWORD style,
+                int x, int y, int width, int height, int id = 0)
+{
+    HWND control = CreateWindowExW(0, type, text, WS_CHILD | WS_VISIBLE | style,
+        x, y, width, height, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+        GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(controlFont ? controlFont : GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+    return control;
+}
+
 constexpr wchar_t GameExe[] = L"game_scarlett_master.exe";
 
 std::filesystem::path LoadGameFolder()
@@ -170,17 +259,6 @@ void SaveGameFolder(const std::filesystem::path& path)
         DeleteFileW(temporary);
         throw std::runtime_error("folder setting save failed");
     }
-}
-
-HWND AddControl(HWND parent, const wchar_t* type, const wchar_t* text, DWORD style,
-                int x, int y, int width, int height, int id = 0)
-{
-    const DWORD edge = id == PathField ? WS_EX_CLIENTEDGE : 0;
-    HWND control = CreateWindowExW(edge, type, text, WS_CHILD | WS_VISIBLE | style,
-        x, y, width, height, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-        GetModuleHandleW(nullptr), nullptr);
-    SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
-    return control;
 }
 
 bool VictoryIsRunning()
@@ -353,7 +431,7 @@ void Browse(HWND window)
     }
     SaveGameFolder(folder);
     SetDlgItemTextW(window, PathField, folder.c_str());
-    SetDlgItemTextW(window, StatusField, L"Pasta do jogo salva.");
+    SetStatus(window, L"Pasta do jogo salva.");
 }
 
 // ---------------------------------------------------------------------------
@@ -541,10 +619,8 @@ void ImportSave(HWND window)
         ? L"Save importado. O save anterior está guardado em:\n" + backup.wstring()
         : std::wstring(L"Save importado.");
     MessageBoxW(window, done.c_str(), L"ROCKSTCHE", MB_OK | MB_ICONINFORMATION);
-    SetDlgItemTextW(window, StatusField, L"Save importado. Já pode abrir o jogo.");
+    SetStatus(window, L"Save importado. Já pode abrir o jogo.");
 }
-
-void ShowGraphics(HWND window, bool show);
 
 void Launch(HWND window, bool preload)
 {
@@ -553,7 +629,7 @@ void Launch(HWND window, bool preload)
     const auto launcher = LauncherFolder();
     const auto victory = launcher / L"ROCKSTCHE-motor.exe";
     if (folder.empty() || !std::filesystem::is_regular_file(game)) {
-        ShowGraphics(window, true);
+        GoTo(window, 1, 3);
         MessageBoxW(window, L"Selecione em Configurações a pasta que contém game_scarlett_master.exe.",
                     L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
         return;
@@ -600,12 +676,13 @@ void Launch(HWND window, bool preload)
         preloadProcess = process.hProcess;
         EnableWindow(GetDlgItem(window, PlayButton), FALSE);
         EnableWindow(GetDlgItem(window, PreloadButton), FALSE);
-        SetDlgItemTextW(window, StatusField, L"Pré-carregando. Acompanhe o progresso na janela de comandos.");
+        EnableWindow(GetDlgItem(window, LinkShaders), FALSE);
+        SetStatus(window, L"Pré-carregando. Acompanhe o progresso na janela de comandos.");
         return;
     }
     if (preload) {
         CloseHandle(process.hProcess);
-        SetDlgItemTextW(window, StatusField, L"Acompanhe o pré-carregamento na janela de comandos.");
+        SetStatus(window, L"Acompanhe o pré-carregamento na janela de comandos.");
         return;
     }
     // Modo espera while the game runs; the launcher waits hidden and puts
@@ -624,22 +701,6 @@ void Launch(HWND window, bool preload)
     }
 }
 
-void ShowGraphics(HWND window, bool show)
-{
-    for (int id : {SettingsButton, PlayButton, PreloadButton, HomeHint, SaveProfileLabel, SaveProfileCombo, NewProfileButton}) {
-        ShowWindow(GetDlgItem(window, id), show ? SW_HIDE : SW_SHOW);
-    }
-    for (int id : {GraphicsTitle, GraphicsHint, BackButton, ImportSaveButton, PathLabel, PathField, BrowseButton}) {
-        ShowWindow(GetDlgItem(window, id), show ? SW_SHOW : SW_HIDE);
-    }
-    for (int i = 0; i < ARRAYSIZE(Settings); ++i) {
-        ShowWindow(GetDlgItem(window, GraphicsFirst + i), show ? SW_SHOW : SW_HIDE);
-        ShowWindow(GetDlgItem(window, GraphicsLabelFirst + i), show ? SW_SHOW : SW_HIDE);
-    }
-    SetFocus(GetDlgItem(window, show ? BrowseButton : SettingsButton));
-}
-
-// The ROCKSTCHE colours (as extras/banner.svg): red, orange, amber.
 void SetBrandColours(Gdiplus::LinearGradientBrush& brush)
 {
     const Gdiplus::Color colours[] = {Gdiplus::Color(237, 28, 36), Gdiplus::Color(255, 106, 61), Gdiplus::Color(255, 179, 71)};
@@ -676,25 +737,6 @@ float DrawBrandText(Gdiplus::Graphics& canvas, const wchar_t* text, float x, flo
     return x + width;
 }
 
-// The title, as the banner: heavy italic letters in the brand gradient and a bar under them.
-void DrawTitle(const DRAWITEMSTRUCT& item)
-{
-    FillRect(item.hDC, &item.rcItem, backgroundBrush);
-    Gdiplus::Graphics canvas(item.hDC);
-    canvas.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    canvas.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-    const float x = static_cast<float>(item.rcItem.left) + 2;
-    const float end = DrawBrandText(canvas, L"ROCKSTCHE", x, static_cast<float>(item.rcItem.top), 52.0f, 3.0f);
-    Gdiplus::LinearGradientBrush bar(Gdiplus::PointF(x, 0), Gdiplus::PointF(end, 0), Gdiplus::Color(237, 28, 36), Gdiplus::Color(255, 179, 71));
-    SetBrandColours(bar);
-    const float top = static_cast<float>(item.rcItem.top) + 70;
-    Gdiplus::GraphicsPath shape;
-    shape.AddArc(x, top, 6.0f, 6.0f, 90, 180);
-    shape.AddArc(end - 6.0f, top, 6.0f, 6.0f, 270, 180);
-    shape.CloseFigure();
-    canvas.FillPath(&bar, &shape);
-}
-
 void RoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float d)
 {
     path.AddArc(x, y, d, d, 180, 90);
@@ -705,187 +747,10 @@ void RoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h
 }
 
 // The ROCKSTCHE mark (as rockstche-marca.ico): a dark card with the R, on a soft shadow.
-void DrawMark(Gdiplus::Graphics& canvas, float x, float y, float s)
-{
-    const float r = s * 0.36f;
-    for (int i = 4; i >= 1; --i) {
-        Gdiplus::GraphicsPath shadow;
-        const float grow = static_cast<float>(i) * 4.0f;
-        RoundedRect(shadow, x - grow + 6, y - grow + 12, s + grow * 2, s + grow * 2, r + grow * 2);
-        Gdiplus::SolidBrush dark(Gdiplus::Color(static_cast<BYTE>(34 - i * 6), 0, 0, 0));
-        canvas.FillPath(&dark, &shadow);
-    }
-    Gdiplus::GraphicsPath card;
-    RoundedRect(card, x, y, s, s, r);
-    Gdiplus::LinearGradientBrush back(Gdiplus::PointF(x, y), Gdiplus::PointF(x + s, y + s), Gdiplus::Color(13, 17, 23), Gdiplus::Color(27, 36, 48));
-    canvas.FillPath(&back, &card);
-    Gdiplus::LinearGradientBrush rim(Gdiplus::PointF(x, y), Gdiplus::PointF(x + s, y + s), Gdiplus::Color(150, 255, 106, 61), Gdiplus::Color(30, 255, 179, 71));
-    Gdiplus::Pen edge(&rim, 1.5f);
-    canvas.DrawPath(&edge, &card);
-    Gdiplus::FontFamily black(L"Segoe UI Black");
-    Gdiplus::FontFamily plain(L"Segoe UI");
-    const bool hasBlack = black.GetLastStatus() == Gdiplus::Ok;
-    Gdiplus::Font font(hasBlack ? &black : &plain, s * 0.62f, hasBlack ? Gdiplus::FontStyleItalic : Gdiplus::FontStyleBoldItalic, Gdiplus::UnitPixel);
-    Gdiplus::StringFormat centre;
-    centre.SetAlignment(Gdiplus::StringAlignmentCenter);
-    centre.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    Gdiplus::LinearGradientBrush letter(Gdiplus::PointF(x, y), Gdiplus::PointF(x + s, y), Gdiplus::Color(237, 28, 36), Gdiplus::Color(255, 179, 71));
-    SetBrandColours(letter);
-    canvas.DrawString(L"R", 1, &font, Gdiplus::RectF(x, y - s * 0.04f, s, s), &centre, &letter);
-    canvas.FillRectangle(&letter, x + s * 0.22f, y + s * 0.80f, s * 0.56f, s * 0.05f);
-}
-
-// Beside the buttons: the artwork if there is one (rockstche-avatar.png), or
-// the mark on an orange glow with speed streaks, and the line of the banner.
-void DrawPanel(HDC target, int left, int top, int width, int height)
-{
-    HDC dc = CreateCompatibleDC(target);
-    HBITMAP bitmap = CreateCompatibleBitmap(target, width, height);
-    const auto previous = SelectObject(dc, bitmap);
-    RECT all{0, 0, width, height};
-    FillRect(dc, &all, backgroundBrush);
-    {
-        Gdiplus::Graphics canvas(dc);
-        canvas.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        canvas.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-        canvas.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-        if (artwork && artwork->GetLastStatus() == Gdiplus::Ok) {
-            canvas.DrawImage(artwork.get(), Gdiplus::Rect(0, 0, width, height));
-        } else {
-            const float w = static_cast<float>(width);
-            const float size = 250.0f, markX = (w - size) / 2, markY = 52.0f;
-            Gdiplus::GraphicsPath glowShape;
-            glowShape.AddEllipse(w / 2 - 205, markY + size / 2 - 175, 410.0f, 350.0f);
-            Gdiplus::PathGradientBrush glow(&glowShape);
-            glow.SetCenterColor(Gdiplus::Color(78, 255, 96, 48));
-            Gdiplus::Color edge(0, 255, 96, 48);
-            int count = 1;
-            glow.SetSurroundColors(&edge, &count);
-            canvas.FillPath(&glow, &glowShape);
-            // Streaks, slanted like the letters, trailing off to the left.
-            const float streaks[][3] = {{78, 150, 0.55f}, {104, 105, 0.35f}, {196, 170, 0.6f}, {232, 120, 0.4f}, {258, 85, 0.3f}};
-            for (const auto& s : streaks) {
-                const float y = markY + s[0], length = s[1];
-                const float right = markX + 14;
-                Gdiplus::LinearGradientBrush streak(Gdiplus::PointF(right - length, 0), Gdiplus::PointF(right, 0),
-                    Gdiplus::Color(0, 255, 106, 61), Gdiplus::Color(static_cast<BYTE>(255 * s[2]), 255, 140, 66));
-                Gdiplus::GraphicsPath bar;
-                RoundedRect(bar, right - length, y, length, 5.0f, 5.0f);
-                canvas.FillPath(&streak, &bar);
-            }
-            DrawMark(canvas, markX, markY, size);
-            Gdiplus::FontFamily plain(L"Segoe UI");
-            Gdiplus::Font note(&plain, 15.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::StringFormat centre;
-            centre.SetAlignment(Gdiplus::StringAlignmentCenter);
-            Gdiplus::SolidBrush grey(Gdiplus::Color(150, 167, 182));
-            canvas.DrawString(L"motor e launcher · otimizado para AMD Radeon", -1, &note,
-                              Gdiplus::RectF(0, markY + size + 40, w, 24), &centre, &grey);
-        }
-    }
-    BitBlt(target, left, top, width, height, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, previous);
-    DeleteObject(bitmap);
-    DeleteDC(dc);
-}
-
-// A thin bar in the brand gradient along the window's bottom edge.
-void DrawBottomLine(HDC dc, const RECT& client)
-{
-    Gdiplus::Graphics canvas(dc);
-    const float w = static_cast<float>(client.right);
-    Gdiplus::LinearGradientBrush line(Gdiplus::PointF(0, 0), Gdiplus::PointF(w, 0), Gdiplus::Color(237, 28, 36), Gdiplus::Color(255, 179, 71));
-    SetBrandColours(line);
-    canvas.FillRectangle(&line, 0.0f, static_cast<float>(client.bottom) - 3, w, 3.0f);
-}
-
 Gdiplus::Color Mix(Gdiplus::Color a, Gdiplus::Color b, float t)
 {
     auto m = [t](BYTE x, BYTE y) { return static_cast<BYTE>(x + (y - x) * t); };
     return Gdiplus::Color(m(a.GetA(), b.GetA()), m(a.GetR(), b.GetR()), m(a.GetG(), b.GetG()), m(a.GetB(), b.GetB()));
-}
-
-// Buttons: "Abrir jogo" in the brand gradient, the others dark with a gradient
-// rim; lighter under the mouse ([`hoveredButton`]), darker while pressed.
-void DrawButton(const DRAWITEMSTRUCT& item)
-{
-    const bool disabled = (item.itemState & ODS_DISABLED) != 0;
-    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
-    const bool primary = item.CtlID == PlayButton;
-    const bool hover = !disabled && !pressed && hoveredButton == static_cast<int>(item.CtlID);
-    const int width = item.rcItem.right - item.rcItem.left;
-    const int height = item.rcItem.bottom - item.rcItem.top;
-    HDC dc = CreateCompatibleDC(item.hDC);
-    HBITMAP bitmap = CreateCompatibleBitmap(item.hDC, width, height);
-    const auto previous = SelectObject(dc, bitmap);
-    RECT all{0, 0, width, height};
-    FillRect(dc, &all, backgroundBrush);
-    {
-        Gdiplus::Graphics canvas(dc);
-        canvas.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        const float x = 1.5f, y = 1.5f, w = static_cast<float>(width) - 3, h = static_cast<float>(height) - 3;
-        Gdiplus::GraphicsPath shape;
-        RoundedRect(shape, x, y, w, h, 18.0f);
-        const Gdiplus::Color white(255, 255, 255), black(0, 0, 0);
-        if (disabled) {
-            Gdiplus::SolidBrush grey(Gdiplus::Color(38, 50, 60));
-            canvas.FillPath(&grey, &shape);
-        } else if (primary) {
-            const float light = hover ? 0.18f : 0.0f, dark = pressed ? 0.22f : 0.0f;
-            const Gdiplus::Color colours[] = {
-                Mix(Mix(Gdiplus::Color(237, 28, 36), white, light), black, dark),
-                Mix(Mix(Gdiplus::Color(255, 106, 61), white, light), black, dark),
-                Mix(Mix(Gdiplus::Color(255, 179, 71), white, light), black, dark)};
-            const Gdiplus::REAL places[] = {0.0f, 0.5f, 1.0f};
-            Gdiplus::LinearGradientBrush fill(Gdiplus::PointF(x, 0), Gdiplus::PointF(x + w, 0), colours[0], colours[2]);
-            fill.SetInterpolationColors(colours, places, 3);
-            canvas.FillPath(&fill, &shape);
-            // A gloss on the upper half.
-            Gdiplus::GraphicsPath gloss;
-            RoundedRect(gloss, x + 2, y + 2, w - 4, h / 2 - 1, 14.0f);
-            Gdiplus::LinearGradientBrush shine(Gdiplus::PointF(0, y), Gdiplus::PointF(0, y + h / 2 + 2),
-                Gdiplus::Color(pressed ? 20 : 70, 255, 255, 255), Gdiplus::Color(0, 255, 255, 255));
-            shine.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
-            canvas.FillPath(&shine, &gloss);
-        } else {
-            const Gdiplus::Color top = pressed ? Gdiplus::Color(14, 20, 28) : hover ? Gdiplus::Color(44, 58, 74) : Gdiplus::Color(28, 39, 52);
-            const Gdiplus::Color bottom = pressed ? Gdiplus::Color(20, 28, 38) : hover ? Gdiplus::Color(28, 38, 50) : Gdiplus::Color(18, 26, 35);
-            Gdiplus::LinearGradientBrush fill(Gdiplus::PointF(0, y), Gdiplus::PointF(0, y + h), top, bottom);
-            canvas.FillPath(&fill, &shape);
-        }
-        if (!disabled && !primary) {
-            Gdiplus::LinearGradientBrush rim(Gdiplus::PointF(x, 0), Gdiplus::PointF(x + w, 0), Gdiplus::Color(237, 28, 36), Gdiplus::Color(255, 179, 71));
-            SetBrandColours(rim);
-            Gdiplus::Pen edge(&rim, hover ? 2.2f : 1.4f);
-            canvas.DrawPath(&edge, &shape);
-        }
-        if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT)) {
-            Gdiplus::GraphicsPath inner;
-            RoundedRect(inner, x + 3, y + 3, w - 6, h - 6, 14.0f);
-            Gdiplus::Pen focus(Gdiplus::Color(110, 255, 255, 255), 1.0f);
-            focus.SetDashStyle(Gdiplus::DashStyleDot);
-            canvas.DrawPath(&focus, &inner);
-        }
-    }
-    wchar_t label[128]{};
-    GetWindowTextW(item.hwndItem, label, ARRAYSIZE(label));
-    const auto previousFont = SelectObject(dc, buttonFont);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, disabled ? RGB(110, 128, 140) : primary || hover ? RGB(255, 255, 255) : Foreground);
-    RECT text = all;
-    if (pressed) OffsetRect(&text, 0, 1);
-    DrawTextW(dc, label, -1, &text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(dc, previousFont);
-    BitBlt(item.hDC, item.rcItem.left, item.rcItem.top, width, height, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, previous);
-    DeleteObject(bitmap);
-    DeleteDC(dc);
-}
-
-bool IsButton(int id)
-{
-    return id == PlayButton || id == SettingsButton || id == PreloadButton || id == BackButton ||
-           id == ImportSaveButton || id == BrowseButton || id == NewProfileButton;
 }
 
 // ---------------------------------------------------------------------------
@@ -957,15 +822,22 @@ bool ValidProfileName(const std::wstring& name)
     return true;
 }
 
+
+// Both lists of profiles (the play page's and the Perfis page's), the one in use first.
 void FillProfiles(HWND window)
 {
-    HWND combo = GetDlgItem(window, SaveProfileCombo);
-    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-    for (const auto& name : SaveProfiles()) {
-        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
+    const auto names = SaveProfiles();
+    for (int id : {SaveProfileCombo, ProfilesCombo}) {
+        HWND combo = GetDlgItem(window, id);
+        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+        for (const auto& name : names) {
+            SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
+        }
+        SendMessageW(combo, CB_SETCURSEL, 0, 0);
     }
-    SendMessageW(combo, CB_SETCURSEL, 0, 0);
 }
+
+void DrawButton(const DRAWITEMSTRUCT& item);
 
 // Puts `to`'s saves where the engine reads them and the ones in use in their
 // own profile's folder. Nothing changes if any step fails.
@@ -1129,31 +1001,502 @@ void NewProfile(HWND window)
     }
     std::filesystem::create_directories(ProfilesFolder() / name);
     if (MessageBoxW(window, (L"Perfil \"" + name + L"\" criado, sem save (o jogo começa do início).\n\n"
-                             L"Usar esse perfil agora?\nPara pôr um save nele, use depois Configurações → Importar save.").c_str(),
+                             L"Usar esse perfil agora?\nPara pôr um save nele, use depois Perfis → Importar save.").c_str(),
                     L"ROCKSTCHE", MB_YESNO | MB_ICONQUESTION) == IDYES &&
         SwitchProfile(window, name)) {
-        SetDlgItemTextW(window, StatusField, (L"Perfil de save: " + name + L".").c_str());
+        SetStatus(window, (L"Perfil de save: " + name + L".").c_str());
     }
     FillProfiles(window);
+}
+
+// ---------------------------------------------------------------------------
+// The window: a bar with the mark and the tabs, the page, and a bar at the
+// bottom with what happened last and "Abrir jogo".
+
+Gdiplus::Color Gc(COLORREF c, BYTE alpha = 255)
+{
+    return Gdiplus::Color(alpha, GetRValue(c), GetGValue(c), GetBValue(c));
+}
+
+// `text` in `box`: weight 0 regular, 1 semibold, 2 bold, 3 black.
+void Txt(Gdiplus::Graphics& g, const std::wstring& text, Gdiplus::RectF box, float size, int weight, COLORREF colour,
+         Gdiplus::StringAlignment across = Gdiplus::StringAlignmentNear,
+         Gdiplus::StringAlignment down = Gdiplus::StringAlignmentNear, bool wrap = false)
+{
+    static const wchar_t* const names[] = {L"Segoe UI", L"Segoe UI Semibold", L"Segoe UI", L"Segoe UI Black"};
+    Gdiplus::FontFamily family(names[weight]);
+    Gdiplus::FontFamily plain(L"Segoe UI");
+    const bool found = family.GetLastStatus() == Gdiplus::Ok;
+    const int style = weight == 2 || (!found && weight > 0) ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular;
+    Gdiplus::Font font(found ? &family : &plain, size, style, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat format;
+    format.SetAlignment(across);
+    format.SetLineAlignment(down);
+    format.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    if (!wrap) format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+    Gdiplus::SolidBrush brush(Gc(colour));
+    g.DrawString(text.c_str(), -1, &font, box, &format, &brush);
+}
+
+void Fill(Gdiplus::Graphics& g, COLORREF colour, float x, float y, float w, float h)
+{
+    Gdiplus::SolidBrush brush(Gc(colour));
+    g.FillRectangle(&brush, x, y, w, h);
+}
+
+void Card(Gdiplus::Graphics& g, float x, float y, float w, float h, COLORREF colour = CardBack)
+{
+    Gdiplus::GraphicsPath shape;
+    RoundedRect(shape, x, y, w, h, 12.0f);
+    Gdiplus::SolidBrush brush(Gc(colour));
+    g.FillPath(&brush, &shape);
+    Gdiplus::Pen edge(Gc(LineColour), 1.0f);
+    g.DrawPath(&edge, &shape);
+}
+
+// A short bar in the brand gradient, upright (the marks beside titles).
+void Accent(Gdiplus::Graphics& g, float x, float y, float w, float h)
+{
+    Gdiplus::LinearGradientBrush brush(Gdiplus::PointF(0, y), Gdiplus::PointF(0, y + h), Gc(RGB(237, 28, 36)), Gc(Amber));
+    g.FillRectangle(&brush, x, y, w, h);
+}
+
+// What setting `i` is set to now, as its list shows it.
+std::wstring Chosen(HWND window, int i)
+{
+    const auto selected = SendDlgItemMessageW(window, GraphicsFirst + i, CB_GETCURSEL, 0, 0);
+    return selected > 0 ? Settings[i].options[selected - 1].label : L"Padrão";
+}
+
+int SettingIndex(const char* key)
+{
+    for (int i = 0; i < SettingCount; ++i) {
+        if (strcmp(Settings[i].key, key) == 0) return i;
+    }
+    return 0;
+}
+
+bool GameFolderFound(std::filesystem::path* where = nullptr)
+{
+    try {
+        const auto folder = LoadGameFolder();
+        if (where) *where = folder;
+        return !folder.empty() && std::filesystem::is_regular_file(folder / GameExe);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+void PaintPlay(HWND window, Gdiplus::Graphics& g)
+{
+    const float w = static_cast<float>(ClientW);
+    if (banner && banner->GetLastStatus() == Gdiplus::Ok) {
+        g.DrawImage(banner.get(), Gdiplus::Rect(0, TopH, ClientW, BannerH));
+    } else {
+        Gdiplus::LinearGradientBrush sky(Gdiplus::PointF(0, TopH), Gdiplus::PointF(0, TopH + BannerH), Gc(RGB(20, 13, 43)), Gc(RGB(255, 106, 61)));
+        g.FillRectangle(&sky, 0.0f, static_cast<float>(TopH), w, static_cast<float>(BannerH));
+        DrawBrandText(g, L"ROCKSTCHE", w / 2 - 300, TopH + 130.0f, 96.0f, 4.0f);
+    }
+    const float top = static_cast<float>(TopH + BannerH);
+    Fill(g, StripBack, 0, top, w, static_cast<float>(BottomY) - top);
+    Fill(g, LineColour, 0, top, w, 1);
+    const float column = w / 4;
+    for (int k = 1; k < 4; ++k) {
+        Fill(g, LineColour, column * k, top + 18, 1, static_cast<float>(BottomY) - top - 36);
+    }
+    const wchar_t* heads[] = {L"PERFIL DE SAVE", L"TELA E RENDERIZAÇÃO", L"SHADERS E CACHE", L"PASTA DO JOGO"};
+    for (int k = 0; k < 4; ++k) {
+        Txt(g, heads[k], Gdiplus::RectF(column * k + 24, top + 18, column - 150, 18), 11.5f, 1, Dim);
+    }
+    // Perfil de save: the list is a control; a word under it.
+    Txt(g, L"Cada perfil tem o próprio save.", Gdiplus::RectF(24, top + 96, column - 48, 18), 12.5f, 0, Dim);
+    // Tela e renderização.
+    float x = column + 24;
+    Txt(g, Chosen(window, SettingIndex("RTCHE_FSR")), Gdiplus::RectF(x, top + 46, column - 48, 26), 18.0f, 1, Foreground);
+    Txt(g, L"Geração de quadros: " + Chosen(window, SettingIndex("RTCHE_FG")), Gdiplus::RectF(x, top + 78, column - 48, 18), 12.5f, 0, Grey);
+    Txt(g, L"Limite: " + Chosen(window, SettingIndex("RTCHE_FPS")) + L"  ·  Janela: " + Chosen(window, SettingIndex("RTCHE_WINDOW")),
+        Gdiplus::RectF(x, top + 98, column - 48, 18), 12.5f, 0, Grey);
+    // Shaders.
+    x = column * 2 + 24;
+    Txt(g, L"Pré-carregar antes de jogar", Gdiplus::RectF(x, top + 46, column - 48, 26), 18.0f, 1, Foreground);
+    Txt(g, L"Depois de atualizar o ROCKSTCHE ou o driver de vídeo, para não travar na primeira partida.",
+        Gdiplus::RectF(x, top + 78, column - 48, 64), 12.5f, 0, Grey, Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentNear, true);
+    // Pasta do jogo.
+    x = column * 3 + 24;
+    std::filesystem::path folder;
+    const bool found = GameFolderFound(&folder);
+    Txt(g, found ? L"Encontrada" : L"Não escolhida", Gdiplus::RectF(x, top + 46, column - 48, 26), 18.0f, 1, found ? Green : Amber);
+    Txt(g, found ? folder.wstring() : L"Escolha a pasta do game_scarlett_master.exe.",
+        Gdiplus::RectF(x, top + 78, column - 48, 64), 12.5f, 0, Grey, Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentNear, true);
+}
+
+void PaintSettings(HWND window, Gdiplus::Graphics& g)
+{
+    const float bottom = static_cast<float>(BottomY);
+    Fill(g, SideBack, 0, TopH, SideW, bottom - TopH);
+    Fill(g, LineColour, SideW - 1.0f, TopH, 1, bottom - TopH);
+    Txt(g, L"CONFIGURAÇÃO", Gdiplus::RectF(24, TopH + 22.0f, SideW - 48.0f, 18), 11.5f, 1, Dim);
+    // At the foot of the list: when the choices count.
+    Accent(g, 24, bottom - 104, 3, 16);
+    Txt(g, L"QUANDO VALE", Gdiplus::RectF(34, bottom - 106, SideW - 58.0f, 18), 11.5f, 1, Orange);
+    Txt(g, L"Ao abrir o jogo. No jogo, o F1 muda as mesmas opções.",
+        Gdiplus::RectF(24, bottom - 82, SideW - 48.0f, 60), 12.5f, 0, Grey, Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentNear, true);
+
+    const auto& section = Sections[currentSection];
+    const float left = SideW + 36.0f, right = ClientW - 36.0f;
+    Txt(g, section.title, Gdiplus::RectF(left, TopH + 20.0f, 400, 22), 14.0f, 1, Orange);
+    Txt(g, section.subtitle, Gdiplus::RectF(left + 300, TopH + 22.0f, right - left - 300, 20), 12.5f, 0, Dim, Gdiplus::StringAlignmentFar);
+    Fill(g, LineColour, left, TopH + 54.0f, right - left, 1);
+
+    auto row = [&](int r, const wchar_t* label, const wchar_t* help) {
+        const float y = TopH + 62.0f + r * 76.0f;
+        Txt(g, label, Gdiplus::RectF(left, y + 12, 460, 22), 15.5f, 1, Foreground);
+        Txt(g, help, Gdiplus::RectF(left, y + 36, 470, 36), 12.5f, 0, Grey, Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentNear, true);
+        Fill(g, LineColour, left, y + 75, right - left, 1);
+    };
+    if (currentSection == 3) {
+        row(0, L"Pasta do jogo", L"A pasta que tem o game_scarlett_master.exe.");
+        row(1, L"Shaders", L"Prepara os shaders antes de jogar. Faça depois de atualizar o ROCKSTCHE ou o driver de vídeo.");
+        row(2, L"Registros das partidas", L"Os logs de cada partida: servem para achar a causa de travadas.");
+    } else {
+        int r = 0;
+        for (int i = 0; i < SettingCount; ++i) {
+            if (Settings[i].section == currentSection) row(r++, Settings[i].label, Settings[i].help);
+        }
+    }
+
+    // What the game opens with.
+    const float boxY = bottom - 132, boxH = 108;
+    Card(g, left, boxY, right - left, boxH);
+    Accent(g, left, boxY + 16, 3, boxH - 32);
+    Txt(g, L"RESUMO ATIVO", Gdiplus::RectF(left + 22, boxY + 14, 300, 18), 11.5f, 1, Dim);
+    const char* keys[] = {"RTCHE_FSR", "RTCHE_FG", "RTCHE_FPS", "RTCHE_WINDOW"};
+    const wchar_t* names[] = {L"RENDERIZAÇÃO", L"GERAÇÃO DE QUADROS", L"LIMITE DE FPS", L"JANELA"};
+    const float cell = (right - left - 22) / 4;
+    for (int k = 0; k < 4; ++k) {
+        const float x = left + 22 + cell * k;
+        if (k) Fill(g, LineColour, x - 12, boxY + 44, 1, 46);
+        Txt(g, names[k], Gdiplus::RectF(x, boxY + 44, cell - 24, 16), 10.5f, 1, Dim);
+        Txt(g, Chosen(window, SettingIndex(keys[k])), Gdiplus::RectF(x, boxY + 62, cell - 24, 24), 15.0f, 1, k == 0 ? Green : Foreground);
+    }
+}
+
+void PaintProfiles(Gdiplus::Graphics& g)
+{
+    const float left = 40.0f;
+    Accent(g, left, TopH + 30.0f, 3, 18);
+    Txt(g, L"PERFIS DE SAVE", Gdiplus::RectF(left + 12, TopH + 28.0f, 400, 22), 14.0f, 1, Orange);
+    Txt(g, L"Cada perfil guarda um save inteiro, com o salvamento automático do jogo. Assim duas pessoas jogam no mesmo PC sem uma apagar o progresso da outra.",
+        Gdiplus::RectF(left, TopH + 62.0f, 540, 60), 13.5f, 0, Grey, Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentNear, true);
+    Txt(g, L"Perfil em uso", Gdiplus::RectF(left, TopH + 134.0f, 360, 20), 13.5f, 1, Foreground);
+
+    const float x = 640.0f, y = TopH + 28.0f, w = ClientW - 40.0f - x, h = 300.0f;
+    Card(g, x, y, w, h);
+    Txt(g, L"COMO FUNCIONA", Gdiplus::RectF(x + 24, y + 20, w - 48, 18), 11.5f, 1, Dim);
+    const wchar_t* lines[] = {
+        L"Trocar de perfil só muda pastas de lugar: nada é copiado nem apagado.",
+        L"Um perfil novo começa sem save, do início do jogo.",
+        L"Importar save traz o save de outro launcher. O save atual vira um backup ao lado.",
+        L"Feche o jogo antes de trocar de perfil ou importar.",
+    };
+    for (int i = 0; i < 4; ++i) {
+        const float ly = y + 54 + i * 58.0f;
+        Accent(g, x + 24, ly + 5, 3, 12);
+        Txt(g, lines[i], Gdiplus::RectF(x + 38, ly, w - 62, 52), 13.0f, 0, Foreground, Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentNear, true);
+    }
+}
+
+void Paint(HWND window, HDC target)
+{
+    HDC dc = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, ClientW, ClientH);
+    const auto previous = SelectObject(dc, bitmap);
+    { RECT all{0, 0, ClientW, ClientH}; FillRect(dc, &all, backgroundBrush); }
+    {
+        Gdiplus::Graphics g(dc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        const float w = static_cast<float>(ClientW);
+        Fill(g, Background, 0, 0, w, static_cast<float>(ClientH));
+
+        // The bar at the top: mark, version, the card's name.
+        Fill(g, BarBack, 0, 0, w, TopH);
+        Fill(g, LineColour, 0, TopH - 1.0f, w, 1);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        const float end = DrawBrandText(g, L"ROCKSTCHE", 22, 9, 26.0f, 1.5f);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+        Txt(g, Version, Gdiplus::RectF(end + 14, 21, 70, 18), 12.0f, 1, Grey);
+        if (!gpuName.empty()) {
+            Gdiplus::SolidBrush dot(Gc(RGB(237, 28, 36)));
+            g.FillEllipse(&dot, w - 292, 25.0f, 7.0f, 7.0f);
+            Txt(g, gpuName, Gdiplus::RectF(w - 278, 17, 256, 22), 13.0f, 1, Foreground);
+        }
+
+        if (currentPage == 0) PaintPlay(window, g);
+        else if (currentPage == 1) PaintSettings(window, g);
+        else PaintProfiles(g);
+
+        // The bar at the bottom: what happened last.
+        const float bottom = static_cast<float>(BottomY);
+        Fill(g, BarBack, 0, bottom, w, ClientH - bottom);
+        Fill(g, LineColour, 0, bottom, w, 1);
+        const bool found = GameFolderFound();
+        const std::wstring title = !statusTitle.empty() ? statusTitle : found ? L"PRONTO PARA JOGAR" : L"ESCOLHA A PASTA DO JOGO";
+        Accent(g, 24, bottom + 26, 4, 38);
+        Txt(g, title, Gdiplus::RectF(42, bottom + 22, 760, 22), 14.5f, 2, found || !statusTitle.empty() ? Foreground : Amber);
+        Txt(g, statusText, Gdiplus::RectF(42, bottom + 46, 780, 22), 13.0f, 0, Grey);
+    }
+    BitBlt(target, 0, 0, ClientW, ClientH, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, previous);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+
+void SetStatus(HWND window, const std::wstring& text, const std::wstring& title)
+{
+    statusText = text;
+    statusTitle = title;
+    RECT bar{0, BottomY, ClientW, ClientH};
+    InvalidateRect(window, &bar, FALSE);
+}
+
+// ---------------------------------------------------------------------------
+// Buttons, all drawn here. What lies under one ([`Under`]) is kept in its
+// user data, so that its round corners blend in.
+
+enum class Kind { Primary, Secondary, Tab, Side, Link };
+
+Kind KindOf(int id)
+{
+    if (id == PlayButton) return Kind::Primary;
+    if (id >= TabFirst && id < TabFirst + TabCount) return Kind::Tab;
+    if (id >= SideFirst && id < SideFirst + SideCount) return Kind::Side;
+    if (id >= LinkProfiles && id <= LinkFolder) return Kind::Link;
+    return Kind::Secondary;
+}
+
+COLORREF Under(HWND control)
+{
+    const auto value = GetWindowLongPtrW(control, GWLP_USERDATA);
+    return value ? static_cast<COLORREF>(value - 1) : Background;
+}
+
+void SetUnder(HWND control, COLORREF colour)
+{
+    SetWindowLongPtrW(control, GWLP_USERDATA, static_cast<LONG_PTR>(colour) + 1);
+}
+
+void DrawButton(const DRAWITEMSTRUCT& item)
+{
+    const int id = static_cast<int>(item.CtlID);
+    const Kind kind = KindOf(id);
+    const bool disabled = (item.itemState & ODS_DISABLED) != 0;
+    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+    const bool hover = !disabled && !pressed && hoveredButton == id;
+    const bool active = (kind == Kind::Tab && id - TabFirst == currentPage) ||
+                        (kind == Kind::Side && id - SideFirst == currentSection);
+    const int width = item.rcItem.right - item.rcItem.left;
+    const int height = item.rcItem.bottom - item.rcItem.top;
+    wchar_t label[128]{};
+    GetWindowTextW(item.hwndItem, label, ARRAYSIZE(label));
+    HDC dc = CreateCompatibleDC(item.hDC);
+    HBITMAP bitmap = CreateCompatibleBitmap(item.hDC, width, height);
+    const auto previous = SelectObject(dc, bitmap);
+    { RECT all{0, 0, width, height}; HBRUSH b = CreateSolidBrush(Under(item.hwndItem)); FillRect(dc, &all, b); DeleteObject(b); }
+    {
+        Gdiplus::Graphics canvas(dc);
+        canvas.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        canvas.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        canvas.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+        const float fw = static_cast<float>(width), fh = static_cast<float>(height);
+        const COLORREF under = Under(item.hwndItem);
+        Fill(canvas, under, 0, 0, fw, fh);
+        const Gdiplus::RectF box(0, 0, fw, fh);
+        switch (kind) {
+        case Kind::Tab: {
+            if (active) Fill(canvas, RGB(14, 21, 28), 0, 0, fw, fh);
+            Txt(canvas, label, box, 14.0f, 1, active || hover ? Foreground : Grey,
+                Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
+            if (active) {
+                Gdiplus::LinearGradientBrush bar(Gdiplus::PointF(0, 0), Gdiplus::PointF(fw, 0), Gc(RGB(237, 28, 36)), Gc(Amber));
+                SetBrandColours(bar);
+                canvas.FillRectangle(&bar, 0.0f, fh - 3, fw, 3.0f);
+            }
+            break;
+        }
+        case Kind::Side: {
+            if (active || hover) Fill(canvas, active ? RGB(21, 31, 41) : RGB(17, 26, 34), 0, 0, fw, fh);
+            if (active) Accent(canvas, 0, 0, 3, fh);
+            Txt(canvas, label, Gdiplus::RectF(24, 0, fw - 70, fh), 15.0f, active ? 1 : 0, active || hover ? Foreground : Grey,
+                Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentCenter);
+            Txt(canvas, std::to_wstring(Sections[id - SideFirst].count), Gdiplus::RectF(fw - 50, 0, 26, fh), 12.5f, 1,
+                active ? Orange : Dim, Gdiplus::StringAlignmentFar, Gdiplus::StringAlignmentCenter);
+            break;
+        }
+        case Kind::Link:
+            Txt(canvas, label, box, 13.0f, 1, disabled ? Dim : hover ? Foreground : Orange,
+                Gdiplus::StringAlignmentFar, Gdiplus::StringAlignmentCenter);
+            break;
+        case Kind::Primary:
+        case Kind::Secondary: {
+            const float x = 1.5f, y = 1.5f, w = fw - 3, h = fh - 3;
+            Gdiplus::GraphicsPath shape;
+            RoundedRect(shape, x, y, w, h, kind == Kind::Primary ? 16.0f : 14.0f);
+            const Gdiplus::Color white(255, 255, 255), black(0, 0, 0);
+            if (disabled) {
+                Gdiplus::SolidBrush grey(Gc(RGB(38, 50, 60)));
+                canvas.FillPath(&grey, &shape);
+            } else if (kind == Kind::Primary) {
+                const float light = hover ? 0.18f : 0.0f, dark = pressed ? 0.22f : 0.0f;
+                const Gdiplus::Color colours[] = {
+                    Mix(Mix(Gdiplus::Color(237, 28, 36), white, light), black, dark),
+                    Mix(Mix(Gdiplus::Color(255, 106, 61), white, light), black, dark),
+                    Mix(Mix(Gdiplus::Color(255, 179, 71), white, light), black, dark)};
+                const Gdiplus::REAL places[] = {0.0f, 0.5f, 1.0f};
+                Gdiplus::LinearGradientBrush fill(Gdiplus::PointF(x, 0), Gdiplus::PointF(x + w, 0), colours[0], colours[2]);
+                fill.SetInterpolationColors(colours, places, 3);
+                canvas.FillPath(&fill, &shape);
+                Gdiplus::GraphicsPath gloss;
+                RoundedRect(gloss, x + 2, y + 2, w - 4, h / 2 - 1, 12.0f);
+                Gdiplus::LinearGradientBrush shine(Gdiplus::PointF(0, y), Gdiplus::PointF(0, y + h / 2 + 2),
+                    Gdiplus::Color(pressed ? 20 : 70, 255, 255, 255), Gdiplus::Color(0, 255, 255, 255));
+                shine.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+                canvas.FillPath(&shine, &gloss);
+            } else {
+                const Gdiplus::Color top = pressed ? Gdiplus::Color(14, 20, 28) : hover ? Gdiplus::Color(44, 58, 74) : Gdiplus::Color(28, 39, 52);
+                const Gdiplus::Color bottom = pressed ? Gdiplus::Color(20, 28, 38) : hover ? Gdiplus::Color(28, 38, 50) : Gdiplus::Color(18, 26, 35);
+                Gdiplus::LinearGradientBrush fill(Gdiplus::PointF(0, y), Gdiplus::PointF(0, y + h), top, bottom);
+                canvas.FillPath(&fill, &shape);
+                Gdiplus::LinearGradientBrush rim(Gdiplus::PointF(x, 0), Gdiplus::PointF(x + w, 0), Gdiplus::Color(237, 28, 36), Gdiplus::Color(255, 179, 71));
+                SetBrandColours(rim);
+                Gdiplus::Pen edge(&rim, hover ? 2.0f : 1.3f);
+                canvas.DrawPath(&edge, &shape);
+            }
+            if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT)) {
+                Gdiplus::GraphicsPath inner;
+                RoundedRect(inner, x + 3, y + 3, w - 6, h - 6, 12.0f);
+                Gdiplus::Pen focus(Gdiplus::Color(110, 255, 255, 255), 1.0f);
+                focus.SetDashStyle(Gdiplus::DashStyleDot);
+                canvas.DrawPath(&focus, &inner);
+            }
+            Gdiplus::RectF text(0, pressed ? 1.0f : 0.0f, fw, fh);
+            Txt(canvas, label, text, kind == Kind::Primary ? 19.0f : 14.5f, kind == Kind::Primary ? 2 : 1,
+                disabled ? RGB(110, 128, 140) : kind == Kind::Primary || hover ? RGB(255, 255, 255) : Foreground,
+                Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
+            break;
+        }
+        }
+    }
+    BitBlt(item.hDC, item.rcItem.left, item.rcItem.top, width, height, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, previous);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+
+bool IsButton(int id)
+{
+    return id == PlayButton || id == PreloadButton || id == ImportSaveButton || id == BrowseButton ||
+           id == NewProfileButton || id == LogsButton || id == SavesFolderButton ||
+           (id >= TabFirst && id < TabFirst + TabCount) || (id >= SideFirst && id < SideFirst + SideCount) ||
+           (id >= LinkProfiles && id <= LinkFolder);
+}
+
+// Shows the controls of `page` (and of the settings' `section`), hides the rest.
+void GoTo(HWND window, int page, int section)
+{
+    currentPage = page;
+    if (section >= 0) currentSection = section;
+    auto show = [&](int id, bool on) { ShowWindow(GetDlgItem(window, id), on ? SW_SHOW : SW_HIDE); };
+    for (int id : {SaveProfileCombo, LinkProfiles, LinkSettings, LinkShaders, LinkFolder}) show(id, page == 0);
+    for (int i = 0; i < SideCount; ++i) show(SideFirst + i, page == 1);
+    for (int i = 0; i < SettingCount; ++i) show(GraphicsFirst + i, page == 1 && Settings[i].section == currentSection);
+    for (int id : {PathField, BrowseButton, PreloadButton, LogsButton}) show(id, page == 1 && currentSection == 3);
+    for (int id : {ProfilesCombo, NewProfileButton, ImportSaveButton, SavesFolderButton}) show(id, page == 2);
+    for (int i = 0; i < TabCount; ++i) InvalidateRect(GetDlgItem(window, TabFirst + i), nullptr, FALSE);
+    for (int i = 0; i < SideCount; ++i) InvalidateRect(GetDlgItem(window, SideFirst + i), nullptr, FALSE);
+    InvalidateRect(window, nullptr, FALSE);
+}
+
+// Where a setting's list lies on its section's page.
+int SettingRow(int i)
+{
+    int r = 0;
+    for (int k = 0; k < i; ++k) {
+        if (Settings[k].section == Settings[i].section) ++r;
+    }
+    return r;
+}
+
+void OpenFolder(const std::filesystem::path& folder)
+{
+    std::error_code error;
+    std::filesystem::create_directories(folder, error);
+    ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+// The name of the graphics card Windows shows on.
+std::wstring GraphicsCardName()
+{
+    DISPLAY_DEVICEW device{sizeof(device)};
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &device, 0); ++i) {
+        if (device.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) {
+            std::wstring name = device.DeviceString;
+            for (const wchar_t* prefix : {L"AMD Radeon ", L"NVIDIA GeForce ", L"Intel(R) "}) {
+                if (name.rfind(prefix, 0) == 0) {
+                    const std::wstring brand = name.substr(0, name.find(L' '));
+                    return brand + L" · " + name.substr(wcslen(prefix));
+                }
+            }
+            return name;
+        }
+        device = DISPLAY_DEVICEW{sizeof(device)};
+    }
+    return {};
+}
+
+void DarkControl(HWND control)
+{
+    SetWindowTheme(control, L"DarkMode_CFD", nullptr);
+}
+
+void DefaultStatus()
+{
+    std::wstring profile;
+    try { profile = ActiveProfile(); } catch (const std::exception&) {}
+    statusText = L"Perfil de save: " + profile + L".  F1 no jogo abre as configurações, F3 mostra os FPS.";
+    statusTitle.clear();
 }
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 {
     switch (message) {
     case WM_CREATE: {
-        AddControl(window, L"STATIC", L"ROCKSTCHE", SS_OWNERDRAW, 28, 18, 420, 78, TitleField);
-        std::filesystem::path folder;
-        try { folder = LoadGameFolder(); } catch (const std::exception&) {}
-        AddControl(window, L"STATIC", L"Pasta do jogo", 0, 30, 124, 410, 20, PathLabel);
-        AddControl(window, L"EDIT", folder.c_str(), WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY,
-                   30, 148, 270, 33, PathField);
-        AddControl(window, L"BUTTON", L"Escolher pasta", WS_TABSTOP | BS_OWNERDRAW,
-                   306, 146, 138, 37, BrowseButton);
-
+        // Tabs.
+        const wchar_t* tabs[TabCount] = {L"JOGAR", L"CONFIGURAÇÕES", L"PERFIS"};
+        for (int i = 0; i < TabCount; ++i) {
+            SetUnder(AddControl(window, L"BUTTON", tabs[i], BS_OWNERDRAW, 300 + i * 170, 0, 170, TopH - 1, TabFirst + i), BarBack);
+        }
+        // Jogar: the cards' controls.
+        const int strip = TopH + BannerH, column = ClientW / 4;
+        HWND combo = AddControl(window, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                24, strip + 52, column - 48, 300, SaveProfileCombo);
+        DarkControl(combo);
+        SendMessageW(combo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 24);
+        const wchar_t* links[] = {L"Gerenciar ›", L"Configurar ›", L"Pré-carregar ›", L"Alterar ›"};
+        for (int k = 0; k < 4; ++k) {
+            SetUnder(AddControl(window, L"BUTTON", links[k], BS_OWNERDRAW, column * (k + 1) - 140, strip + 14, 116, 24, LinkProfiles + k), StripBack);
+        }
+        // Configurações: the sections and their settings.
+        for (int i = 0; i < SideCount; ++i) {
+            SetUnder(AddControl(window, L"BUTTON", Sections[i].name, BS_OWNERDRAW, 0, TopH + 50 + i * 46, SideW - 1, 44, SideFirst + i), SideBack);
+        }
         std::map<std::string, std::string> saved;
         try {
             std::ifstream input(ProfileFolder() / L"scarlett-pc-settings.txt");
             for (std::string line; std::getline(input, line);) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
                 const auto delimiter = line.find('=');
                 if (delimiter != std::string::npos) {
                     saved[line.substr(0, delimiter)] = line.substr(delimiter + 1);
@@ -1162,47 +1505,48 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         } catch (const std::exception&) {
             // The profile directory may not exist until the first run.
         }
-
-        AddControl(window, L"STATIC", L"Configurações", 0, 30, 96, 410, 22, GraphicsTitle);
-        for (int i = 0; i < ARRAYSIZE(Settings); ++i) {
-            const int row = 195 + i * 36;
+        const int controlX = ClientW - 36 - 330;
+        for (int i = 0; i < SettingCount; ++i) {
             const auto& setting = Settings[i];
-            AddControl(window, L"STATIC", setting.label, 0, 30, row + 3, 248, 20, GraphicsLabelFirst + i);
-            HWND combo = AddControl(window, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                    281, row, 163, 195, GraphicsFirst + i);
-            SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Manter perfil"));
+            const int y = TopH + 62 + SettingRow(i) * 76 + 22;
+            HWND list = AddControl(window, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                   controlX, y, 330, 300, GraphicsFirst + i);
+            DarkControl(list);
+            SendMessageW(list, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 24);
+            SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Padrão"));
             int selected = 0;
             for (int option = 0; setting.options[option].label; ++option) {
-                const auto& choice = setting.options[option];
-                SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(choice.label));
-                if (saved[setting.key] == choice.value) {
-                    selected = option + 1;
-                }
+                SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(setting.options[option].label));
+                if (saved[setting.key] == setting.options[option].value) selected = option + 1;
             }
-            SendMessageW(combo, CB_SETCURSEL, selected, 0);
+            SendMessageW(list, CB_SETCURSEL, selected, 0);
         }
-        AddControl(window, L"STATIC", L"Escolha a geração de quadros separadamente. As opções em 1080p deixam o FG desligado se você não escolher. Vale ao abrir o jogo.",
-                   0, 30, 372, 414, 32, GraphicsHint);
-        AddControl(window, L"BUTTON", L"Voltar", WS_TABSTOP | BS_OWNERDRAW,
-                   30, 408, 170, 44, BackButton);
-        AddControl(window, L"BUTTON", L"Importar save", WS_TABSTOP | BS_OWNERDRAW,
-                   214, 408, 230, 44, ImportSaveButton);
-        AddControl(window, L"BUTTON", L"Abrir jogo", WS_TABSTOP | BS_OWNERDRAW,
-                   30, 217, 414, 57, PlayButton);
-        AddControl(window, L"BUTTON", L"Configurações", WS_TABSTOP | BS_OWNERDRAW,
-                   30, 292, 199, 46, SettingsButton);
-        AddControl(window, L"BUTTON", L"Pré-carregar shaders", WS_TABSTOP | BS_OWNERDRAW,
-                   245, 292, 199, 46, PreloadButton);
-        AddControl(window, L"STATIC", L"F1 no jogo abre as configurações. F3 mostra os FPS.",
-                   0, 30, 366, 414, 36, HomeHint);
-        AddControl(window, L"STATIC", L"", 0, 30, 470, 414, 38, StatusField);
-        AddControl(window, L"STATIC", L"Perfil de save", 0, 30, 124, 270, 20, SaveProfileLabel);
-        AddControl(window, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                   30, 151, 270, 240, SaveProfileCombo);
-        AddControl(window, L"BUTTON", L"Novo perfil", WS_TABSTOP | BS_OWNERDRAW,
-                   306, 146, 138, 37, NewProfileButton);
+        std::filesystem::path folder;
+        try { folder = LoadGameFolder(); } catch (const std::exception&) {}
+        HWND path = AddControl(window, L"EDIT", folder.c_str(), WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY | WS_BORDER,
+                               controlX - 200, TopH + 62 + 24, 360, 30, PathField);
+        DarkControl(path);
+        SetUnder(AddControl(window, L"BUTTON", L"Escolher pasta", WS_TABSTOP | BS_OWNERDRAW,
+                            controlX + 170, TopH + 62 + 21, 160, 38, BrowseButton), Background);
+        SetUnder(AddControl(window, L"BUTTON", L"Pré-carregar shaders", WS_TABSTOP | BS_OWNERDRAW,
+                            controlX, TopH + 62 + 76 + 19, 330, 40, PreloadButton), Background);
+        SetUnder(AddControl(window, L"BUTTON", L"Abrir pasta de logs", WS_TABSTOP | BS_OWNERDRAW,
+                            controlX, TopH + 62 + 152 + 19, 330, 40, LogsButton), Background);
+        // Perfis.
+        HWND profiles = AddControl(window, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                   40, TopH + 160, 360, 300, ProfilesCombo);
+        DarkControl(profiles);
+        SendMessageW(profiles, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 24);
+        SetUnder(AddControl(window, L"BUTTON", L"Novo perfil", WS_TABSTOP | BS_OWNERDRAW, 40, TopH + 214, 175, 42, NewProfileButton), Background);
+        SetUnder(AddControl(window, L"BUTTON", L"Importar save", WS_TABSTOP | BS_OWNERDRAW, 225, TopH + 214, 175, 42, ImportSaveButton), Background);
+        SetUnder(AddControl(window, L"BUTTON", L"Abrir pasta dos saves", WS_TABSTOP | BS_OWNERDRAW, 40, TopH + 266, 360, 42, SavesFolderButton), Background);
+        // Always: the big button.
+        SetUnder(AddControl(window, L"BUTTON", L"ABRIR JOGO", WS_TABSTOP | BS_OWNERDRAW,
+                            ClientW - 330, BottomY + 16, 306, 58, PlayButton), BarBack);
         try { FillProfiles(window); } catch (const std::exception&) {}
-        ShowGraphics(window, false);
+        gpuName = GraphicsCardName();
+        DefaultStatus();
+        GoTo(window, 0);
         SetTimer(window, HoverTimer, 40, nullptr);
         return 0;
     }
@@ -1212,28 +1556,25 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return TRUE;
         }
         break;
+    case WM_ERASEBKGND:
+        return 1;
     case WM_PAINT: {
         PAINTSTRUCT paint{};
         HDC dc = BeginPaint(window, &paint);
-        DrawPanel(dc, 466, 48, 412, 412);
-        RECT client{};
-        GetClientRect(window, &client);
-        DrawBottomLine(dc, client);
+        Paint(window, dc);
         EndPaint(window, &paint);
         return 0;
     }
-    case WM_CTLCOLORSTATIC: {
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
         HDC dc = reinterpret_cast<HDC>(wParam);
         SetTextColor(dc, Foreground);
-        SetBkColor(dc, Background);
-        return reinterpret_cast<LRESULT>(backgroundBrush);
+        SetBkColor(dc, FieldBack);
+        return reinterpret_cast<LRESULT>(fieldBrush);
     }
     case WM_DRAWITEM: {
         const auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
-        if (item.CtlType == ODT_STATIC && item.CtlID == TitleField) {
-            DrawTitle(item);
-            return TRUE;
-        }
         if (item.CtlType != ODT_BUTTON) break;
         DrawButton(item);
         return TRUE;
@@ -1265,9 +1606,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 CloseHandle(preloadProcess);
                 preloadProcess = nullptr;
                 KillTimer(window, PreloadTimer);
-                EnableWindow(GetDlgItem(window, PlayButton), TRUE);
-                EnableWindow(GetDlgItem(window, PreloadButton), TRUE);
-                SetDlgItemTextW(window, StatusField, done
+                for (int id : {PlayButton, PreloadButton, LinkShaders}) EnableWindow(GetDlgItem(window, id), TRUE);
+                SetStatus(window, done
                     ? L"Pré-carregamento concluído. Você já pode abrir o jogo."
                     : L"Pré-carregamento interrompido ou com erro. Você pode tentar novamente.");
             }
@@ -1281,13 +1621,21 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         DestroyWindow(window);
         return 0;
-    case WM_COMMAND:
-        if (HIWORD(wParam) == CBN_SELCHANGE &&
-            LOWORD(wParam) >= GraphicsFirst && LOWORD(wParam) < GraphicsFirst + ARRAYSIZE(Settings)) {
+    case WM_COMMAND: {
+        const int id = LOWORD(wParam);
+        if (HIWORD(wParam) == CBN_SELCHANGE && id >= GraphicsFirst && id < GraphicsFirst + SettingCount) {
             SetPropW(reinterpret_cast<HWND>(lParam), L"Changed", reinterpret_cast<HANDLE>(1));
+            try {
+                SaveGraphics(window, ProfileFolder());
+                SetStatus(window, std::wstring(Settings[id - GraphicsFirst].label) + L": " + Chosen(window, id - GraphicsFirst) +
+                                      L". Salvo; vale ao abrir o jogo.");
+            } catch (const std::exception&) {
+                SetStatus(window, L"Não foi possível salvar a configuração.", L"ERRO AO SALVAR");
+            }
+            InvalidateRect(window, nullptr, FALSE);
             return 0;
         }
-        if (HIWORD(wParam) == CBN_SELCHANGE && LOWORD(wParam) == SaveProfileCombo) {
+        if (HIWORD(wParam) == CBN_SELCHANGE && (id == SaveProfileCombo || id == ProfilesCombo)) {
             try {
                 wchar_t name[64]{};
                 HWND combo = reinterpret_cast<HWND>(lParam);
@@ -1295,7 +1643,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (selected > 0 && SendMessageW(combo, CB_GETLBTEXTLEN, selected, 0) < ARRAYSIZE(name)) {
                     SendMessageW(combo, CB_GETLBTEXT, selected, reinterpret_cast<LPARAM>(name));
                     if (SwitchProfile(window, name)) {
-                        SetDlgItemTextW(window, StatusField, (std::wstring(L"Perfil de save: ") + name + L". Já pode abrir o jogo.").c_str());
+                        SetStatus(window, std::wstring(L"Perfil de save: ") + name + L". Já pode abrir o jogo.");
                     }
                 }
                 FillProfiles(window);
@@ -1308,24 +1656,38 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             break;
         }
         try {
-            if (LOWORD(wParam) == BrowseButton) {
+            if (id >= TabFirst && id < TabFirst + TabCount) {
+                GoTo(window, id - TabFirst);
+            } else if (id >= SideFirst && id < SideFirst + SideCount) {
+                GoTo(window, 1, id - SideFirst);
+            } else if (id == LinkProfiles) {
+                GoTo(window, 2);
+            } else if (id == LinkSettings) {
+                GoTo(window, 1, 1);
+            } else if (id == LinkFolder) {
+                GoTo(window, 1, 3);
+            } else if (id == BrowseButton) {
                 Browse(window);
-            } else if (LOWORD(wParam) == PlayButton) {
+                InvalidateRect(window, nullptr, FALSE);
+            } else if (id == PlayButton) {
                 Launch(window, false);
-            } else if (LOWORD(wParam) == PreloadButton) {
+            } else if (id == PreloadButton || id == LinkShaders) {
                 Launch(window, true);
-            } else if (LOWORD(wParam) == ImportSaveButton) {
+            } else if (id == ImportSaveButton) {
                 ImportSave(window);
-            } else if (LOWORD(wParam) == NewProfileButton) {
+            } else if (id == NewProfileButton) {
                 NewProfile(window);
-            } else if (LOWORD(wParam) == SettingsButton || LOWORD(wParam) == BackButton) {
-                ShowGraphics(window, LOWORD(wParam) == SettingsButton);
+            } else if (id == LogsButton) {
+                OpenFolder(ProfileFolder() / L"logs");
+            } else if (id == SavesFolderButton) {
+                OpenFolder(TitleFolder() / L"saves");
             }
         } catch (const std::exception&) {
             MessageBoxW(window, L"Não foi possível acessar os arquivos do jogo ou salvar as configurações.",
                         L"ROCKSTCHE", MB_OK | MB_ICONERROR);
         }
         return 0;
+    }
     case WM_DESTROY:
         KillTimer(window, HoverTimer);
         if (preloadProcess) {
@@ -1349,17 +1711,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     ULONG_PTR imageToken = 0;
     if (Gdiplus::GdiplusStartup(&imageToken, &imageInput, nullptr) == Gdiplus::Ok) {
         try {
-            const auto path = LauncherFolder() / L"rockstche-avatar.png";
-            artwork = std::make_unique<Gdiplus::Image>(path.c_str());
+            const auto path = LauncherFolder() / L"rockstche-capa.png";
+            if (std::filesystem::is_regular_file(path)) {
+                banner = std::make_unique<Gdiplus::Image>(path.c_str());
+            }
         } catch (const std::exception&) {
-            // The launcher also works without the optional artwork.
+            // Without the picture, a gradient with the name.
         }
     }
     backgroundBrush = CreateSolidBrush(Background);
-    titleFont = CreateFontW(-43, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                            0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    fieldBrush = CreateSolidBrush(FieldBack);
     buttonFont = CreateFontW(-17, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                              0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    controlFont = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                              0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     WNDCLASSW windowClass{};
     windowClass.hInstance = instance;
     windowClass.lpfnWndProc = WindowProc;
@@ -1374,16 +1739,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     if (!RegisterClassW(&windowClass)) {
         return 1;
     }
-    HWND window = CreateWindowW(windowClass.lpszClassName, L"ROCKSTCHE",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 910, 558, nullptr, nullptr, instance, nullptr);
+    constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    RECT frame{0, 0, ClientW, ClientH};
+    AdjustWindowRectEx(&frame, style, FALSE, 0);
+    HWND window = CreateWindowW(windowClass.lpszClassName, L"ROCKSTCHE", style,
+        CW_USEDEFAULT, CW_USEDEFAULT, frame.right - frame.left, frame.bottom - frame.top, nullptr, nullptr, instance, nullptr);
     if (!window) {
         return 1;
     }
     // A dark title bar in the launcher's colour (Windows 11; older ones ignore it).
     const BOOL dark = TRUE;
     DwmSetWindowAttribute(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
-    const COLORREF caption = Background;
+    const COLORREF caption = BarBack;
     DwmSetWindowAttribute(window, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof caption);
     ShowWindow(window, show);
     MSG message{};
@@ -1393,10 +1760,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
             DispatchMessageW(&message);
         }
     }
-    artwork.reset();
+    banner.reset();
     if (imageToken) Gdiplus::GdiplusShutdown(imageToken);
-    DeleteObject(titleFont);
     DeleteObject(buttonFont);
+    DeleteObject(controlFont);
+    DeleteObject(fieldBrush);
     DeleteObject(backgroundBrush);
     return static_cast<int>(message.wParam);
 }
