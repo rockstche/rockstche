@@ -141,7 +141,9 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
         let title = data.join(TITLE);
         let saves = title.join("saves");
         let profile = title.join("perfis").join("perfil70");
-        if !saves.exists() {
+        // No saves and no profiles yet: a first run. A new profile of the
+        // launcher (perfis there) starts from the beginning instead.
+        if !saves.exists() && !title.join("perfis").exists() {
             if copy_dir(&shipped, &saves).is_ok() {
                 let _ = std::fs::create_dir_all(&profile);
                 let marker = home.join("save-profile.txt");

@@ -985,6 +985,11 @@ bool SwitchProfile(HWND window, const std::wstring& to)
                         L"ROCKSTCHE", MB_OK | MB_ICONERROR);
             return false;
         }
+    } else {
+        // A new profile: an empty saves folder, so the game starts from the
+        // beginning (with none, the engine would take it for a first run and
+        // put the package's 70% save there).
+        std::filesystem::create_directories(saves, error);
     }
     try {
         SetActiveProfile(to);
