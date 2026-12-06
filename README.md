@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.7.0** (06/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.8.0** (06/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -207,6 +207,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.8.0** (06/12/2026): Novo botão Verificar arquivos (Configurações → Jogo e cache): confere todos os arquivos do motor e baixa só o que faltar. O motor avisa em português quando falta a pasta D3D12 (erro D3D12SerializeVersionedRootSignature). No momento e so amd porem vou ajustar para funcionar em nvidea tambem.
 - **1.7.0** (06/12/2026): Mostrador de estrelas do GitHub no launcher e pedido de estrela; perfis de 1440p agora com o nome 2.5K; botão Logs de erros na tela principal; as mensagens de erro mostram a pasta dos logs. No momento e so amd porem vou ajustar para funcionar em nvidea tambem.
 - **1.6.0** (06/12/2026): O launcher agora se atualiza sozinho: ao abrir, ele confere se ha versao nova no GitHub e pergunta se quer atualizar (baixa so o que mudou; saves, perfis e configuracoes ficam como estao). Quem tem uma versao anterior precisa baixar este pacote completo uma ultima vez. No momento e so AMD, porem vou ajustar para funcionar em NVIDIA tambem.
 - **1.5.2** (06/12/2026): Perfil de save novo comeca do zero (antes entrava o save de 70%). O ABRIR-SEM-LAUNCHER.cmd agora grava o registro em ScarlettPC\logs\sem-launcher.log. No momento e so AMD, porem vou ajustar para funcionar em NVIDIA tambem.

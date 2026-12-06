@@ -321,7 +321,28 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 /// the game (panics: `rockstche_loader::crash`) would leave nothing behind: it goes to the log and to
 /// a message on the screen too.
 fn main() -> Result<()> {
-    let launched = std::env::args().nth(1).as_deref() == Some("play");
+    let command = std::env::args().nth(1);
+    let launched = command.as_deref() == Some("play");
+    // The Agility SDK's runtime (D3D12\ beside this exe, `agility.rs`): without
+    // it the game's own root signatures fail ("D3D12SerializeVersionedRootSignature")
+    // far from the cause. Said plainly before anything starts.
+    if matches!(command.as_deref(), Some("play" | "run")) {
+        let folder = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("D3D12")))
+            .unwrap_or_default();
+        if !folder.join("D3D12Core.dll").is_file() {
+            fatal_message(&format!(
+                "Falta a pasta D3D12 (DirectX 12 da Microsoft que vem no pacote):\n{}\\D3D12Core.dll\n\n\
+                 Sem ela o jogo não abre (erro \"D3D12SerializeVersionedRootSignature\").\n\n\
+                 No launcher: Configurações → Jogo e cache → Verificar arquivos (baixa o que falta). \
+                 Ou extraia de novo o zip completo do ROCKSTCHE, por cima desta pasta, \
+                 e confira se o antivírus não apagou a pasta D3D12.",
+                folder.display()
+            ));
+            anyhow::bail!("the D3D12 folder (Agility SDK) is missing: {}", folder.display());
+        }
+    }
     let result = real_main();
     if let Err(error) = &result {
         tracing::error!("the engine stopped: {error:#}");

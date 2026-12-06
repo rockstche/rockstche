@@ -37,6 +37,7 @@ constexpr int NewProfileButton = 116;
 constexpr int SavesFolderButton = 117;
 constexpr int ProfilesCombo = 118;
 constexpr int ErrorLogsButton = 119;
+constexpr int VerifyButton = 120;
 // Tabs (Jogar, Configurações, Perfis), the settings' sections, and the
 // links of the play page's cards.
 constexpr int TabFirst = 401;
@@ -132,7 +133,7 @@ constexpr Section Sections[SideCount] = {
     {L"Tela e saída", L"TELA E SAÍDA", L"Janela, limite de FPS e painel de desempenho", 3},
     {L"Renderização", L"RENDERIZAÇÃO", L"Resolução da cena e geração de quadros", 2},
     {L"Controles", L"CONTROLES", L"Mouse e mod menu", 3},
-    {L"Jogo e cache", L"JOGO E CACHE", L"Pasta do jogo, shaders e registros", 3},
+    {L"Jogo e cache", L"JOGO E CACHE", L"Pasta do jogo, shaders, registros e arquivos", 4},
 };
 
 std::filesystem::path LauncherFolder()
@@ -475,6 +476,142 @@ void ApplyUpdate(HWND window, const UpdateInfo& info)
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     DestroyWindow(window);
+}
+
+// File check (Configurações → Jogo e cache → Verificar arquivos). arquivos.txt,
+// written by the publishing script, lists the package's files with their sizes
+// ("size|path"). What is missing or of another size is put back from this
+// version's full zip on GitHub; nothing else is touched.
+constexpr UINT VerifyDone = WM_APP + 5;
+struct PackageFile { std::wstring path; unsigned long long size; };
+struct VerifyJob { HWND window; std::wstring version; std::vector<std::wstring> missing; };
+
+std::vector<PackageFile> PackageList()
+{
+    std::vector<PackageFile> files;
+    std::ifstream input(LauncherFolder() / L"arquivos.txt", std::ios::binary);
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto bar = line.find('|');
+        if (bar == std::string::npos || bar + 1 >= line.size()) continue;
+        const std::string name = line.substr(bar + 1);
+        const int count = MultiByteToWideChar(CP_UTF8, 0, name.c_str(), static_cast<int>(name.size()), nullptr, 0);
+        std::wstring wide(count, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, name.c_str(), static_cast<int>(name.size()), wide.data(), count);
+        files.push_back({wide, std::strtoull(line.c_str(), nullptr, 10)});
+    }
+    if (files.empty()) {
+        // No list (an older package): what the engine cannot start without.
+        for (const wchar_t* name : {L"ROCKSTCHE-motor.exe", L"D3D12\\D3D12Core.dll", L"D3D12\\d3d12SDKLayers.dll",
+                                    L"msvcp140.dll", L"vcruntime140.dll", L"vcruntime140_1.dll", L"versao.txt"}) {
+            files.push_back({name, 0});
+        }
+    }
+    return files;
+}
+
+std::vector<std::wstring> MissingFiles(size_t* total)
+{
+    std::vector<std::wstring> missing;
+    const auto folder = LauncherFolder();
+    const auto files = PackageList();
+    if (total) *total = files.size();
+    for (const auto& file : files) {
+        std::error_code error;
+        const auto size = std::filesystem::file_size(folder / file.path, error);
+        if (error || (file.size && size != file.size)) missing.push_back(file.path);
+    }
+    return missing;
+}
+
+DWORD WINAPI RepairFiles(LPVOID parameter)
+{
+    std::unique_ptr<VerifyJob> job(static_cast<VerifyJob*>(parameter));
+    wchar_t temp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temp);
+    const auto zip = std::filesystem::path(temp) / L"rockstche-verificar.zip";
+    const auto unpacked = std::filesystem::path(temp) / L"rockstche-verificar";
+    std::error_code error;
+    std::filesystem::remove_all(unpacked, error);
+    std::filesystem::create_directories(unpacked, error);
+    DeleteFileW(zip.c_str());
+    const std::wstring url = L"https://github.com/rockstche/rockstche/releases/download/v" + job->version +
+                             L"/rockstche-v" + job->version + L".zip";
+    auto* result = new std::wstring;
+    if (FAILED(URLDownloadToFileW(nullptr, url.c_str(), zip.c_str(), 0, nullptr))) {
+        *result = L"Não consegui baixar o pacote da versão " + job->version +
+                  L". Confira a internet e tente de novo, ou baixe o pacote completo no GitHub.";
+    } else {
+        std::wstring command = L"tar.exe -xf \"" + zip.wstring() + L"\" -C \"" + unpacked.wstring() + L"\"";
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION process{};
+        if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, temp, &startup, &process)) {
+            WaitForSingleObject(process.hProcess, INFINITE);
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+        }
+        const auto folder = LauncherFolder();
+        int fixed = 0;
+        std::wstring failed;
+        for (const auto& name : job->missing) {
+            const auto to = folder / name;
+            std::error_code copyError;
+            std::filesystem::create_directories(to.parent_path(), copyError);
+            if (std::filesystem::copy_file(unpacked / L"ROCKSTCHE" / name, to, std::filesystem::copy_options::overwrite_existing, copyError)) {
+                ++fixed;
+            } else {
+                failed += L"\n" + name;
+            }
+        }
+        *result = std::to_wstring(fixed) + L" de " + std::to_wstring(job->missing.size()) + L" arquivo(s) reposto(s).";
+        if (!failed.empty()) {
+            *result += L"\n\nNão consegui repor:" + failed +
+                       L"\n\nConfira se o antivírus não está apagando esses arquivos, ou baixe o pacote completo no GitHub.";
+        }
+    }
+    DeleteFileW(zip.c_str());
+    std::filesystem::remove_all(unpacked, error);
+    PostMessageW(job->window, VerifyDone, 0, reinterpret_cast<LPARAM>(result));
+    return 0;
+}
+
+void VerifyFiles(HWND window, int button)
+{
+    if (VictoryIsRunning()) {
+        MessageBoxW(window, L"Feche o jogo antes de verificar os arquivos.", L"ROCKSTCHE", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    size_t total = 0;
+    const auto missing = MissingFiles(&total);
+    if (missing.empty()) {
+        const std::wstring done = L"Todos os " + std::to_wstring(total) + L" arquivos do motor estão certos.";
+        MessageBoxW(window, done.c_str(), L"ROCKSTCHE - verificar arquivos", MB_OK | MB_ICONINFORMATION);
+        SetStatus(window, done, {});
+        return;
+    }
+    std::wstring list;
+    for (size_t i = 0; i < missing.size() && i < 10; ++i) list += L"\n• " + missing[i];
+    if (missing.size() > 10) list += L"\n... e mais " + std::to_wstring(missing.size() - 10);
+    const std::wstring head = L"Faltam ou estão danificados " + std::to_wstring(missing.size()) + L" arquivo(s) do motor:" + list;
+    if (appVersion.empty()) {
+        const std::wstring text = head + L"\n\nBaixe o pacote completo no GitHub e extraia por cima desta pasta.";
+        MessageBoxW(window, text.c_str(), L"ROCKSTCHE - verificar arquivos", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    const std::wstring ask = head + L"\n\nBaixar do GitHub o pacote da versão " + appVersion +
+                             L" (cerca de 80 MB) e repor só esses arquivos?";
+    if (MessageBoxW(window, ask.c_str(), L"ROCKSTCHE - verificar arquivos", MB_YESNO | MB_ICONWARNING) != IDYES) return;
+    EnableWindow(GetDlgItem(window, button), FALSE);
+    SetStatus(window, L"Baixando o pacote " + appVersion + L" para repor " + std::to_wstring(missing.size()) +
+                          L" arquivo(s)... (pode levar alguns minutos)", {});
+    auto* job = new VerifyJob{window, appVersion, missing};
+    if (HANDLE thread = CreateThread(nullptr, 0, RepairFiles, job, 0, nullptr)) {
+        CloseHandle(thread);
+    } else {
+        delete job;
+        EnableWindow(GetDlgItem(window, button), TRUE);
+    }
 }
 
 struct Standby {
@@ -1456,6 +1593,7 @@ void PaintSettings(HWND window, Gdiplus::Graphics& g)
         row(0, L"Pasta do jogo", L"A pasta que tem o game_scarlett_master.exe.");
         row(1, L"Shaders", L"Prepara os shaders antes de jogar. Faça depois de atualizar o ROCKSTCHE ou o driver de vídeo.");
         row(2, L"Registros das partidas", L"Os logs de cada partida: servem para achar a causa de travadas.");
+        row(3, L"Arquivos do motor", L"Confere se nenhum arquivo do ROCKSTCHE falta (antivírus, zip incompleto) e baixa só o que faltar.");
     } else {
         int r = 0;
         for (int i = 0; i < SettingCount; ++i) {
@@ -1833,7 +1971,7 @@ void DrawButton(const DRAWITEMSTRUCT& item)
 bool IsButton(int id)
 {
     return id == PlayButton || id == PreloadButton || id == ImportSaveButton || id == BrowseButton ||
-           id == NewProfileButton || id == LogsButton || id == SavesFolderButton || id == ErrorLogsButton ||
+           id == NewProfileButton || id == LogsButton || id == SavesFolderButton || id == ErrorLogsButton || id == VerifyButton ||
            (id >= TabFirst && id < TabFirst + TabCount) || (id >= SideFirst && id < SideFirst + SideCount) ||
            (id >= LinkProfiles && id <= LinkFolder);
 }
@@ -1847,7 +1985,7 @@ void GoTo(HWND window, int page, int section)
     for (int id : {SaveProfileCombo, LinkProfiles, LinkSettings, LinkShaders, LinkFolder}) show(id, page == 0);
     for (int i = 0; i < SideCount; ++i) show(SideFirst + i, page == 1);
     for (int i = 0; i < SettingCount; ++i) show(GraphicsFirst + i, page == 1 && Settings[i].section == currentSection);
-    for (int id : {PathField, BrowseButton, PreloadButton, LogsButton}) show(id, page == 1 && currentSection == 3);
+    for (int id : {PathField, BrowseButton, PreloadButton, LogsButton, VerifyButton}) show(id, page == 1 && currentSection == 3);
     for (int id : {ProfilesCombo, NewProfileButton, ImportSaveButton, SavesFolderButton}) show(id, page == 2);
     for (int i = 0; i < TabCount; ++i) InvalidateRect(GetDlgItem(window, TabFirst + i), nullptr, FALSE);
     for (int i = 0; i < SideCount; ++i) InvalidateRect(GetDlgItem(window, SideFirst + i), nullptr, FALSE);
@@ -1967,6 +2105,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                             controlX, TopH + 62 + 76 + 19, 330, 40, PreloadButton), Background);
         SetUnder(AddControl(window, L"BUTTON", L"Abrir pasta de logs", WS_TABSTOP | BS_OWNERDRAW,
                             controlX, TopH + 62 + 152 + 19, 330, 40, LogsButton), Background);
+        SetUnder(AddControl(window, L"BUTTON", L"Verificar arquivos", WS_TABSTOP | BS_OWNERDRAW,
+                            controlX, TopH + 62 + 228 + 19, 330, 40, VerifyButton), Background);
         // Perfis.
         HWND profiles = AddControl(window, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
                                    40, TopH + 160, 360, 300, ProfilesCombo);
@@ -2086,6 +2226,13 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             }
         }
         return 0;
+    case VerifyDone: {
+        std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lParam));
+        EnableWindow(GetDlgItem(window, VerifyButton), TRUE);
+        SetStatus(window, *text, {});
+        MessageBoxW(window, text->c_str(), L"ROCKSTCHE - verificar arquivos", MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
     case GameEnded:
         StandbyOff();
         if (gameProcess) {
@@ -2150,6 +2297,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 ImportSave(window);
             } else if (id == NewProfileButton) {
                 NewProfile(window);
+            } else if (id == VerifyButton) {
+                VerifyFiles(window, VerifyButton);
             } else if (id == LogsButton || id == ErrorLogsButton) {
                 OpenFolder(ProfileFolder() / L"logs");
             } else if (id == SavesFolderButton) {
