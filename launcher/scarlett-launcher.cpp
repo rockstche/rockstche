@@ -12,6 +12,8 @@
 #include <dwmapi.h>
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "uxtheme.lib")
+#include <urlmon.h>
+#pragma comment(lib, "urlmon.lib")
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -288,6 +290,146 @@ bool VictoryIsRunning()
 // are used). Nothing is closed. Everything is put back when the game exits.
 // Never touched: Windows itself, Explorer, the antivirus, Claude.
 constexpr UINT GameEnded = WM_APP + 1;
+
+// Updates. At start, the latest release on GitHub (its public list of
+// versions: nothing about the player is sent) is compared with versao.txt
+// beside the launcher. A newer one is offered; its small update zip
+// (rockstche-atualizacao-v<version>.zip: only what changes between versions)
+// is downloaded and unpacked over this folder by a script that waits for the
+// launcher to close and then opens it again. Saves, profiles and settings live
+// in %LOCALAPPDATA% and stay as they are.
+constexpr UINT UpdateFound = WM_APP + 2;
+struct UpdateInfo { std::wstring version; std::wstring url; };
+
+std::vector<int> VersionParts(const std::wstring& version)
+{
+    std::vector<int> parts;
+    int value = -1;
+    for (wchar_t c : version) {
+        if (c >= L'0' && c <= L'9') {
+            value = (value < 0 ? 0 : value * 10) + (c - L'0');
+        } else if (c == L'.' && value >= 0) {
+            parts.push_back(value);
+            value = -1;
+        } else if (c != L'v' && c != L'V') {
+            break;
+        }
+    }
+    if (value >= 0) parts.push_back(value);
+    return parts;
+}
+
+// The JSON string value after `"key":`, or empty.
+std::wstring JsonValue(const std::string& text, const std::string& key, size_t from = 0)
+{
+    const auto at = text.find("\"" + key + "\"", from);
+    if (at == std::string::npos) return {};
+    const auto open = text.find('"', text.find(':', at) + 1);
+    const auto close = open == std::string::npos ? open : text.find('"', open + 1);
+    if (close == std::string::npos) return {};
+    return std::wstring(text.begin() + open + 1, text.begin() + close);
+}
+
+DWORD WINAPI CheckForUpdate(LPVOID parameter)
+{
+    const HWND window = static_cast<HWND>(parameter);
+    std::wstring local;
+    {
+        std::ifstream file(LauncherFolder() / L"versao.txt", std::ios::binary);
+        std::string line;
+        std::getline(file, line);
+        local.assign(line.begin(), line.end());
+    }
+    if (VersionParts(local).empty()) return 0;
+    wchar_t temp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temp);
+    const auto json = std::filesystem::path(temp) / L"rockstche-versoes.json";
+    // A fresh answer each time (the query keeps a cached one from being used).
+    const std::wstring url = L"https://api.github.com/repos/rockstche/rockstche/releases/latest?t=" +
+                             std::to_wstring(GetTickCount64());
+    if (FAILED(URLDownloadToFileW(nullptr, url.c_str(), json.c_str(), 0, nullptr))) return 0;
+    std::ifstream input(json, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    input.close();
+    DeleteFileW(json.c_str());
+    const std::wstring remote = JsonValue(text, "tag_name");
+    if (!(VersionParts(local) < VersionParts(remote))) return 0;
+    for (size_t at = text.find("\"browser_download_url\""); at != std::string::npos;
+         at = text.find("\"browser_download_url\"", at + 1)) {
+        const std::wstring asset = JsonValue(text, "browser_download_url", at);
+        if (asset.find(L"rockstche-atualizacao-") != std::wstring::npos) {
+            const std::wstring shown = remote.size() > 1 && (remote[0] == L'v' || remote[0] == L'V') ? remote.substr(1) : remote;
+            PostMessageW(window, UpdateFound, 0, reinterpret_cast<LPARAM>(new UpdateInfo{shown, asset}));
+            break;
+        }
+    }
+    return 0;
+}
+
+std::string Utf8(const std::wstring& text)
+{
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(size, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(), size, nullptr, nullptr);
+    return out;
+}
+
+bool VictoryIsRunning();
+void SetStatus(HWND window, const std::wstring& text, const std::wstring& title);
+
+// Asked, downloads the update and hands it to a script that unpacks it once
+// the launcher has closed (a running program's files cannot be replaced).
+void ApplyUpdate(HWND window, const UpdateInfo& info)
+{
+    const std::wstring ask = L"Há uma versão nova do ROCKSTCHE: " + info.version +
+        L".\n\nAtualizar agora? Baixa só o que mudou e o launcher abre de novo sozinho.\n"
+        L"Saves, perfis e configurações ficam como estão.";
+    if (MessageBoxW(window, ask.c_str(), L"ROCKSTCHE - atualização", MB_YESNO | MB_ICONINFORMATION) != IDYES) {
+        SetStatus(window, L"Versão " + info.version + L" disponível: abra o launcher de novo para atualizar.", {});
+        return;
+    }
+    if (VictoryIsRunning()) {
+        MessageBoxW(window, L"Feche o jogo antes de atualizar.", L"ROCKSTCHE", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    SetStatus(window, L"Baixando a atualização " + info.version + L"...", {});
+    UpdateWindow(window);
+    wchar_t temp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temp);
+    const auto zip = std::filesystem::path(temp) / L"rockstche-atualizacao.zip";
+    DeleteFileW(zip.c_str());
+    if (FAILED(URLDownloadToFileW(nullptr, info.url.c_str(), zip.c_str(), 0, nullptr))) {
+        MessageBoxW(window, L"Não consegui baixar a atualização. Confira a internet e abra o launcher de novo.",
+                    L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
+        SetStatus(window, L"A atualização não foi baixada.", {});
+        return;
+    }
+    const auto folder = LauncherFolder();
+    const auto script = std::filesystem::path(temp) / L"rockstche-atualizar.cmd";
+    const std::wstring pid = std::to_wstring(GetCurrentProcessId());
+    const std::wstring body =
+        L"@echo off\r\nchcp 65001 >nul\r\n"
+        L":espera\r\ntasklist /FI \"PID eq " + pid + L"\" | find \"" + pid + L"\" >nul && (timeout /t 1 /nobreak >nul & goto espera)\r\n"
+        L"tar -xf \"" + zip.wstring() + L"\" -C \"" + folder.wstring() + L"\"\r\n"
+        L"if errorlevel 1 echo A atualizacao falhou: baixe o pacote completo no GitHub. > \"" +
+        (folder / L"atualizacao-falhou.txt").wstring() + L"\"\r\n"
+        L"start \"\" \"" + (folder / L"ROCKSTCHE.exe").wstring() + L"\"\r\n";
+    {
+        std::ofstream out(script, std::ios::binary | std::ios::trunc);
+        out << Utf8(body);
+    }
+    std::wstring command = L"cmd.exe /d /c \"\"" + script.wstring() + L"\"\"";
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                        temp, &startup, &process)) {
+        MessageBoxW(window, L"Não consegui começar a atualização.", L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    DestroyWindow(window);
+}
 
 struct Standby {
     const wchar_t* exe;
@@ -1657,6 +1799,12 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         DefaultStatus();
         GoTo(window, 0);
         SetTimer(window, HoverTimer, 40, nullptr);
+        if (HANDLE check = CreateThread(nullptr, 0, CheckForUpdate, window, 0, nullptr)) CloseHandle(check);
+        return 0;
+    }
+    case UpdateFound: {
+        const std::unique_ptr<UpdateInfo> info(reinterpret_cast<UpdateInfo*>(lParam));
+        ApplyUpdate(window, *info);
         return 0;
     }
     case WM_SETCURSOR:

@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.5.2** (06/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.6.0** (06/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -207,6 +207,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.6.0** (06/12/2026): O launcher agora se atualiza sozinho: ao abrir, ele confere se ha versao nova no GitHub e pergunta se quer atualizar (baixa so o que mudou; saves, perfis e configuracoes ficam como estao). Quem tem uma versao anterior precisa baixar este pacote completo uma ultima vez. No momento e so AMD, porem vou ajustar para funcionar em NVIDIA tambem.
 - **1.5.2** (06/12/2026): Perfil de save novo comeca do zero (antes entrava o save de 70%). O ABRIR-SEM-LAUNCHER.cmd agora grava o registro em ScarlettPC\logs\sem-launcher.log. No momento e so AMD, porem vou ajustar para funcionar em NVIDIA tambem.
 - **1.5.1** (05/12/2026): Se o jogo piscar e nao abrir pelo launcher: agora aparece um aviso com o motivo (tambem no log) e o novo ABRIR-SEM-LAUNCHER.cmd abre o motor direto. O LEIA-ME explica que numa instalacao nova a primeira partida monta os shaders sozinha. No momento e so AMD, porem vou ajustar para funcionar em NVIDIA tambem.
 - **1.5.0** (05/12/2026): Menu F10 com visual novo (ROCKSTCHE no titulo, destaque na opcao escolhida). Nova opcao Mod Menu (teste) em Configuracoes > Controles: o mod menu nao vem no pacote, precisa estar instalado na pasta do jogo; com ele ligado as setas ficam so para o menu. No momento e so AMD, porem vou ajustar para funcionar em NVIDIA tambem.
