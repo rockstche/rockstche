@@ -1,13 +1,17 @@
-﻿ROCKSTCHE 1.5.0 para Windows (05/12/2026)
+﻿ROCKSTCHE 1.5.1 para Windows (05/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
 2. Abra ROCKSTCHE.exe, vá na aba Configurações → Jogo e cache e clique em Escolher pasta.
 3. Escolha a pasta da sua instalação compatível, onde está game_scarlett_master.exe.
-4. Antes da primeira partida, aperte "Pré-carregar shaders" e espere terminar.
-   Ele monta todos os shaders com todos os núcleos do processador, sem abrir o jogo.
-   Na primeira vez demora mais; depois disso fica guardado e leva só alguns minutos.
+4. Na primeira partida o próprio jogo monta os shaders ("Compilando pipelines" no alto
+   da tela) e pode travar um pouco enquanto isso: deixe terminar.
+   Depois dela, "Pré-carregar shaders" remonta tudo o que já apareceu, com todos os núcleos
+   do processador e sem abrir o jogo (útil depois de atualizar o driver ou o ROCKSTCHE).
+   Numa instalação nova ele ainda não tem o que montar e termina na hora.
 5. Volte à aba Jogar e clique em Abrir jogo. A pasta escolhida fica lembrada.
+   Se o jogo piscar e não abrir pelo launcher, abra o ABRIR-SEM-LAUNCHER.cmd (nesta pasta):
+   ele abre o motor direto, com a pasta do jogo escolhida, e mostra o erro se houver.
    As opções de tela, renderização e mouse ficam na aba Configurações e valem ao abrir o jogo.
 
 DENTRO DO JOGO

@@ -171,7 +171,7 @@ enum Console {
     SeriesS,
 }
 
-fn main() -> Result<()> {
+fn real_main() -> Result<()> {
     // The ROCKSTCHE launcher's `play`: its settings, then the `run` it stands for.
     let play = play::args().transpose()?;
     rockstche_core::logging::init();
@@ -315,4 +315,37 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     let game = rockstche_core::Config::load()?.game_dir;
     anyhow::ensure!(game.is_some(), "no paths given and ROCKSTCHE_GAME_DIR is not set");
     Ok(game.into_iter().collect())
+}
+
+/// Opened by the launcher (`play`, its window hidden), an error that ends
+/// the game (panics: `rockstche_loader::crash`) would leave nothing behind: it goes to the log and to
+/// a message on the screen too.
+fn main() -> Result<()> {
+    let launched = std::env::args().nth(1).as_deref() == Some("play");
+    let result = real_main();
+    if let Err(error) = &result {
+        tracing::error!("the engine stopped: {error:#}");
+        if launched {
+            fatal_message(&format!(
+                "O jogo não pôde abrir:\n\n{error:#}\n\n\
+                 O detalhe ficou no log (Configurações → Jogo e cache → Abrir pasta de logs).\n\n\
+                 Se continuar sem abrir pelo launcher, abra o ABRIR-SEM-LAUNCHER.cmd \
+                 que está na pasta do ROCKSTCHE: ele abre o motor direto."
+            ));
+        }
+    }
+    result
+}
+
+fn fatal_message(text: &str) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (body, title) = (wide(text), wide("ROCKSTCHE"));
+        // SAFETY: both strings end in a zero and outlive the call.
+        unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+    }
+    #[cfg(not(windows))]
+    eprintln!("{text}");
 }
