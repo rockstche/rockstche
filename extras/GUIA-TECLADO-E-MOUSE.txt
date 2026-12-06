@@ -17,8 +17,8 @@ Tecla / Mouse                    Controle        O que faz
 -------------------------------  --------------  -----------------------------------
 W A S D                          Analogico esq.  Andar / virar o carro
 Mover o mouse (ou I J K L)       Analogico dir.  Camera / mirar
-Botao esquerdo (ou X)            RT              Atirar / acelerar
-Botao direito (ou Z)             LT              Mirar / frear e dar re
+Botao esquerdo (ou W)            RT              Atirar / acelerar
+Botao direito (ou S)             LT              Mirar / frear e dar re
 Shift esquerdo                   A               Correr
 Espaco                           X               Pular / freio de mao
 R ou Backspace                   B               Recarregar / voltar

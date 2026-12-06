@@ -314,8 +314,8 @@ fn load_config() -> &'static Bindings {
 
         Bindings {
             buttons,
-            left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
-            right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
+            left_trigger_vk: single_key(&["lt", "aim_key"], b'S'),
+            right_trigger_vk: single_key(&["rt", "shoot_key"], b'W'),
             move_up: single_key(&["moveup", "move_up"], b'W'),
             move_down: single_key(&["movedown", "move_down"], b'S'),
             move_left: single_key(&["moveleft", "move_left"], b'A'),
