@@ -15,6 +15,7 @@
 #include <windowsx.h>
 #include <urlmon.h>
 #pragma comment(lib, "urlmon.lib")
+#pragma comment(lib, "advapi32.lib")
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -576,32 +577,278 @@ DWORD WINAPI RepairFiles(LPVOID parameter)
     return 0;
 }
 
-void VerifyFiles(HWND window, int button)
+// ---------------------------------------------------------------------------
+// Verificar e corrigir: what the launcher can see on this PC. The simple and
+// safe things (the game's folder, the engine's files, the user's own Windows
+// choices for games) it puts right itself, once asked; the rest (BIOS, driver,
+// memory) it says how to do.
+enum class Fix { None, Files, GameFolder, GpuPreference, GameMode, WindowedGames, UpdateMarker };
+struct Issue { std::wstring text; Fix fix; std::wstring data; };
+constexpr wchar_t GpuPreferences[] = L"Software\\Microsoft\\DirectX\\UserGpuPreferences";
+constexpr UINT DiagnosisFound = WM_APP + 6;
+
+std::wstring RegText(HKEY root, const wchar_t* key, const wchar_t* name)
+{
+    wchar_t value[1024]{};
+    DWORD size = sizeof(value);
+    if (RegGetValueW(root, key, name, RRF_RT_REG_SZ, nullptr, value, &size) != ERROR_SUCCESS) return {};
+    return value;
+}
+
+bool RegNumber(HKEY root, const wchar_t* key, const wchar_t* name, DWORD* value)
+{
+    DWORD size = sizeof(*value);
+    return RegGetValueW(root, key, name, RRF_RT_REG_DWORD, nullptr, value, &size) == ERROR_SUCCESS;
+}
+
+bool SetRegText(const wchar_t* key, const wchar_t* name, const std::wstring& value)
+{
+    return RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_SZ, value.c_str(),
+                           static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+// The PC's graphics cards, each once (Microsoft's basic display left out).
+std::vector<std::wstring> GraphicsAdapters()
+{
+    std::vector<std::wstring> names;
+    DISPLAY_DEVICEW device{sizeof(device)};
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &device, 0); ++i) {
+        const std::wstring name = device.DeviceString;
+        if (!name.empty() && name.find(L"Microsoft") == std::wstring::npos &&
+            std::find(names.begin(), names.end(), name) == names.end()) {
+            names.push_back(name);
+        }
+        device = DISPLAY_DEVICEW{sizeof(device)};
+    }
+    return names;
+}
+
+// The game's folder looked for where it usually is: beside the launcher, at
+// the root of a fixed drive, or one or two folders down.
+std::filesystem::path FindGameFolder()
+{
+    namespace fs = std::filesystem;
+    std::error_code error;
+    for (const auto& close : {LauncherFolder(), LauncherFolder().parent_path()}) {
+        if (fs::is_regular_file(close / GameExe, error)) return close;
+    }
+    const DWORD drives = GetLogicalDrives();
+    for (wchar_t letter = L'C'; letter <= L'Z'; ++letter) {
+        if (!(drives & (1u << (letter - L'A')))) continue;
+        const fs::path root = std::wstring(1, letter) + L":\\";
+        if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED) continue;
+        if (fs::is_regular_file(root / GameExe, error)) return root;
+        try {
+            for (const auto& top : fs::directory_iterator(root, fs::directory_options::skip_permission_denied, error)) {
+                const auto name = top.path().filename().wstring();
+                if (!top.is_directory(error) || name == L"Windows" || name[0] == L'$') continue;
+                if (fs::is_regular_file(top.path() / GameExe, error)) return top.path();
+                for (const auto& sub : fs::directory_iterator(top.path(), fs::directory_options::skip_permission_denied, error)) {
+                    if (sub.is_directory(error) && fs::is_regular_file(sub.path() / GameExe, error)) return sub.path();
+                }
+            }
+        } catch (const std::exception&) {
+        }
+    }
+    return {};
+}
+
+// The newest game log's text ("" if there is none).
+std::string NewestLog()
+{
+    namespace fs = std::filesystem;
+    std::error_code error;
+    fs::path newest;
+    fs::file_time_type when{};
+    for (const auto& entry : fs::directory_iterator(ProfileFolder() / L"logs", error)) {
+        const auto name = entry.path().filename().wstring();
+        if (name.rfind(L"rockstche-", 0) != 0 && name != L"sem-launcher.log") continue;
+        const auto time = entry.last_write_time(error);
+        if (newest.empty() || time > when) { newest = entry.path(); when = time; }
+    }
+    if (newest.empty() || fs::file_size(newest, error) > (64ull << 20)) return {};
+    std::ifstream input(newest, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+}
+
+std::vector<Issue> Diagnose()
+{
+    std::vector<Issue> issues;
+    namespace fs = std::filesystem;
+    std::error_code error;
+    // The game's folder.
+    fs::path game;
+    try { game = LoadGameFolder(); } catch (const std::exception&) {}
+    if (game.empty() || !fs::is_regular_file(game / GameExe, error)) {
+        const auto found = FindGameFolder();
+        if (!found.empty()) {
+            issues.push_back({L"A pasta do jogo não estava certa. Achei o jogo em: " + found.wstring(), Fix::GameFolder, found.wstring()});
+        } else {
+            issues.push_back({L"Não achei a pasta do jogo: escolha em Configurações → Jogo e cache → Escolher pasta.", Fix::None, {}});
+        }
+    }
+    // The engine's files, and an update that did not finish.
+    size_t total = 0;
+    if (const auto missing = MissingFiles(&total); !missing.empty()) {
+        issues.push_back({std::to_wstring(missing.size()) + L" arquivo(s) do motor faltando ou danificados: baixo só esses do GitHub.", Fix::Files, {}});
+    }
+    if (fs::exists(LauncherFolder() / L"atualizacao-falhou.txt", error)) {
+        issues.push_back({L"A última atualização automática não terminou: confiro os arquivos de novo.", Fix::UpdateMarker, {}});
+    }
+    // Windows' own choices for games (this user's, no administrator needed).
+    const auto adapters = GraphicsAdapters();
+    const auto motor = (LauncherFolder() / L"ROCKSTCHE-motor.exe").wstring();
+    if (adapters.size() > 1 && RegText(HKEY_CURRENT_USER, GpuPreferences, motor.c_str()).find(L"GpuPreference=2") == std::wstring::npos) {
+        issues.push_back({L"Este PC tem mais de uma placa de vídeo: deixo o motor sempre na placa de alto desempenho.", Fix::GpuPreference, {}});
+    }
+    DWORD gameMode = 1;
+    if (RegNumber(HKEY_CURRENT_USER, L"Software\\Microsoft\\GameBar", L"AutoGameModeEnabled", &gameMode) && gameMode == 0) {
+        issues.push_back({L"O Modo de Jogo do Windows está desligado: ligo.", Fix::GameMode, {}});
+    }
+    if (RegText(HKEY_CURRENT_USER, GpuPreferences, L"DirectXUserGlobalSettings").find(L"SwapEffectUpgradeEnable=0") != std::wstring::npos) {
+        issues.push_back({L"\"Otimizações para jogos em janela\" do Windows está desligado: ligo (menos atraso sem borda).", Fix::WindowedGames, {}});
+    }
+    // What only the player can do.
+    const bool amd = std::any_of(adapters.begin(), adapters.end(), [](const std::wstring& name) {
+        return name.find(L"AMD") != std::wstring::npos || name.find(L"Radeon") != std::wstring::npos;
+    });
+    if (!adapters.empty() && !amd) {
+        issues.push_back({L"Placa sem ser AMD: o jogo pode tentar abrir, mas no momento é só AMD; estou ajustando para funcionar em NVIDIA também.", Fix::None, {}});
+    }
+    MEMORYSTATUSEX memory{sizeof(memory)};
+    if (GlobalMemoryStatusEx(&memory)) {
+        if (memory.ullTotalPhys < (15ull << 30)) {
+            issues.push_back({L"Menos de 16 GB de RAM: o jogo usa cerca de 12 GB. Feche outros programas antes de jogar.", Fix::None, {}});
+        }
+        if (memory.ullTotalPageFile < memory.ullTotalPhys + (2ull << 30)) {
+            issues.push_back({L"Arquivo de paginação do Windows desligado ou pequeno. Ligue em: Configurações do Windows → Sistema → Sobre → "
+                              L"Configurações avançadas do sistema → Desempenho → Avançado → Memória virtual → \"Gerenciar automaticamente\".", Fix::None, {}});
+        }
+    }
+    ULARGE_INTEGER freeBytes{};
+    if (GetDiskFreeSpaceExW(ProfileFolder().root_path().c_str(), &freeBytes, nullptr, nullptr) && freeBytes.QuadPart < (10ull << 30)) {
+        issues.push_back({L"Menos de 10 GB livres no disco " + ProfileFolder().root_name().wstring() +
+                          L": os shaders e saves precisam de espaço.", Fix::None, {}});
+    }
+    // What the last game's log says.
+    const std::string log = NewestLog();
+    if (log.find("card memory the CPU maps supported=false") != std::string::npos) {
+        issues.push_back({L"Resizable BAR / Smart Access Memory desligado (visto no último log). Ligue na BIOS da placa-mãe: "
+                          L"\"Above 4G Decoding\" e \"Resizable BAR\" (ou SAM). Sem ele o jogo pode travar ou ficar com a tela preta.", Fix::None, {}});
+    }
+    if (log.find("device removed") != std::string::npos) {
+        issues.push_back({L"Na última partida o driver da placa de vídeo caiu. Atualize o driver (AMD Software: Adrenalin); "
+                          L"se acontecer de novo, mande o log (botão Logs de erros).", Fix::None, {}});
+    }
+    return issues;
+}
+
+DWORD WINAPI DiagnoseAtStart(LPVOID parameter)
+{
+    size_t count = 0;
+    try {
+        for (const auto& issue : Diagnose()) {
+            if (issue.fix != Fix::None) ++count;
+        }
+    } catch (const std::exception&) {
+    }
+    PostMessageW(static_cast<HWND>(parameter), DiagnosisFound, count, 0);
+    return 0;
+}
+
+void StartRepair(HWND window, int button, const std::vector<std::wstring>& missing);
+
+void CheckAndFix(HWND window, int button)
 {
     if (VictoryIsRunning()) {
-        MessageBoxW(window, L"Feche o jogo antes de verificar os arquivos.", L"ROCKSTCHE", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(window, L"Feche o jogo antes de verificar.", L"ROCKSTCHE", MB_OK | MB_ICONINFORMATION);
         return;
     }
-    size_t total = 0;
-    const auto missing = MissingFiles(&total);
-    if (missing.empty()) {
-        const std::wstring done = L"Todos os " + std::to_wstring(total) + L" arquivos do motor estão certos.";
-        MessageBoxW(window, done.c_str(), L"ROCKSTCHE - verificar arquivos", MB_OK | MB_ICONINFORMATION);
+    SetStatus(window, L"Verificando arquivos, pasta do jogo e Windows...", {});
+    UpdateWindow(window);
+    const auto issues = Diagnose();
+    std::wstring fixes, manual;
+    for (const auto& issue : issues) (issue.fix == Fix::None ? manual : fixes) += L"\n• " + issue.text;
+    constexpr wchar_t title[] = L"ROCKSTCHE - verificar e corrigir";
+    if (issues.empty()) {
+        size_t total = 0;
+        MissingFiles(&total);
+        const std::wstring done = L"Tudo certo: os " + std::to_wstring(total) +
+                                  L" arquivos do motor, a pasta do jogo e os ajustes do Windows.";
+        MessageBoxW(window, done.c_str(), title, MB_OK | MB_ICONINFORMATION);
         SetStatus(window, done, {});
         return;
     }
-    std::wstring list;
-    for (size_t i = 0; i < missing.size() && i < 10; ++i) list += L"\n• " + missing[i];
-    if (missing.size() > 10) list += L"\n... e mais " + std::to_wstring(missing.size() - 10);
-    const std::wstring head = L"Faltam ou estão danificados " + std::to_wstring(missing.size()) + L" arquivo(s) do motor:" + list;
-    if (appVersion.empty()) {
-        const std::wstring text = head + L"\n\nBaixe o pacote completo no GitHub e extraia por cima desta pasta.";
-        MessageBoxW(window, text.c_str(), L"ROCKSTCHE - verificar arquivos", MB_OK | MB_ICONWARNING);
+    std::wstring text;
+    if (!fixes.empty()) text += L"O launcher corrige sozinho:" + fixes;
+    if (!manual.empty()) text += (text.empty() ? L"" : L"\n\n") + std::wstring(L"Você precisa fazer:") + manual;
+    if (fixes.empty()) {
+        MessageBoxW(window, text.c_str(), title, MB_OK | MB_ICONWARNING);
+        SetStatus(window, L"Nada para o launcher corrigir sozinho; veja o que você precisa fazer.", {});
         return;
     }
-    const std::wstring ask = head + L"\n\nBaixar do GitHub o pacote da versão " + appVersion +
-                             L" (cerca de 80 MB) e repor só esses arquivos?";
-    if (MessageBoxW(window, ask.c_str(), L"ROCKSTCHE - verificar arquivos", MB_YESNO | MB_ICONWARNING) != IDYES) return;
+    text += L"\n\nCorrigir agora?";
+    if (MessageBoxW(window, text.c_str(), title, MB_YESNO | MB_ICONQUESTION) != IDYES) {
+        SetStatus(window, L"Nada foi mudado.", {});
+        return;
+    }
+    int done = 0;
+    bool files = false;
+    const auto motor = (LauncherFolder() / L"ROCKSTCHE-motor.exe").wstring();
+    for (const auto& issue : issues) {
+        switch (issue.fix) {
+        case Fix::GameFolder:
+            try {
+                SaveGameFolder(issue.data);
+                SetDlgItemTextW(window, PathField, issue.data.c_str());
+                ++done;
+            } catch (const std::exception&) {
+            }
+            break;
+        case Fix::GpuPreference:
+            done += SetRegText(GpuPreferences, motor.c_str(), L"GpuPreference=2;");
+            break;
+        case Fix::GameMode: {
+            const DWORD on = 1;
+            done += RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\GameBar", L"AutoGameModeEnabled", REG_DWORD, &on, sizeof(on)) == ERROR_SUCCESS;
+            break;
+        }
+        case Fix::WindowedGames: {
+            std::wstring global = RegText(HKEY_CURRENT_USER, GpuPreferences, L"DirectXUserGlobalSettings");
+            const auto at = global.find(L"SwapEffectUpgradeEnable=0");
+            if (at != std::wstring::npos) global[at + 24] = L'1';
+            done += SetRegText(GpuPreferences, L"DirectXUserGlobalSettings", global);
+            break;
+        }
+        case Fix::UpdateMarker: {
+            std::error_code error;
+            std::filesystem::remove(LauncherFolder() / L"atualizacao-falhou.txt", error);
+            ++done;
+            files = true;
+            break;
+        }
+        case Fix::Files:
+            files = true;
+            break;
+        case Fix::None:
+            break;
+        }
+    }
+    InvalidateRect(window, nullptr, FALSE);
+    const auto missing = files ? MissingFiles(nullptr) : std::vector<std::wstring>{};
+    if (!missing.empty() && !appVersion.empty()) {
+        StartRepair(window, button, missing);
+        return;
+    }
+    std::wstring report = std::to_wstring(done) + L" ajuste(s) feito(s).";
+    if (!missing.empty()) report += L" Faltam arquivos: baixe o pacote completo no GitHub e extraia por cima desta pasta.";
+    if (!manual.empty()) report += L"\n\nAinda falta você fazer:" + manual;
+    MessageBoxW(window, report.c_str(), title, MB_OK | MB_ICONINFORMATION);
+    SetStatus(window, std::to_wstring(done) + L" ajuste(s) feito(s) pelo Verificar e corrigir.", {});
+}
+
+void StartRepair(HWND window, int button, const std::vector<std::wstring>& missing)
+{
     EnableWindow(GetDlgItem(window, button), FALSE);
     SetStatus(window, L"Baixando o pacote " + appVersion + L" para repor " + std::to_wstring(missing.size()) +
                           L" arquivo(s)... (pode levar alguns minutos)", {});
@@ -1593,7 +1840,7 @@ void PaintSettings(HWND window, Gdiplus::Graphics& g)
         row(0, L"Pasta do jogo", L"A pasta que tem o game_scarlett_master.exe.");
         row(1, L"Shaders", L"Prepara os shaders antes de jogar. Faça depois de atualizar o ROCKSTCHE ou o driver de vídeo.");
         row(2, L"Registros das partidas", L"Os logs de cada partida: servem para achar a causa de travadas.");
-        row(3, L"Arquivos do motor", L"Confere se nenhum arquivo do ROCKSTCHE falta (antivírus, zip incompleto) e baixa só o que faltar.");
+        row(3, L"Verificar e corrigir", L"Confere arquivos, pasta do jogo e ajustes do Windows. Corrige sozinho o que for simples e diz o que você precisa fazer.");
     } else {
         int r = 0;
         for (int i = 0; i < SettingCount; ++i) {
@@ -2105,7 +2352,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                             controlX, TopH + 62 + 76 + 19, 330, 40, PreloadButton), Background);
         SetUnder(AddControl(window, L"BUTTON", L"Abrir pasta de logs", WS_TABSTOP | BS_OWNERDRAW,
                             controlX, TopH + 62 + 152 + 19, 330, 40, LogsButton), Background);
-        SetUnder(AddControl(window, L"BUTTON", L"Verificar arquivos", WS_TABSTOP | BS_OWNERDRAW,
+        SetUnder(AddControl(window, L"BUTTON", L"Verificar e corrigir", WS_TABSTOP | BS_OWNERDRAW,
                             controlX, TopH + 62 + 228 + 19, 330, 40, VerifyButton), Background);
         // Perfis.
         HWND profiles = AddControl(window, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
@@ -2134,6 +2381,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             appVersion.assign(line.begin(), line.end());
         }
         if (HANDLE check = CreateThread(nullptr, 0, CheckForUpdate, window, 0, nullptr)) CloseHandle(check);
+        if (HANDLE diagnosis = CreateThread(nullptr, 0, DiagnoseAtStart, window, 0, nullptr)) CloseHandle(diagnosis);
         return 0;
     }
     case StarsFound:
@@ -2226,6 +2474,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             }
         }
         return 0;
+    case DiagnosisFound:
+        if (wParam > 0) {
+            SetStatus(window, L"O launcher achou " + std::to_wstring(wParam) + L" coisa(s) simples para corrigir: Configurações → Jogo e cache → Verificar e corrigir.", L"VERIFICAR E CORRIGIR");
+        }
+        return 0;
     case VerifyDone: {
         std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lParam));
         EnableWindow(GetDlgItem(window, VerifyButton), TRUE);
@@ -2298,7 +2551,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             } else if (id == NewProfileButton) {
                 NewProfile(window);
             } else if (id == VerifyButton) {
-                VerifyFiles(window, VerifyButton);
+                CheckAndFix(window, VerifyButton);
             } else if (id == LogsButton || id == ErrorLogsButton) {
                 OpenFolder(ProfileFolder() / L"logs");
             } else if (id == SavesFolderButton) {

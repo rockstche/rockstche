@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.8.0 para Windows (06/12/2026)
+﻿ROCKSTCHE 1.9.0 para Windows (06/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -15,8 +15,9 @@ COMO USAR
    Os logs para análise (mande para quem for ajudar): botão "Logs de erros" no launcher, ou:
    %LOCALAPPDATA%\ScarlettPC\logs   (cole isso na barra de endereço do Explorador de Arquivos)
    O mais recente é o rockstche-....log com a data mais nova.
-   Se faltar algum arquivo (antivírus, zip incompleto): Configurações → Jogo e cache →
-   Verificar arquivos. O launcher confere tudo e baixa só o que falta.
+   Se algo der errado: Configurações → Jogo e cache → Verificar e corrigir.
+   O launcher confere os arquivos (baixa só o que falta), a pasta do jogo e ajustes do
+   Windows, corrige sozinho o que for simples e diz o que você precisa fazer (BIOS, driver).
    As opções de tela, renderização e mouse ficam na aba Configurações e valem ao abrir o jogo.
 
 DENTRO DO JOGO
