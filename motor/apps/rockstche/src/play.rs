@@ -51,7 +51,7 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
 
     // Rendering: output size, upscaler and the scene's part of the output.
     // "nativo" (the launcher's default): 1440p, FSR as anti-aliasing only.
-    let (output, upscaler, scale) = match get("RTCHE_FSR").as_deref() {
+    let (output, mut upscaler, scale) = match get("RTCHE_FSR").as_deref() {
         Some("qualidade") => ("2560x1440", "fsr", "0.667"),
         Some("equilibrio") => ("2560x1440", "fsr", "0.58"),
         Some("desempenho") => ("2560x1440", "fsr", "0.5"),
@@ -63,16 +63,39 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
         Some("4kdesempenho") => ("3840x2160", "fsr", "0.5"),
         _ => ("2560x1440", "fsr", "1.0"),
     };
+    // The launcher's "Upscaler": DLSS in FSR's place when chosen, or by
+    // default on an NVIDIA card (the launcher says so: RTCHE_GPU_NVIDIA).
+    if upscaler == "fsr" {
+        let nvidia = std::env::var("RTCHE_GPU_NVIDIA").as_deref() == Ok("1");
+        match get("RTCHE_UPSCALER").as_deref() {
+            Some("dlss") => upscaler = "dlss",
+            Some("fsr") => {}
+            _ if nvidia => upscaler = "dlss",
+            _ => {}
+        }
+    }
     set("ROCKSTCHE_RESOLUTION", output);
     set("ROCKSTCHE_UPSCALER", upscaler);
     if !scale.is_empty() {
         set("ROCKSTCHE_UPSCALER_SCALE", scale);
     }
-    // Frame generation: FSR's (one picture between two frames).
+    // NVIDIA's model files (nvngx_dlss.dll, nvngx_dlssg.dll), if the player
+    // put them in the dlss folder beside the engine; else the driver's own.
+    if let Some(dlss) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("dlss"))) {
+        if dlss.is_dir() {
+            set("ROCKSTCHE_DLSS_PATH", &dlss.to_string_lossy());
+        }
+    }
+    // Frame generation (one picture between two frames): FSR's or DLSS's,
+    // either with either upscaler.
     match get("RTCHE_FG").as_deref() {
-        Some("fsr3" | "fsr4") if upscaler == "fsr" => {
+        Some("fsr3" | "fsr4") if upscaler != "off" => {
             set("ROCKSTCHE_FRAME_GENERATION", "2x");
             set("ROCKSTCHE_FRAME_GENERATOR", "fsr");
+        }
+        Some("dlss") if upscaler != "off" => {
+            set("ROCKSTCHE_FRAME_GENERATION", "2x");
+            set("ROCKSTCHE_FRAME_GENERATOR", "dlss");
         }
         _ => set("ROCKSTCHE_FRAME_GENERATION", "off"),
     }

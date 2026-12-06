@@ -116,10 +116,12 @@ constexpr GraphicSetting Settings[] = {
      "RTCHE_FPS", 0, {{L"30 FPS", "30"}, {L"40 FPS", "40"}, {L"50 FPS", "50"}, {L"60 FPS", "60"}}},
     {L"Painel F3 ao abrir", L"FPS, memória e processador no canto da tela. F3 liga e desliga no jogo.",
      "RTCHE_PANEL", 0, {{L"Ligado", "1"}, {L"Desligado", "0"}}},
-    {L"Renderização", L"Em que resolução a cena é desenhada. Nativo dá a melhor imagem; os outros ganham FPS com o FSR 4.",
+    {L"Renderização", L"Em que resolução a cena é desenhada. Nativo dá a melhor imagem; os outros ganham FPS com o FSR ou o DLSS.",
      "RTCHE_FSR", 1, {{L"Nativo AA 2.5K (1440p)", "nativo"}, {L"Qualidade 2.5K (1080p)", "qualidade"}, {L"Equilíbrio 2.5K (960p)", "equilibrio"}, {L"Desempenho 2.5K (720p)", "desempenho"}, {L"1080p nativo (sem upscale)", "1080nativo"}, {L"FSR (720p → 1080p)", "720p1080"}, {L"Qualidade 4K (1440p → 4K)", "4kqualidade"}, {L"Desempenho 4K (1080p → 4K)", "4kdesempenho"}}},
+    {L"Upscaler", L"Padrão: DLSS nas placas NVIDIA RTX, FSR nas AMD. O DLSS é o do próprio driver da NVIDIA (em teste).",
+     "RTCHE_UPSCALER", 1, {{L"FSR (AMD e outras)", "fsr"}, {L"DLSS (NVIDIA RTX, teste)", "dlss"}}},
     {L"Geração de quadros", L"Cria quadros entre os reais: mais FPS na tela, um pouco mais de atraso. FSR 4 FG só nas RX 9000.",
-     "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"Desligada", "0"}}},
+     "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"DLSS FG (RTX 40/50, teste)", "dlss"}, {L"Desligada", "0"}}},
     {L"Sensibilidade do mouse", L"A velocidade da câmera com o mouse.",
      "RTCHE_MOUSE", 2, {{L"1.0", "1.0"}, {L"1.5", "1.5"}, {L"2.0", "2.0"}, {L"2.5", "2.5"}, {L"3.0", "3.0"}, {L"4.0", "4.0"}}},
     {L"Inverter mouse Y", L"Mouse para cima olha para baixo.",
@@ -132,7 +134,7 @@ constexpr int SettingCount = static_cast<int>(ARRAYSIZE(Settings));
 struct Section { const wchar_t* name; const wchar_t* title; const wchar_t* subtitle; int count; };
 constexpr Section Sections[SideCount] = {
     {L"Tela e saída", L"TELA E SAÍDA", L"Janela, limite de FPS e painel de desempenho", 3},
-    {L"Renderização", L"RENDERIZAÇÃO", L"Resolução da cena e geração de quadros", 2},
+    {L"Renderização", L"RENDERIZAÇÃO", L"Resolução da cena, upscaler e geração de quadros", 3},
     {L"Controles", L"CONTROLES", L"Mouse e mod menu", 3},
     {L"Jogo e cache", L"JOGO E CACHE", L"Pasta do jogo, shaders, registros e arquivos", 4},
 };
@@ -1284,6 +1286,16 @@ void Launch(HWND window, bool preload)
         MessageBoxW(window, L"Não foi possível preparar o perfil do ROCKSTCHE.",
                     L"ROCKSTCHE", MB_OK | MB_ICONERROR);
         return;
+    }
+    // The card's maker, for the engine's default upscaler (DLSS on NVIDIA,
+    // FSR on the rest): an NVIDIA RTX card and no AMD one.
+    {
+        const auto adapters = GraphicsAdapters();
+        const auto has = [&](const wchar_t* word) {
+            return std::any_of(adapters.begin(), adapters.end(),
+                               [&](const std::wstring& name) { return name.find(word) != std::wstring::npos; });
+        };
+        SetEnvironmentVariableW(L"RTCHE_GPU_NVIDIA", has(L"NVIDIA") && has(L"RTX") && !has(L"Radeon") ? L"1" : nullptr);
     }
     for (const wchar_t* name : {L"VICTORY_CONFIG", L"VICTORY_GAME_DIR", L"VICTORY_CACHE_DIR",
                                L"VICTORY_DATA_DIR", L"VICTORY_LOG", L"VICTORY_LOG_FILE",

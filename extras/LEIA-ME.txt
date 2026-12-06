@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.9.0 para Windows (06/12/2026)
+﻿ROCKSTCHE 1.10.0 para Windows (06/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -45,6 +45,10 @@ Na aba Jogar (quadro "Perfil de save") ou na aba Perfis, escolha qual save o jog
 REQUISITOS
 - Placa de vídeo AMD Radeon (RX 6000, RX 7000 ou RX 9000) com o driver atualizado.
   No momento funciona só em AMD. A versão para NVIDIA está sendo ajustada.
+  NVIDIA RTX (em teste): em Configurações → Renderização, o Upscaler "Padrão" usa o DLSS
+  do próprio driver da NVIDIA. Se o DLSS não ligar, crie uma pasta dlss ao lado do
+  ROCKSTCHE-motor.exe e coloque nela o nvngx_dlss.dll (e o nvngx_dlssg.dll para a geração
+  de quadros DLSS), tirados de outro jogo que tenha DLSS.
 - Windows 11 e 16 GB de RAM ou mais (o jogo usa cerca de 12 GB).
 - Arquivo de paginação do Windows ligado.
 
