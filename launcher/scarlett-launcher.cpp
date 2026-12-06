@@ -118,6 +118,8 @@ constexpr GraphicSetting Settings[] = {
      "RTCHE_MOUSE", 2, {{L"1.0", "1.0"}, {L"1.5", "1.5"}, {L"2.0", "2.0"}, {L"2.5", "2.5"}, {L"3.0", "3.0"}, {L"4.0", "4.0"}}},
     {L"Inverter mouse Y", L"Mouse para cima olha para baixo.",
      "RTCHE_INVERT", 2, {{L"Não", "0"}, {L"Sim", "1"}}},
+    {L"Mod Menu (teste)", L"Menu de trapaças do modo história. F4 abre no jogo. Precisa da pasta zrox na pasta do jogo.",
+     "RTCHE_MODMENU", 2, {{L"Desligado", "0"}, {L"LDR Menu", "ldr"}, {L"Z-ROX", "zrox"}}},
 };
 constexpr int SettingCount = static_cast<int>(ARRAYSIZE(Settings));
 
@@ -125,7 +127,7 @@ struct Section { const wchar_t* name; const wchar_t* title; const wchar_t* subti
 constexpr Section Sections[SideCount] = {
     {L"Tela e saída", L"TELA E SAÍDA", L"Janela, limite de FPS e painel de desempenho", 3},
     {L"Renderização", L"RENDERIZAÇÃO", L"Resolução da cena e geração de quadros", 2},
-    {L"Controles", L"CONTROLES", L"Mouse", 2},
+    {L"Controles", L"CONTROLES", L"Mouse e mod menu", 3},
     {L"Jogo e cache", L"JOGO E CACHE", L"Pasta do jogo, shaders e registros", 3},
 };
 
@@ -715,6 +717,43 @@ void Launch(HWND window, bool preload)
                                L"VICTORY_DATA_DIR", L"VICTORY_LOG", L"VICTORY_LOG_FILE",
                                L"VICTORY_FIDELITYFX_DIR", L"VICTORY_STREAMLINE_DIR"}) {
         SetEnvironmentVariableW(name, nullptr);
+    }
+    // A mod menu loader beside the engine runs before the engine's own code, so
+    // what it reads comes from here: ROCKSTCHE_MODMENU, and the NAME=VALUE lines
+    // of modmenu-env.txt beside the launcher ("{menu}" becomes the choice),
+    // set with the mod menu on and cleared with it off.
+    std::wstring modMenu;
+    for (int i = 0; i < SettingCount; ++i) {
+        if (strcmp(Settings[i].key, "RTCHE_MODMENU") != 0) continue;
+        const auto selected = SendMessageW(GetDlgItem(window, GraphicsFirst + i), CB_GETCURSEL, 0, 0);
+        if (selected > 0 && strcmp(Settings[i].options[selected - 1].value, "0") != 0) {
+            const char* value = Settings[i].options[selected - 1].value;
+            modMenu.assign(value, value + strlen(value));
+        }
+    }
+    const bool modOn = !preload && !modMenu.empty();
+    SetEnvironmentVariableW(L"ROCKSTCHE_MODMENU", modOn ? modMenu.c_str() : nullptr);
+    {
+        wchar_t self[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        std::ifstream lines(std::filesystem::path(self).parent_path() / L"modmenu-env.txt", std::ios::binary);
+        for (std::string line; std::getline(lines, line);) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            // "[menu] NAME=VALUE": only for that choice.
+            if (!line.empty() && line[0] == '[') {
+                const auto close = line.find(']');
+                if (close == std::string::npos) continue;
+                const std::wstring tag(line.begin() + 1, line.begin() + close);
+                if (modOn && tag != modMenu) continue;
+                line.erase(0, line.find_first_not_of(' ', close + 1));
+            }
+            const auto equals = line.find('=');
+            if (line.empty() || line[0] == '#' || equals == std::string::npos) continue;
+            const std::wstring name(line.begin(), line.begin() + equals);
+            std::wstring value(line.begin() + equals + 1, line.end());
+            if (const auto at = value.find(L"{menu}"); at != std::wstring::npos) value.replace(at, 6, modMenu);
+            SetEnvironmentVariableW(name.c_str(), modOn ? value.c_str() : nullptr);
+        }
     }
     // The RTche engine reads its settings (RTCHE_*) from the profile itself.
     std::wstring command = L"\"" + victory.wstring() + L"\" play \"" + game.wstring() + L"\"";

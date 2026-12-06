@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.4.2** (05/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.5.0** (05/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -207,6 +207,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.5.0** (05/12/2026): Menu F10 com visual novo (ROCKSTCHE no titulo, destaque na opcao escolhida). Nova opcao Mod Menu (teste) em Configuracoes > Controles: o mod menu nao vem no pacote, precisa estar instalado na pasta do jogo; com ele ligado as setas ficam so para o menu. No momento e so AMD, porem vou ajustar para funcionar em NVIDIA tambem.
 - **1.4.2** (05/12/2026): Teclado: W acelera e S freia e da re no carro (antes eram X e Z). No momento e so AMD, porem vou ajustar para funcionar em NVIDIA tambem.
 - **1.4.1** (05/12/2026): Corrige a água: vista de cima, o fundo e o que fica embaixo da superfície não bugam mais, e com a câmera dentro da água a tela não fica mais preta. Dica: no AMD Adrenalin, no perfil do ROCKSTCHE-motor, deixe desligados o Upscaling do AMD FSR (ele troca o FSR que vem no pacote) e o Radeon Anti-Lag.
 - **1.4.0** (05/12/2026): Motor novo, também baseado no VIctory. RAM: cerca de 12 GB em uso no jogo (antes ~25 GB), e só ~1 GB da placa vai para a RAM do PC. Menos travadas: em 10 min em 4K, 9 quadros acima de 100 ms (antes 30), com 21-22 FPS estáveis numa RX 7800 XT. Pré-carregar shaders de verdade: monta as mais de 97 mil pipelines com todos os núcleos, sem abrir o jogo, e depois o jogo chega ao menu em segundos (na primeira vez demora mais). Painel de desempenho no F3 com visual novo; configurações do motor no F10. Perfis 4K (1440p → 4K e 1080p → 4K). O modo espera libera a memória dos outros programas enquanto o jogo roda. Vem um save de 70% para testar (perfil perfil70).

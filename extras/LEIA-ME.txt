@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.4.2 para Windows (05/12/2026)
+﻿ROCKSTCHE 1.5.0 para Windows (05/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -15,6 +15,12 @@ DENTRO DO JOGO
 - F3: painel de FPS, memória RAM e memória da placa.
 - Alt + Enter: troca entre janela e tela cheia.
 Os controles de teclado e mouse estão em GUIA-TECLADO-E-MOUSE.txt.
+
+MOD MENU (TESTE)
+Em Configurações → Controles há a opção "Mod Menu (teste)" (LDR Menu ou Z-ROX).
+O mod menu não vem no pacote: ele precisa estar instalado por você na pasta do jogo.
+Com ele ligado, as setas do teclado ficam só para o menu (1, 2, 3 e 4 fazem o direcional).
+Ainda em teste: às vezes um aperto anda duas linhas.
 
 SAVE DE 70% PARA TESTAR
 O pacote traz um save com 70% do jogo (pasta save-70).

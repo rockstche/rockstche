@@ -295,6 +295,13 @@ fn load_config() -> &'static Bindings {
         push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
         push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
         push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
+        // With a mod menu on (`ROCKSTCHE_MODMENU`, set by the launcher), the
+        // menu reads the arrow keys itself and the D-pad too: an arrow pressing
+        // both moved it two rows. The arrows then stay keys only (1-4 are the D-pad).
+        if std::env::var("ROCKSTCHE_MODMENU").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0") {
+            buttons.retain(|(vk, bit)| !((0x25..=0x28).contains(vk) && matches!(*bit, UP | DOWN | LEFT | RIGHT)));
+            tracing::info!("mod menu on: the arrow keys no longer press the D-pad");
+        }
         buttons.push((b'1', UP));
         buttons.push((b'2', DOWN));
         buttons.push((b'3', LEFT));

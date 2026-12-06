@@ -290,7 +290,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
     };
     if look.border {
-        fill(0, 0, width, one, BORDER);
+        fill(0, 0, width, px(3).max(2), BORDER);
         fill(0, height - one, width, height, BORDER);
         fill(0, 0, one, height, BORDER);
         fill(width - one, 0, width, height, BORDER);
@@ -303,8 +303,16 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
-            Band::Title => fill(one, y0, width - one, y1, TITLE_BAND),
-            Band::Selected => fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND),
+            Band::Title => {
+                fill(one, y0, width - one, y1, TITLE_BAND);
+                // An accent line under each bar (the title's and the footer's).
+                fill(one, y1.saturating_sub(px(2).max(1)), width - one, y1, BORDER);
+            }
+            Band::Selected => {
+                fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND);
+                // A thick accent at the left end of the chosen line.
+                fill(px(look.margin / 2), y0, px(look.margin / 2) + px(3).max(2), y1, BORDER);
+            }
             Band::Rule => {
                 let line = px(y + rh / 2);
                 fill(px(look.margin), line, width - px(look.margin), line + one, RULE);

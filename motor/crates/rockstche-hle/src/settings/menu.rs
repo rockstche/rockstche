@@ -331,7 +331,10 @@ fn show(s: &State) {
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
-    let mut title = vec![span(1, rockstche_core::i18n::text("menu.title"), Tone::Heading)];
+    let mut title = vec![
+        span(1, "ROCKSTCHE", Tone::Rgb([236, 72, 52])),
+        span(11, rockstche_core::i18n::text("menu.title").to_uppercase(), Tone::Heading),
+    ];
     let page_names = [
         rockstche_core::i18n::text("menu.page.picture"),
         rockstche_core::i18n::text("menu.page.untested"),
@@ -344,9 +347,9 @@ fn show(s: &State) {
     for (i, name) in page_names.iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
-            format!("[{name}]")
+            format!("> {}", name.to_uppercase())
         } else {
-            format!(" {name} ")
+            format!("  {}", name.to_uppercase())
         };
         let width = rockstche_core::i18n::display_width(&text) as u16 + 2;
         title.push(span(column, text, tone));
@@ -374,6 +377,9 @@ fn show(s: &State) {
         let selected = top + slot == at;
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
+        if selected {
+            spans.insert(0, span(0, ">", Tone::Value));
+        }
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
                 spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
@@ -458,7 +464,7 @@ fn show(s: &State) {
     } else {
         rockstche_core::i18n::text("menu.hints.browse")
     };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    rows.push(row(Band::Title, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel {
         columns: COLUMNS,
         rows,
