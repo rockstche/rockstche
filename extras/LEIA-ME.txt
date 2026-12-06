@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.6.0 para Windows (06/12/2026)
+﻿ROCKSTCHE 1.7.0 para Windows (06/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -12,6 +12,9 @@ COMO USAR
 5. Volte à aba Jogar e clique em Abrir jogo. A pasta escolhida fica lembrada.
    Se o jogo piscar e não abrir pelo launcher, abra o ABRIR-SEM-LAUNCHER.cmd (nesta pasta):
    ele abre o motor direto, com a pasta do jogo escolhida, e mostra o erro se houver.
+   Os logs para análise (mande para quem for ajudar): botão "Logs de erros" no launcher, ou:
+   %LOCALAPPDATA%\ScarlettPC\logs   (cole isso na barra de endereço do Explorador de Arquivos)
+   O mais recente é o rockstche-....log com a data mais nova.
    As opções de tela, renderização e mouse ficam na aba Configurações e valem ao abrir o jogo.
 
 DENTRO DO JOGO

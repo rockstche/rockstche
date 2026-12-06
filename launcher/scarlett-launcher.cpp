@@ -12,6 +12,7 @@
 #include <dwmapi.h>
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "uxtheme.lib")
+#include <windowsx.h>
 #include <urlmon.h>
 #pragma comment(lib, "urlmon.lib")
 #include <algorithm>
@@ -35,6 +36,7 @@ constexpr int SaveProfileCombo = 115;
 constexpr int NewProfileButton = 116;
 constexpr int SavesFolderButton = 117;
 constexpr int ProfilesCombo = 118;
+constexpr int ErrorLogsButton = 119;
 // Tabs (Jogar, Configurações, Perfis), the settings' sections, and the
 // links of the play page's cards.
 constexpr int TabFirst = 401;
@@ -113,7 +115,7 @@ constexpr GraphicSetting Settings[] = {
     {L"Painel F3 ao abrir", L"FPS, memória e processador no canto da tela. F3 liga e desliga no jogo.",
      "RTCHE_PANEL", 0, {{L"Ligado", "1"}, {L"Desligado", "0"}}},
     {L"Renderização", L"Em que resolução a cena é desenhada. Nativo dá a melhor imagem; os outros ganham FPS com o FSR 4.",
-     "RTCHE_FSR", 1, {{L"Nativo AA (1440p)", "nativo"}, {L"Qualidade (1080p → 1440p)", "qualidade"}, {L"Equilíbrio (960p → 1440p)", "equilibrio"}, {L"Desempenho (720p → 1440p)", "desempenho"}, {L"1080p nativo (sem upscale)", "1080nativo"}, {L"FSR (720p → 1080p)", "720p1080"}, {L"Qualidade 4K (1440p → 4K)", "4kqualidade"}, {L"Desempenho 4K (1080p → 4K)", "4kdesempenho"}}},
+     "RTCHE_FSR", 1, {{L"Nativo AA 2.5K (1440p)", "nativo"}, {L"Qualidade 2.5K (1080p)", "qualidade"}, {L"Equilíbrio 2.5K (960p)", "equilibrio"}, {L"Desempenho 2.5K (720p)", "desempenho"}, {L"1080p nativo (sem upscale)", "1080nativo"}, {L"FSR (720p → 1080p)", "720p1080"}, {L"Qualidade 4K (1440p → 4K)", "4kqualidade"}, {L"Desempenho 4K (1080p → 4K)", "4kdesempenho"}}},
     {L"Geração de quadros", L"Cria quadros entre os reais: mais FPS na tela, um pouco mais de atraso. FSR 4 FG só nas RX 9000.",
      "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"Desligada", "0"}}},
     {L"Sensibilidade do mouse", L"A velocidade da câmera com o mouse.",
@@ -300,6 +302,21 @@ constexpr UINT GameEnded = WM_APP + 1;
 // in %LOCALAPPDATA% and stay as they are.
 constexpr UINT UpdateFound = WM_APP + 2;
 struct UpdateInfo { std::wstring version; std::wstring url; };
+// The project's stars on GitHub (shown in the top bar; -1: not known yet),
+// and the window asking for one (`ShowStarAsk`).
+constexpr UINT StarsFound = WM_APP + 3;
+constexpr UINT AskStar = WM_APP + 4;
+constexpr int StarYesButton = 350;
+constexpr wchar_t RepoUrl[] = L"https://github.com/rockstche/rockstche";
+int githubStars = -1;
+// Where the top bar shows them (a click there opens the page).
+Gdiplus::RectF starsBox;
+std::wstring StarsText(int stars)
+{
+    return L"★ " + std::to_wstring(stars) + (stars == 1 ? L" estrela" : L" estrelas");
+}
+// The package's version (versao.txt), shown in the top bar.
+std::wstring appVersion;
 
 std::vector<int> VersionParts(const std::wstring& version)
 {
@@ -340,20 +357,49 @@ DWORD WINAPI CheckForUpdate(LPVOID parameter)
         std::getline(file, line);
         local.assign(line.begin(), line.end());
     }
-    if (VersionParts(local).empty()) return 0;
     wchar_t temp[MAX_PATH]{};
     GetTempPathW(MAX_PATH, temp);
+    // The stars: the repository's public page of facts.
+    {
+        const auto repo = std::filesystem::path(temp) / L"rockstche-repo.json";
+        const std::wstring url = L"https://api.github.com/repos/rockstche/rockstche?t=" + std::to_wstring(GetTickCount64());
+        if (SUCCEEDED(URLDownloadToFileW(nullptr, url.c_str(), repo.c_str(), 0, nullptr))) {
+            std::ifstream input(repo, std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            input.close();
+            DeleteFileW(repo.c_str());
+            const auto at = text.find("\"stargazers_count\"");
+            if (at != std::string::npos) {
+                const auto digits = text.find_first_of("0123456789", text.find(':', at));
+                if (digits != std::string::npos) {
+                    PostMessageW(window, StarsFound, static_cast<WPARAM>(std::strtoul(text.c_str() + digits, nullptr, 10)), 0);
+                }
+            }
+        }
+    }
+    if (VersionParts(local).empty()) {
+        PostMessageW(window, AskStar, 0, 0);
+        return 0;
+    }
     const auto json = std::filesystem::path(temp) / L"rockstche-versoes.json";
     // A fresh answer each time (the query keeps a cached one from being used).
     const std::wstring url = L"https://api.github.com/repos/rockstche/rockstche/releases/latest?t=" +
                              std::to_wstring(GetTickCount64());
-    if (FAILED(URLDownloadToFileW(nullptr, url.c_str(), json.c_str(), 0, nullptr))) return 0;
+    // No update offered: the star request may show instead.
+    if (FAILED(URLDownloadToFileW(nullptr, url.c_str(), json.c_str(), 0, nullptr))) {
+        PostMessageW(window, AskStar, 0, 0);
+        return 0;
+    }
     std::ifstream input(json, std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
     input.close();
     DeleteFileW(json.c_str());
     const std::wstring remote = JsonValue(text, "tag_name");
-    if (!(VersionParts(local) < VersionParts(remote))) return 0;
+    if (!(VersionParts(local) < VersionParts(remote)) ||
+        text.find("rockstche-atualizacao-") == std::string::npos) {
+        PostMessageW(window, AskStar, 0, 0);
+        return 0;
+    }
     for (size_t at = text.find("\"browser_download_url\""); at != std::string::npos;
          at = text.find("\"browser_download_url\"", at + 1)) {
         const std::wstring asset = JsonValue(text, "browser_download_url", at);
@@ -907,7 +953,8 @@ void Launch(HWND window, bool preload)
     if (!CreateProcessW(victory.c_str(), command.data(), nullptr, nullptr, FALSE, preload ? CREATE_NEW_CONSOLE : 0, nullptr,
                         game.parent_path().c_str(), &startup, &process)) {
         const std::wstring error = L"Falha ao iniciar o motor do ROCKSTCHE. Código do Windows: " +
-                                   std::to_wstring(GetLastError());
+                                   std::to_wstring(GetLastError()) +
+                                   L"\n\nOs logs para análise ficam nesta pasta:\n" + (data / L"logs").wstring();
         MessageBoxW(window, error.c_str(), L"ROCKSTCHE", MB_OK | MB_ICONERROR);
         return;
     }
@@ -1478,11 +1525,23 @@ void Paint(HWND window, HDC target)
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
         const float end = DrawBrandText(g, L"ROCKSTCHE", 22, 9, 26.0f, 1.5f);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-        Txt(g, Version, Gdiplus::RectF(end + 14, 21, 70, 18), 12.0f, 1, Grey);
+        Txt(g, appVersion.empty() ? std::wstring(Version) : L"v" + appVersion, Gdiplus::RectF(end + 14, 21, 70, 18), 12.0f, 1, Grey);
+        if (githubStars >= 0) {
+            // The project's stars on GitHub: a pill, a click opens the page.
+            starsBox = Gdiplus::RectF(w - 146, 14, 128, 28);
+            Gdiplus::GraphicsPath pill;
+            RoundedRect(pill, starsBox.X, starsBox.Y, starsBox.Width, starsBox.Height, 14.0f);
+            Gdiplus::SolidBrush pillBack(Gc(RGB(42, 30, 22)));
+            g.FillPath(&pillBack, &pill);
+            Gdiplus::Pen pillLine(Gc(Amber, 150), 1.0f);
+            g.DrawPath(&pillLine, &pill);
+            Txt(g, StarsText(githubStars), starsBox, 12.0f, 1, Amber,
+                Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
+        }
         if (!gpuName.empty()) {
             Gdiplus::SolidBrush dot(Gc(RGB(237, 28, 36)));
             g.FillEllipse(&dot, w - 292, 25.0f, 7.0f, 7.0f);
-            Txt(g, gpuName, Gdiplus::RectF(w - 278, 17, 256, 22), 13.0f, 1, Foreground);
+            Txt(g, gpuName, Gdiplus::RectF(w - 278, 17, githubStars >= 0 ? 124.0f : 256.0f, 22), 13.0f, 1, Foreground);
         }
 
         if (currentPage == 0) PaintPlay(window, g);
@@ -1521,7 +1580,7 @@ enum class Kind { Primary, Secondary, Tab, Side, Link };
 
 Kind KindOf(int id)
 {
-    if (id == PlayButton) return Kind::Primary;
+    if (id == PlayButton || id == StarYesButton) return Kind::Primary;
     if (id >= TabFirst && id < TabFirst + TabCount) return Kind::Tab;
     if (id >= SideFirst && id < SideFirst + SideCount) return Kind::Side;
     if (id >= LinkProfiles && id <= LinkFolder) return Kind::Link;
@@ -1537,6 +1596,131 @@ COLORREF Under(HWND control)
 void SetUnder(HWND control, COLORREF colour)
 {
     SetWindowLongPtrW(control, GWLP_USERDATA, static_cast<LONG_PTR>(colour) + 1);
+}
+
+// The request for a star on GitHub, in the launcher's look. "Dar estrela"
+// opens the project's page; it and "Já dei" are remembered (estrela.txt in
+// the profile folder) and the request does not come back; "Agora não" asks
+// again at the next start.
+int starChoice = 0;
+bool starDone = false;
+
+LRESULT CALLBACK StarProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    switch (message) {
+    case WM_COMMAND: {
+        const int id = LOWORD(wParam);
+        if (id == StarYesButton || id == IDOK || id == IDCANCEL) {
+            starChoice = id;
+            starDone = true;
+            return 0;
+        }
+        break;
+    }
+    case WM_CLOSE:
+        starChoice = IDCANCEL;
+        starDone = true;
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(window, &paint);
+        RECT client{};
+        GetClientRect(window, &client);
+        const float w = static_cast<float>(client.right), h = static_cast<float>(client.bottom);
+        Gdiplus::Bitmap buffer(client.right, client.bottom);
+        Gdiplus::Graphics g(&buffer);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        Fill(g, Background, 0, 0, w, h);
+        Fill(g, BarBack, 0, 0, w, 62);
+        Fill(g, LineColour, 0, 61, w, 1);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        DrawBrandText(g, L"ROCKSTCHE", 24, 12, 26.0f, 1.5f);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+        Accent(g, 24, 88, 4, 26);
+        Txt(g, L"GOSTOU DO ROCKSTCHE?", Gdiplus::RectF(38, 86, w - 62, 28), 17.0f, 2, Orange);
+        Txt(g, L"Dê uma estrela ao projeto no GitHub. É de graça, leva um clique e ajuda o ROCKSTCHE "
+               L"a crescer e a chegar a mais gente.",
+            Gdiplus::RectF(38, 124, w - 62, 64), 13.5f, 0, Grey, Gdiplus::StringAlignmentNear,
+            Gdiplus::StringAlignmentNear, true);
+        if (githubStars >= 0) {
+            Txt(g, StarsText(githubStars) + L" até agora", Gdiplus::RectF(38, 192, w - 62, 22), 13.5f, 1, Amber);
+        }
+        Gdiplus::Graphics screen(dc);
+        screen.DrawImage(&buffer, 0, 0);
+        EndPaint(window, &paint);
+        return 0;
+    }
+    case WM_DRAWITEM: {
+        const auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+        if (item.CtlType != ODT_BUTTON) break;
+        DrawButton(item);
+        return TRUE;
+    }
+    case WM_SETCURSOR:
+        if (reinterpret_cast<HWND>(wParam) != window) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+void ShowStarAsk(HWND owner)
+{
+    const auto mark = ProfileFolder() / L"estrela.txt";
+    std::error_code error;
+    if (std::filesystem::exists(mark, error)) return;
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSW star{};
+        star.hInstance = GetModuleHandleW(nullptr);
+        star.lpfnWndProc = StarProc;
+        star.lpszClassName = L"RockstcheStarWindow";
+        star.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        registered = RegisterClassW(&star) != 0;
+    }
+    RECT frame{0, 0, 540, 300};
+    AdjustWindowRectEx(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
+    const int width = frame.right - frame.left, height = frame.bottom - frame.top;
+    RECT box{};
+    GetWindowRect(owner, &box);
+    HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME, L"RockstcheStarWindow", L"ROCKSTCHE",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        (box.left + box.right - width) / 2, (box.top + box.bottom - height) / 2, width, height,
+        owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!window) return;
+    const BOOL dark = TRUE;
+    DwmSetWindowAttribute(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
+    const COLORREF caption = BarBack;
+    DwmSetWindowAttribute(window, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof caption);
+    SetUnder(AddControl(window, L"BUTTON", L"★  Dar estrela", WS_TABSTOP | BS_OWNERDRAW, 24, 232, 220, 46, StarYesButton), Background);
+    SetUnder(AddControl(window, L"BUTTON", L"Já dei", WS_TABSTOP | BS_OWNERDRAW, 258, 234, 120, 42, IDOK), Background);
+    SetUnder(AddControl(window, L"BUTTON", L"Agora não", WS_TABSTOP | BS_OWNERDRAW, 392, 234, 124, 42, IDCANCEL), Background);
+    starDone = false;
+    starChoice = 0;
+    EnableWindow(owner, FALSE);
+    ShowWindow(window, SW_SHOW);
+    MSG message{};
+    while (!starDone && GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(window, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    EnableWindow(owner, TRUE);
+    DestroyWindow(window);
+    SetForegroundWindow(owner);
+    if (message.message == WM_QUIT) PostQuitMessage(static_cast<int>(message.wParam));
+    if (starChoice == StarYesButton) {
+        ShellExecuteW(owner, L"open", RepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    if (starChoice == StarYesButton || starChoice == IDOK) {
+        std::filesystem::create_directories(ProfileFolder(), error);
+        std::ofstream(mark, std::ios::binary) << "1\n";
+    }
 }
 
 void DrawButton(const DRAWITEMSTRUCT& item)
@@ -1649,7 +1833,7 @@ void DrawButton(const DRAWITEMSTRUCT& item)
 bool IsButton(int id)
 {
     return id == PlayButton || id == PreloadButton || id == ImportSaveButton || id == BrowseButton ||
-           id == NewProfileButton || id == LogsButton || id == SavesFolderButton ||
+           id == NewProfileButton || id == LogsButton || id == SavesFolderButton || id == ErrorLogsButton ||
            (id >= TabFirst && id < TabFirst + TabCount) || (id >= SideFirst && id < SideFirst + SideCount) ||
            (id >= LinkProfiles && id <= LinkFolder);
 }
@@ -1794,14 +1978,37 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         // Always: the big button.
         SetUnder(AddControl(window, L"BUTTON", L"ABRIR JOGO", WS_TABSTOP | BS_OWNERDRAW,
                             ClientW - 330, BottomY + 16, 306, 58, PlayButton), BarBack);
+        // Always too: the logs' folder, for whoever is asked for them.
+        SetUnder(AddControl(window, L"BUTTON", L"Logs de erros", WS_TABSTOP | BS_OWNERDRAW,
+                            ClientW - 330 - 186, BottomY + 23, 170, 44, ErrorLogsButton), BarBack);
         try { FillProfiles(window); } catch (const std::exception&) {}
         gpuName = GraphicsCardName();
         DefaultStatus();
         GoTo(window, 0);
         SetTimer(window, HoverTimer, 40, nullptr);
+        {
+            std::ifstream file(LauncherFolder() / L"versao.txt", std::ios::binary);
+            std::string line;
+            std::getline(file, line);
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            appVersion.assign(line.begin(), line.end());
+        }
         if (HANDLE check = CreateThread(nullptr, 0, CheckForUpdate, window, 0, nullptr)) CloseHandle(check);
         return 0;
     }
+    case StarsFound:
+        githubStars = static_cast<int>(wParam);
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+    case AskStar:
+        ShowStarAsk(window);
+        return 0;
+    case WM_LBUTTONUP:
+        if (githubStars >= 0 && starsBox.Contains(static_cast<float>(GET_X_LPARAM(lParam)), static_cast<float>(GET_Y_LPARAM(lParam)))) {
+            ShellExecuteW(window, L"open", RepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
+            return 0;
+        }
+        break;
     case UpdateFound: {
         const std::unique_ptr<UpdateInfo> info(reinterpret_cast<UpdateInfo*>(lParam));
         ApplyUpdate(window, *info);
@@ -1811,6 +2018,15 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (IsButton(GetDlgCtrlID(reinterpret_cast<HWND>(wParam))) && IsWindowEnabled(reinterpret_cast<HWND>(wParam))) {
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
             return TRUE;
+        }
+        if (reinterpret_cast<HWND>(wParam) == window && githubStars >= 0) {
+            POINT at{};
+            GetCursorPos(&at);
+            ScreenToClient(window, &at);
+            if (starsBox.Contains(static_cast<float>(at.x), static_cast<float>(at.y))) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
         }
         break;
     case WM_ERASEBKGND:
@@ -1934,7 +2150,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 ImportSave(window);
             } else if (id == NewProfileButton) {
                 NewProfile(window);
-            } else if (id == LogsButton) {
+            } else if (id == LogsButton || id == ErrorLogsButton) {
                 OpenFolder(ProfileFolder() / L"logs");
             } else if (id == SavesFolderButton) {
                 OpenFolder(TitleFolder() / L"saves");

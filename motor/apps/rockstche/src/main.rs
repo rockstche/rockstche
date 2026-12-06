@@ -326,11 +326,21 @@ fn main() -> Result<()> {
     if let Err(error) = &result {
         tracing::error!("the engine stopped: {error:#}");
         if launched {
+            // Where `play` puts the logs: the launcher's profile folder.
+            let logs = std::env::var_os("VICTORY_HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("ScarlettPC")
+                })
+                .join("logs");
             fatal_message(&format!(
                 "O jogo não pôde abrir:\n\n{error:#}\n\n\
-                 O detalhe ficou no log (Configurações → Jogo e cache → Abrir pasta de logs).\n\n\
+                 Os logs para análise ficam nesta pasta:\n{}\n\
+                 (o mais recente é o rockstche-....log mais novo; no launcher, \
+                 o botão Logs de erros abre essa pasta).\n\n\
                  Se continuar sem abrir pelo launcher, abra o ABRIR-SEM-LAUNCHER.cmd \
-                 que está na pasta do ROCKSTCHE: ele abre o motor direto."
+                 que está na pasta do ROCKSTCHE: ele abre o motor direto.",
+                logs.display()
             ));
         }
     }
