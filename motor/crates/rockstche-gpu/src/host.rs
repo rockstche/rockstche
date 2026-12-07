@@ -1503,15 +1503,36 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let is_amd = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x1002);
+        let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
+        let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
         rockstche_shader::emit::set_host_amd(is_amd);
+        // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
+        // device id (`crate::amdgen`), where the table knows it; else by what the driver lacks:
+        // byte offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`).
+        let generation = ids.filter(|_| is_amd).and_then(|(_, id)| crate::amdgen::generation(id));
+        let byte_offset_views = {
+            let mut options = [0i32; 4];
+            device
+                .CheckFeatureSupport(D3D12_FEATURE(65), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+                .is_ok()
+                && options[1] != 0
+        };
+        let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
+        rockstche_shader::emit::set_host_rdna2(rdna2);
         if is_amd {
             tracing::info!(
+                card = %ids.map(|(v, d)| format!("{v:04x}:{d:04x}")).unwrap_or_default(),
+                generation = generation.map_or("not in the table: by the driver", crate::amdgen::AmdGen::name),
+                byte_offset_views,
                 bvh_fences = rockstche_shader::emit::bvh_fences_enabled(),
-                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
+                rdna2,
+                heap_first_lane = rockstche_shader::emit::heap_first_lane(),
+                heap_nonuniform = ?rockstche_shader::emit::heap_nonuniform_programs()
+                    .iter()
+                    .map(|h| format!("{h:016x}"))
+                    .collect::<Vec<_>>(),
+                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected); RX 6000 workarounds \
+                 (rdna2): heap indices read as one value for the wave (ROCKSTCHE_HEAP_FIRST_LANE)"
             );
         }
         tracing::info!("host device: D3D12 device made");

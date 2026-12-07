@@ -1994,6 +1994,127 @@ pub fn bvh_fences_enabled() -> bool {
     }
 }
 
+// key-skip (the shader cache's key takes these by their flags: other hosts keep their translations)
+static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is AMD RDNA 2 under Windows: an RX 6000 card by its
+/// PCI device id, or an AMD card the host's table does not know whose driver offers no byte
+/// offset views (`D3D12_OPTIONS22`). An RX 7000 or RX 9000 card is not RDNA 2 even when an old
+/// driver offers none.
+pub fn set_host_rdna2(on: bool) {
+    HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a heap index that is not marked non-uniform is read as one value for the wave
+/// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
+/// on by default on [`set_host_rdna2`] hosts, else off; `ROCKSTCHE_HEAP_FIRST_LANE=0|1` overrides.
+///
+/// Why: AMD's Windows driver for RDNA 2 (amdxc64, GFX10.3) makes a wrong address from
+/// `createHandleFromHeap` with an index loaded per lane inside a pixel program's divergent
+/// code: the card faults inside the view heap's range although the index is clamped ("device
+/// hung" seconds into the world, measured on an RX 6750 XT). Read as one value it is a scalar
+/// there. An index without the non-uniform mark is the same in every lane by D3D12's rules, so
+/// this changes no result where the rules hold.
+pub fn heap_first_lane() -> bool {
+    match std::env::var("ROCKSTCHE_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => {
+            HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+                && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+}
+
+/// Programs whose every non-constant heap index is marked non-uniform (`NonUniformResourceIndex`)
+/// in [`super::shader::Shader::heap_handle`], by the 16-hex-digit hash the log names them by.
+///
+/// Why: in these compute programs the lowering gives the lanes of one wave different indices
+/// (a scalar joined behind a per-lane branch) without the mark, so the index may be read from
+/// one lane; on RDNA 2 the wave then samples a slot that holds another kind of view, a page
+/// fault outside every resource. 3e28ebd6128bd351 is the first-cutscene and damage-effect crash
+/// (an RX 6650 XT ran it marked without the fault).
+///
+/// On by default on [`set_host_rdna2`] AMD hosts with that one program.
+/// `ROCKSTCHE_HEAP_NONUNIFORM`: unset, empty or `default` the host's default; `on`/`1` the default
+/// list on any host; `off`/`0`/`none` none; or hashes of 16 hex digits (`0x` allowed) separated
+/// by commas, which replace the list (`default` among them adds the default list). Marking every
+/// index of non-pixel programs made amdxc64 crash on an RX 7800 XT, so it stays a short list.
+pub fn heap_nonuniform_programs() -> Vec<u64> {
+    const RDNA2: &[u64] = &[0x3e28_ebd6_128b_d351];
+    let host = if HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+        && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        RDNA2.to_vec()
+    } else {
+        Vec::new()
+    };
+    let value = std::env::var("ROCKSTCHE_HEAP_NONUNIFORM").unwrap_or_default();
+    parse_heap_nonuniform(&value, host, RDNA2)
+}
+
+/// [`heap_nonuniform_programs`] of the value `value`, with `host` the host's default list and
+/// `forced` the list `on` gives.
+fn parse_heap_nonuniform(value: &str, host: Vec<u64>, forced: &[u64]) -> Vec<u64> {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "default" => host,
+        "off" | "0" | "none" | "false" | "no" => Vec::new(),
+        "on" | "1" | "true" | "yes" => forced.to_vec(),
+        list => {
+            let mut programs = Vec::new();
+            let mut understood = false;
+            for token in list.split(',').map(str::trim) {
+                if token == "default" {
+                    programs.extend(host.iter().copied());
+                    understood = true;
+                    continue;
+                }
+                let digits = token.strip_prefix("0x").unwrap_or(token);
+                if digits.len() == 16 {
+                    if let Ok(h) = u64::from_str_radix(digits, 16) {
+                        programs.push(h);
+                        understood = true;
+                    }
+                }
+            }
+            if understood { programs } else { host }
+        }
+    }
+}
+
+#[cfg(test)]
+mod heap_nonuniform_tests {
+    use super::parse_heap_nonuniform as parse;
+    const A: u64 = 0x3e28_ebd6_128b_d351;
+    const B: u64 = 0x3e7c_51f5_a390_d0f0;
+
+    #[test]
+    fn default_off_on_and_lists() {
+        assert_eq!(parse("", vec![A], &[A]), vec![A]);
+        assert_eq!(parse("", vec![], &[A]), Vec::<u64>::new());
+        assert!(parse("off", vec![A], &[A]).is_empty());
+        assert_eq!(parse("on", vec![], &[A]), vec![A]);
+        assert_eq!(parse("3e28ebd6128bd351,3e7c51f5a390d0f0", vec![A], &[A]), vec![A, B]);
+        assert_eq!(parse("default, 0x3E7C51F5A390D0F0", vec![A], &[A]), vec![A, B]);
+        assert_eq!(parse("compute", vec![A], &[A]), vec![A]);
+    }
+}
+
+/// Whether the program being emitted ([`super::by_hash::current_hash`]) is one of
+/// [`heap_nonuniform_programs`].
+pub(super) fn heap_nonuniform_here() -> bool {
+    let hash = super::by_hash::current_hash();
+    hash != 0 && heap_nonuniform_programs().contains(&hash)
+}
+
+/// Whether the program is being lowered with console lanes in pairs ([`with_lane_pairs`]),
+/// where a wave operation in a lane branch is not expected.
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
+}
+// key-end
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {

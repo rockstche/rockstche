@@ -61,6 +61,28 @@ fn build() -> &'static [u8; 32] {
         // Only the code: comment lines, blank lines and indentation are left
         // out, so a change of comments or layout keeps the cache.
         for source in rockstche_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+            // key-skip
+            // Nor the blocks between `// key-skip` and `// key-end`: code whose
+            // effect the key takes below by its flags (the RX 6000 workarounds),
+            // so the hosts it leaves alone keep the translations they made.
+            let mut skipping = false;
+            let kept = source
+                .lines()
+                .filter(|l| match l.trim() {
+                    t if t.starts_with("// key-skip") => {
+                        skipping = true;
+                        false
+                    }
+                    "// key-end" => {
+                        skipping = false;
+                        false
+                    }
+                    _ => !skipping,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let source = kept.as_str();
+            // key-end
             for line in source.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//")) {
                 hash.update(line.as_bytes());
                 hash.update(b"\n");
@@ -82,6 +104,18 @@ fn build() -> &'static [u8; 32] {
             u8::from(rockstche_shader::emit::host_uses_wave32()),
             u8::from(rockstche_shader::emit::bvh_fences_enabled()),
         ]);
+        // key-skip
+        // And the RX 6000 workarounds, which follow the host (RDNA 2) and their switches
+        // (`ROCKSTCHE_HEAP_FIRST_LANE`, `ROCKSTCHE_HEAP_NONUNIFORM`). Hashed only where they
+        // are on, so every other host keeps the key (and the translations) it had.
+        if rockstche_shader::emit::heap_first_lane() {
+            hash.update(b"heap_first_lane");
+        }
+        for program in rockstche_shader::emit::heap_nonuniform_programs() {
+            hash.update(b"heap_nonuniform");
+            hash.update(&program.to_le_bytes());
+        }
+        // key-end
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
