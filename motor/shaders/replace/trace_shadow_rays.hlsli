@@ -46,6 +46,9 @@ float4 table_cbv(uint e, uint row)
 // console's view (rockstche_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
 // view from the heap, except where the sum passes 2^32, as the translation does.
 ByteAddressBuffer view_shifts : register(t253, space1);
+// Only structure descriptors carry the marker written by the host.
+static const uint SHIFT_STRUCTURE = 0x80u;
+bool shows_structure(uint slot) { return slot < 606782u && view_shifts.Load<uint>(min(slot, 606781u) * 4) == SHIFT_STRUCTURE; }
 uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); uint b = off + s; return b < s ? off : b; }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_uav_raw(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }

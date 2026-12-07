@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.10.2** (07/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.10.3** (07/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -207,6 +207,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.10.3** (07/12/2026): Inclui uma proteção de ray tracing voltada a quedas ao entrar no mundo em Radeon RX 6000. Validação em RX 6000 pendente. O launcher agora mostra o código quando o motor encerra com erro.
 - **1.10.2** (07/12/2026): Corrige dois shaders de cálculo que podiam afetar o movimento da boca e das pálpebras.
 - **1.10.1** (06/12/2026): Correção das quedas da placa de vídeo nas AMD RX 6000 (RX 6600 a 6950 XT): o jogo caía segundos depois de entrar no mundo, em cutscenes e em efeitos de dano. Só liga nas RX 6000; nas outras placas nada muda e o cache de shaders continua valendo. No momento e so amd porem vou ajustar para funcionar em nvidea tambem.
 - **1.10.0** (06/12/2026): Nova opção Upscaler (Configurações → Renderização): no Padrão, NVIDIA RTX usa DLSS e AMD continua com FSR. Geração de quadros DLSS (RTX 40/50, teste). O DLSS é o do próprio driver da NVIDIA. No momento e so amd porem vou ajustar para funcionar em nvidea tambem: quem tiver NVIDIA RTX, teste e mande o log (botão Logs de erros).

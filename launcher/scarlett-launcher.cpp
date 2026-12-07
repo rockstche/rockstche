@@ -1,4 +1,4 @@
-﻿#define UNICODE
+#define UNICODE
 #define _UNICODE
 #include <windows.h>
 #include <shlobj.h>
@@ -2498,14 +2498,27 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         MessageBoxW(window, text->c_str(), L"ROCKSTCHE - verificar arquivos", MB_OK | MB_ICONINFORMATION);
         return 0;
     }
-    case GameEnded:
+    case GameEnded: {
         StandbyOff();
+        DWORD result = 0;
         if (gameProcess) {
+            GetExitCodeProcess(gameProcess, &result);
             CloseHandle(gameProcess);
             gameProcess = nullptr;
         }
+        if (result != 0) {
+            wchar_t code[16]{};
+            swprintf_s(code, L"0x%08lX", result);
+            const std::wstring exitMessage = std::wstring(L"O motor do ROCKSTCHE foi encerrado. Código: ") + code +
+                L"\n\nUse Logs de erros para abrir a pasta dos registros. Se não houver um log novo, use Verificar e corrigir.";
+            ShowWindow(window, SW_SHOW);
+            SetStatus(window, L"O motor foi encerrado. Confira os logs.", L"ERRO NO MOTOR");
+            MessageBoxW(window, exitMessage.c_str(), L"ROCKSTCHE", MB_OK | MB_ICONERROR);
+            return 0;
+        }
         DestroyWindow(window);
         return 0;
+    }
     case WM_COMMAND: {
         const int id = LOWORD(wParam);
         if (HIWORD(wParam) == CBN_SELCHANGE && id >= GraphicsFirst && id < GraphicsFirst + SettingCount) {
