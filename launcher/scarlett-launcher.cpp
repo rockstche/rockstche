@@ -419,16 +419,13 @@ DWORD WINAPI CheckForUpdate(LPVOID parameter)
         }
     }
     if (VersionParts(local).empty()) {
-        PostMessageW(window, AskStar, 0, 0);
         return 0;
     }
     const auto json = std::filesystem::path(temp) / L"rockstche-versoes.json";
     // A fresh answer each time (the query keeps a cached one from being used).
     const std::wstring url = L"https://api.github.com/repos/rockstche/rockstche/releases/latest?t=" +
                              std::to_wstring(GetTickCount64());
-    // No update offered: the star request may show instead.
     if (FAILED(URLDownloadToFileW(nullptr, url.c_str(), json.c_str(), 0, nullptr))) {
-        PostMessageW(window, AskStar, 0, 0);
         return 0;
     }
     std::ifstream input(json, std::ios::binary);
@@ -438,7 +435,6 @@ DWORD WINAPI CheckForUpdate(LPVOID parameter)
     const std::wstring remote = JsonValue(text, "tag_name");
     if (!(VersionParts(local) < VersionParts(remote)) ||
         text.find("rockstche-atualizacao-") == std::string::npos) {
-        PostMessageW(window, AskStar, 0, 0);
         return 0;
     }
     for (size_t at = text.find("\"browser_download_url\""); at != std::string::npos;
@@ -2172,10 +2168,7 @@ void SetUnder(HWND control, COLORREF colour)
     SetWindowLongPtrW(control, GWLP_USERDATA, static_cast<LONG_PTR>(colour) + 1);
 }
 
-// The request for a star on GitHub, in the launcher's look. "Dar estrela"
-// opens the project's page; it and "Já dei" are remembered (estrela.txt in
-// the profile folder) and the request does not come back; "Agora não" asks
-// again at the next start.
+// The request appears on each launch. Only "Dar estrela" opens the repository.
 int starChoice = 0;
 bool starDone = false;
 
@@ -2244,9 +2237,6 @@ LRESULT CALLBACK StarProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
 
 void ShowStarAsk(HWND owner)
 {
-    const auto mark = ProfileFolder() / L"estrela.txt";
-    std::error_code error;
-    if (std::filesystem::exists(mark, error)) return;
     static bool registered = false;
     if (!registered) {
         WNDCLASSW star{};
@@ -2290,10 +2280,6 @@ void ShowStarAsk(HWND owner)
     if (message.message == WM_QUIT) PostQuitMessage(static_cast<int>(message.wParam));
     if (starChoice == StarYesButton) {
         ShellExecuteW(owner, L"open", RepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
-    }
-    if (starChoice == StarYesButton || starChoice == IDOK) {
-        std::filesystem::create_directories(ProfileFolder(), error);
-        std::ofstream(mark, std::ios::binary) << "1\n";
     }
 }
 
@@ -2573,7 +2559,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
             appVersion.assign(line.begin(), line.end());
         }
-        if (HANDLE check = CreateThread(nullptr, 0, CheckForUpdate, window, 0, nullptr)) CloseHandle(check);
+        PostMessageW(window, AskStar, 0, 0);
         if (HANDLE diagnosis = CreateThread(nullptr, 0, DiagnoseAtStart, window, 0, nullptr)) CloseHandle(diagnosis);
         return 0;
     }
@@ -2583,6 +2569,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     case AskStar:
         ShowStarAsk(window);
+        if (IsWindow(window)) {
+            if (HANDLE check = CreateThread(nullptr, 0, CheckForUpdate, window, 0, nullptr)) CloseHandle(check);
+        }
         return 0;
     case WM_LBUTTONUP:
         if (githubStars >= 0 && starsBox.Contains(static_cast<float>(GET_X_LPARAM(lParam)), static_cast<float>(GET_Y_LPARAM(lParam)))) {
