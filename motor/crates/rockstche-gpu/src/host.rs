@@ -1446,9 +1446,14 @@ fn create() -> windows::core::Result<Host> {
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
-        let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-        let device = device.ok_or_else(windows::core::Error::empty)?;
+        #[cfg(feature = "nvidia-engine")]
+        let device = create_nvidia_device()?;
+        #[cfg(not(feature = "nvidia-engine"))]
+        let device = {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            device.ok_or_else(windows::core::Error::empty)?
+        };
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
@@ -1569,6 +1574,38 @@ fn create() -> windows::core::Result<Host> {
 /// barriers (`crate::barriers`), and a title texture's host texture is
 /// made in the layout the title names, which `ID3D12Device10` takes. The
 /// error names the missing one; a device without it is no host device.
+#[cfg(feature = "nvidia-engine")]
+fn create_nvidia_device() -> windows::core::Result<ID3D12Device> {
+    // Adapted from the upstream high-performance adapter selection. This
+    // build requires a physical NVIDIA adapter, even on hybrid systems.
+    let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }?;
+    for index in 0.. {
+        let adapter = match unsafe {
+            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+        } {
+            Ok(adapter) => adapter,
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(error) => return Err(error),
+        };
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
+        if desc.VendorId != 0x10de || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            continue;
+        }
+        let mut device: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_ok()
+            && let Some(device) = device
+            && enhanced_barriers(&device).is_ok()
+        {
+            let name = String::from_utf16_lossy(&desc.Description);
+            tracing::info!(adapter = name.trim_end_matches('\0'), vram_mb = desc.DedicatedVideoMemory >> 20,
+                "ROCKSTCHE NVIDIA: selected hardware adapter");
+            return Ok(device);
+        }
+    }
+    tracing::error!("ROCKSTCHE NVIDIA: no compatible NVIDIA adapter with enhanced barriers");
+    Err(windows::core::Error::from_hresult(DXGI_ERROR_UNSUPPORTED))
+}
+
 fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
     // SAFETY: writes `options` of the given size.
@@ -12385,7 +12422,18 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        let largest = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        // The title can retain a legacy 4K UI plane at lower output sizes.
+        // Compose it into the requested output rather than letting it size the swap chain.
+        static OUTPUT: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+        let requested = *OUTPUT.get_or_init(|| match std::env::var("ROCKSTCHE_RESOLUTION").as_deref() {
+            Ok("1920x1080") => Some((1920, 1080)),
+            Ok("2560x1440") => Some((2560, 1440)),
+            Ok("3440x1440") => Some((3440, 1440)),
+            Ok("3840x2160") => Some((3840, 2160)),
+            _ => None,
+        });
+        let (width, height) = requested.unwrap_or(largest);
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)

@@ -49,6 +49,7 @@ windows-sys = { workspace = true, features = [
 diagnostics = ["rockstche-gpu/diagnostics", "rockstche-loader/diagnostics"]
 # NVIDIA's Aftermath (`rockstche-gpu` `aftermath.rs`).
 aftermath = ["rockstche-gpu/aftermath"]
+nvidia-engine = ["rockstche-gpu/nvidia-engine"]
 
 [lints]
 workspace = true

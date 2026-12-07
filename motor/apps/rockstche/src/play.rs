@@ -56,6 +56,7 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
         Some("equilibrio") => ("2560x1440", "fsr", "0.58"),
         Some("desempenho") => ("2560x1440", "fsr", "0.5"),
         Some("1080nativo") => ("1920x1080", "off", ""),
+        Some("uw1440") => ("3440x1440", "fsr", "1.0"),
         Some("720p1080") => ("1920x1080", "fsr", "0.667"),
         // A 4K output, the scene at 2560x1440.
         Some("4kqualidade") => ("3840x2160", "fsr", "0.667"),

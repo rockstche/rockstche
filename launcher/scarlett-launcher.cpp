@@ -7,6 +7,8 @@
 #include <psapi.h>
 #include <uxtheme.h>
 #include <wrl/client.h>
+#include <dxgi1_6.h>
+#pragma comment(lib, "dxgi.lib")
 
 #include <gdiplus.h>
 #include <dwmapi.h>
@@ -22,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -44,7 +47,7 @@ constexpr int VerifyButton = 120;
 constexpr int TabFirst = 401;
 constexpr int TabCount = 3;
 constexpr int SideFirst = 411;
-constexpr int SideCount = 4;
+constexpr int SideCount = 5;
 constexpr int LinkProfiles = 421;
 constexpr int LinkSettings = 422;
 constexpr int LinkShaders = 423;
@@ -104,7 +107,7 @@ struct GraphicSetting {
     const wchar_t* help;
     const char* key;
     int section;
-    Choice options[9]; // the last stays empty: the lists end there
+    Choice options[11]; // the last stays empty: the lists end there
 };
 // The RTche engine's own settings (read by `ROCKSTCHE-motor.exe play`, also
 // changed by F10 in the game). The first entry of each list, "Padrão", leaves
@@ -117,7 +120,7 @@ constexpr GraphicSetting Settings[] = {
     {L"Painel F3 ao abrir", L"FPS, memória e processador no canto da tela. F3 liga e desliga no jogo.",
      "RTCHE_PANEL", 0, {{L"Ligado", "1"}, {L"Desligado", "0"}}},
     {L"Renderização", L"Em que resolução a cena é desenhada. Nativo dá a melhor imagem; os outros ganham FPS com o FSR ou o DLSS.",
-     "RTCHE_FSR", 1, {{L"Nativo AA 2.5K (1440p)", "nativo"}, {L"Qualidade 2.5K (1080p)", "qualidade"}, {L"Equilíbrio 2.5K (960p)", "equilibrio"}, {L"Desempenho 2.5K (720p)", "desempenho"}, {L"1080p nativo (sem upscale)", "1080nativo"}, {L"FSR (720p → 1080p)", "720p1080"}, {L"Qualidade 4K (1440p → 4K)", "4kqualidade"}, {L"Desempenho 4K (1080p → 4K)", "4kdesempenho"}}},
+     "RTCHE_FSR", 1, {{L"1440p nativo (2560 × 1440)", "nativo"}, {L"UWQHD nativo (3440 × 1440)", "uw1440"}, {L"1440p Qualidade (1080p → 1440p)", "qualidade"}, {L"1440p Equilíbrio (960p → 1440p)", "equilibrio"}, {L"1440p Desempenho (720p → 1440p)", "desempenho"}, {L"1080p nativo (sem upscale)", "1080nativo"}, {L"FSR (720p → 1080p)", "720p1080"}, {L"Qualidade 4K (1440p → 4K)", "4kqualidade"}, {L"Desempenho 4K (1080p → 4K)", "4kdesempenho"}}},
     {L"Upscaler", L"Padrão: DLSS nas placas NVIDIA RTX, FSR nas AMD. O DLSS é o do próprio driver da NVIDIA (em teste).",
      "RTCHE_UPSCALER", 1, {{L"FSR (AMD e outras)", "fsr"}, {L"DLSS (NVIDIA RTX, teste)", "dlss"}}},
     {L"Geração de quadros", L"Cria quadros entre os reais: mais FPS na tela, um pouco mais de atraso. FSR 4 FG só nas RX 9000.",
@@ -128,6 +131,16 @@ constexpr GraphicSetting Settings[] = {
      "RTCHE_INVERT", 2, {{L"Não", "0"}, {L"Sim", "1"}}},
     {L"Mod Menu (teste)", L"Menu de trapaças do modo história. F4 abre no jogo. Precisa da pasta zrox na pasta do jogo.",
      "RTCHE_MODMENU", 2, {{L"Desligado", "0"}, {L"LDR Menu", "ldr"}, {L"Z-ROX", "zrox"}}},
+    {L"Perfil de imagem", L"Padrão usa DLSS Qualidade em saída 1440p. Vale apenas no motor NVIDIA.",
+     "RTCHE_NV_IMAGE", 4, {{L"DLAA 1080p", "native1080"}, {L"DLAA 1440p", "dlaa"},
+         {L"DLAA 4K", "native4k"}, {L"DLAA UWQHD (3440 × 1440)", "uw1440"},
+         {L"DLSS 1080p → 1440p", "1080to1440"}, {L"DLSS 1080p → 4K", "1080to4k"},
+         {L"DLSS 1440p → 4K", "1440to4k"}, {L"DLSS Qualidade 1440p", "quality"},
+         {L"DLSS Equilíbrio 1440p", "balanced"}}},
+    {L"Latência de entrada", L"Controle o NVIDIA Reflex. Padrão deixa Ligado.",
+     "RTCHE_NV_REFLEX", 4, {{L"Ligado", "on"}, {L"Ligado + Boost", "boost"}, {L"Desligado", "off"}}},
+    {L"Geração de quadros NVIDIA", L"Padrão deixa desativada. Para o primeiro teste na RTX 3060, use esse padrão.",
+     "RTCHE_NV_FG", 4, {{L"Desligada", "off"}, {L"DLSS FG (RTX 40/50, teste)", "2x"}}},
 };
 constexpr int SettingCount = static_cast<int>(ARRAYSIZE(Settings));
 
@@ -137,6 +150,7 @@ constexpr Section Sections[SideCount] = {
     {L"Renderização", L"RENDERIZAÇÃO", L"Resolução da cena, upscaler e geração de quadros", 3},
     {L"Controles", L"CONTROLES", L"Mouse e mod menu", 3},
     {L"Jogo e cache", L"JOGO E CACHE", L"Pasta do jogo, shaders, registros e arquivos", 4},
+    {L"Motor NVIDIA", L"ROCKSTCHE NVIDIA", L"Imagem, resposta e fluidez do motor experimental", 3},
 };
 
 std::filesystem::path LauncherFolder()
@@ -283,7 +297,8 @@ bool VictoryIsRunning()
         do {
             found = _wcsicmp(process.szExeFile, L"victory.exe") == 0 ||
                     _wcsicmp(process.szExeFile, L"ScarlettPC-victory.exe") == 0 ||
-                    _wcsicmp(process.szExeFile, L"ROCKSTCHE-motor.exe") == 0;
+                    _wcsicmp(process.szExeFile, L"ROCKSTCHE-motor.exe") == 0 ||
+                    _wcsicmp(process.szExeFile, L"ROCKSTCHE-NVIDIA.exe") == 0;
         } while (!found && Process32NextW(snapshot, &process));
     }
     CloseHandle(snapshot);
@@ -1257,12 +1272,135 @@ void ImportSave(HWND window)
     SetStatus(window, L"Save importado. Já pode abrir o jogo.");
 }
 
+bool PreferNvidia()
+{
+    Microsoft::WRL::ComPtr<IDXGIFactory6> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+    for (UINT i = 0;; ++i) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+        if (FAILED(factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                                       IID_PPV_ARGS(&adapter)))) return false;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            return desc.VendorId == 0x10de;
+        }
+    }
+}
+
+std::string SelectedValue(HWND window, const char* key)
+{
+    for (int i = 0; i < SettingCount; ++i) {
+        if (strcmp(Settings[i].key, key) != 0) continue;
+        const auto choice = SendDlgItemMessageW(window, GraphicsFirst + i, CB_GETCURSEL, 0, 0);
+        if (choice > 0) return Settings[i].options[choice - 1].value;
+        break;
+    }
+    return {};
+}
+
+struct NvidiaImageProfile {
+    const wchar_t* output;
+    const wchar_t* scale;
+};
+
+NvidiaImageProfile NvidiaImage(std::string_view choice)
+{
+    if (choice == "native1080") return {L"1920x1080", L"1.0"};
+    if (choice == "native4k") return {L"3840x2160", L"1.0"};
+    if (choice == "uw1440") return {L"3440x1440", L"1.0"};
+    if (choice == "1080to1440") return {L"2560x1440", L"0.75"};
+    if (choice == "1080to4k") return {L"3840x2160", L"0.5"};
+    if (choice == "1440to4k") return {L"3840x2160", L"0.666667"};
+    if (choice == "dlaa") return {L"2560x1440", L"1.0"};
+    if (choice == "balanced") return {L"2560x1440", L"0.58"};
+    return {L"2560x1440", L"0.667"};
+}
+
+bool StartNvidia(HWND window, const std::filesystem::path& engine, const std::filesystem::path& game,
+                 const std::filesystem::path& profile, PROCESS_INFORMATION& process)
+{
+    const auto bin = engine.parent_path();
+    const auto data = profile / L"nvidia";
+    const auto logs = profile / L"logs";
+    std::filesystem::create_directories(logs);
+    std::filesystem::create_directories(data / L"cache");
+    std::filesystem::create_directories(data / L"data");
+    const auto image = NvidiaImage(SelectedValue(window, "RTCHE_NV_IMAGE"));
+    const auto reflex = SelectedValue(window, "RTCHE_NV_REFLEX");
+    const auto fg = SelectedValue(window, "RTCHE_NV_FG");
+    const auto fps = SelectedValue(window, "RTCHE_FPS");
+    const std::wstring rate(fps.begin(), fps.end());
+    const auto install = bin.parent_path().parent_path();
+    const auto before = GetEnvironmentStringsW();
+    if (!before) return false;
+    const auto less = [](const std::wstring& a, const std::wstring& b) {
+        return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    };
+    std::map<std::wstring, std::wstring, decltype(less)> env(less);
+    for (const wchar_t* p = before; *p; p += wcslen(p) + 1) {
+        const std::wstring entry(p);
+        const auto equal = entry.find(L'=', 1);
+        if (equal != std::wstring::npos) env[entry.substr(0, equal)] = entry.substr(equal + 1);
+    }
+    FreeEnvironmentStringsW(before);
+    env[L"VICTORY_HOME"] = profile.wstring();
+    env[L"ROCKSTCHE_GAME_DIR"] = game.parent_path().wstring();
+    env[L"ROCKSTCHE_CACHE_DIR"] = (data / L"cache").wstring();
+    env[L"ROCKSTCHE_DATA_DIR"] = (data / L"data").wstring();
+    env[L"ROCKSTCHE_SHADER_REPLACE"] = (install / L"shader-replace").wstring();
+    env[L"ROCKSTCHE_FSR_PATH"] = (install / L"fidelityfx-fsr4").wstring();
+    env[L"ROCKSTCHE_RESOLUTION"] = image.output;
+    env[L"ROCKSTCHE_UPSCALER"] = L"dlss";
+    env[L"ROCKSTCHE_UPSCALER_SCALE"] = image.scale;
+    env[L"ROCKSTCHE_REFLEX"] = reflex == "boost" ? L"boost" : reflex == "off" ? L"off" : L"on";
+    env[L"ROCKSTCHE_FRAME_GENERATOR"] = L"dlss";
+    env[L"ROCKSTCHE_FRAME_GENERATION"] = fg == "2x" ? L"2x" : L"off";
+    env[L"ROCKSTCHE_FRAME_RATE"] = rate.empty() ? L"60" : rate;
+    env[L"ROCKSTCHE_LOG"] = L"info";
+    std::wstring environment;
+    for (const auto& [key, value] : env) {
+        environment += key + L"=" + value;
+        environment.push_back(L'\0');
+    }
+    environment.push_back(L'\0');
+
+    const auto log = logs / (L"nvidia-" + std::to_wstring(GetTickCount64()) + L".log");
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    const HANDLE output = CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit,
+                                      CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (output == INVALID_HANDLE_VALUE) return false;
+    const HANDLE input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                     &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (input == INVALID_HANDLE_VALUE) {
+        const auto error = GetLastError();
+        CloseHandle(output);
+        SetLastError(error);
+        return false;
+    }
+    STARTUPINFOW startup{sizeof(startup)};
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = input;
+    startup.hStdOutput = output;
+    startup.hStdError = output;
+    auto command = L"\"" + engine.wstring() + L"\" play \"" + game.wstring() + L"\"";
+    const bool started = CreateProcessW(engine.c_str(), command.data(), nullptr, nullptr, TRUE,
+                                        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, environment.data(),
+                                        bin.c_str(), &startup, &process) != FALSE;
+    const auto error = GetLastError();
+    CloseHandle(input);
+    CloseHandle(output);
+    if (!started) SetLastError(error);
+    return started;
+}
+
 void Launch(HWND window, bool preload)
 {
     const auto folder = LoadGameFolder();
     const auto game = folder / GameExe;
     const auto launcher = LauncherFolder();
-    const auto victory = launcher / L"ROCKSTCHE-motor.exe";
+    const auto nvidiaEngine = launcher / L"NVIDIA" / L"bin" / L"ROCKSTCHE-NVIDIA.exe";
+    const bool nvidia = std::filesystem::is_regular_file(nvidiaEngine) && PreferNvidia();
+    const auto victory = nvidia ? nvidiaEngine : launcher / L"ROCKSTCHE-motor.exe";
     if (folder.empty() || !std::filesystem::is_regular_file(game)) {
         GoTo(window, 1, 3);
         MessageBoxW(window, L"Selecione em Configurações a pasta que contém game_scarlett_master.exe.",
@@ -1270,7 +1408,8 @@ void Launch(HWND window, bool preload)
         return;
     }
     if (victory.empty() || !std::filesystem::is_regular_file(victory)) {
-        MessageBoxW(window, L"Mantenha ROCKSTCHE-motor.exe na mesma pasta que ROCKSTCHE.exe.",
+        MessageBoxW(window, nvidia ? L"Motor NVIDIA ausente. Confira a pasta NVIDIA do pacote de teste."
+                                  : L"Mantenha ROCKSTCHE-motor.exe na mesma pasta que ROCKSTCHE.exe.",
                     L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
         return;
     }
@@ -1281,6 +1420,10 @@ void Launch(HWND window, bool preload)
 
     const auto data = ProfileFolder();
     SaveGraphics(window, data);
+    if (nvidia && preload) {
+        SetStatus(window, L"O motor NVIDIA compila os shaders na primeira abertura do jogo.");
+        return;
+    }
     if (!SetEnvironmentVariableW(L"VICTORY_HOME", data.c_str()) ||
         !SetEnvironmentVariableW(L"SCARLETT_PC_PROFILE", L"1")) {
         MessageBoxW(window, L"Não foi possível preparar o perfil do ROCKSTCHE.",
@@ -1346,8 +1489,10 @@ void Launch(HWND window, bool preload)
     }
     STARTUPINFOW startup{sizeof(startup)};
     PROCESS_INFORMATION process{};
-    if (!CreateProcessW(victory.c_str(), command.data(), nullptr, nullptr, FALSE, preload ? CREATE_NEW_CONSOLE : 0, nullptr,
-                        game.parent_path().c_str(), &startup, &process)) {
+    const bool started = nvidia ? StartNvidia(window, victory, game, data, process)
+        : CreateProcessW(victory.c_str(), command.data(), nullptr, nullptr, FALSE, preload ? CREATE_NEW_CONSOLE : 0, nullptr,
+                         game.parent_path().c_str(), &startup, &process) != FALSE;
+    if (!started) {
         const std::wstring error = L"Falha ao iniciar o motor do ROCKSTCHE. Código do Windows: " +
                                    std::to_wstring(GetLastError()) +
                                    L"\n\nOs logs para análise ficam nesta pasta:\n" + (data / L"logs").wstring();
@@ -1370,10 +1515,10 @@ void Launch(HWND window, bool preload)
     }
     // Modo espera while the game runs; the launcher waits hidden and puts
     // everything back when the game closes.
-    StandbyOn(process.dwProcessId);
+    if (!nvidia) StandbyOn(process.dwProcessId);
     gameProcess = process.hProcess;
     HANDLE watched = nullptr;
-    if (DuplicateHandle(GetCurrentProcess(), gameProcess, GetCurrentProcess(), &watched,
+    if (!nvidia && DuplicateHandle(GetCurrentProcess(), gameProcess, GetCurrentProcess(), &watched,
                         SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
         HANDLE trimmer = CreateThread(nullptr, 0, KeepTrimming, watched, 0, nullptr);
         if (trimmer) CloseHandle(trimmer); else CloseHandle(watched);
@@ -1838,9 +1983,11 @@ void PaintSettings(HWND window, Gdiplus::Graphics& g)
 
     const auto& section = Sections[currentSection];
     const float left = SideW + 36.0f, right = ClientW - 36.0f;
-    Txt(g, section.title, Gdiplus::RectF(left, TopH + 20.0f, 400, 22), 14.0f, 1, Orange);
+    const bool graphicsEngine = currentSection == 4;
+    const COLORREF sectionAccent = graphicsEngine ? RGB(125, 194, 255) : Orange;
+    Txt(g, section.title, Gdiplus::RectF(left, TopH + 20.0f, 400, 22), 14.0f, 1, sectionAccent);
     Txt(g, section.subtitle, Gdiplus::RectF(left + 300, TopH + 22.0f, right - left - 300, 20), 12.5f, 0, Dim, Gdiplus::StringAlignmentFar);
-    Fill(g, LineColour, left, TopH + 54.0f, right - left, 1);
+    Fill(g, graphicsEngine ? sectionAccent : LineColour, left, TopH + 54.0f, right - left, 1);
 
     auto row = [&](int r, const wchar_t* label, const wchar_t* help) {
         const float y = TopH + 62.0f + r * 76.0f;
@@ -1865,8 +2012,14 @@ void PaintSettings(HWND window, Gdiplus::Graphics& g)
     Card(g, left, boxY, right - left, boxH);
     Accent(g, left, boxY + 16, 3, boxH - 32);
     Txt(g, L"RESUMO ATIVO", Gdiplus::RectF(left + 22, boxY + 14, 300, 18), 11.5f, 1, Dim);
-    const char* keys[] = {"RTCHE_FSR", "RTCHE_FG", "RTCHE_FPS", "RTCHE_WINDOW"};
-    const wchar_t* names[] = {L"RENDERIZAÇÃO", L"GERAÇÃO DE QUADROS", L"LIMITE DE FPS", L"JANELA"};
+    const char* keys[] = {
+        graphicsEngine ? "RTCHE_NV_IMAGE" : "RTCHE_FSR", graphicsEngine ? "RTCHE_NV_FG" : "RTCHE_FG",
+        "RTCHE_FPS", graphicsEngine ? "RTCHE_NV_REFLEX" : "RTCHE_WINDOW"
+    };
+    const wchar_t* names[] = {
+        graphicsEngine ? L"IMAGEM NVIDIA" : L"RENDERIZAÇÃO", L"GERAÇÃO DE QUADROS",
+        L"LIMITE DE FPS", graphicsEngine ? L"LATÊNCIA" : L"JANELA"
+    };
     const float cell = (right - left - 22) / 4;
     for (int k = 0; k < 4; ++k) {
         const float x = left + 22 + cell * k;
@@ -2392,7 +2545,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
             appVersion.assign(line.begin(), line.end());
         }
-        if (HANDLE check = CreateThread(nullptr, 0, CheckForUpdate, window, 0, nullptr)) CloseHandle(check);
+        if (!std::filesystem::is_directory(LauncherFolder() / L"NVIDIA")) {
+            if (HANDLE check = CreateThread(nullptr, 0, CheckForUpdate, window, 0, nullptr)) CloseHandle(check);
+        }
         if (HANDLE diagnosis = CreateThread(nullptr, 0, DiagnoseAtStart, window, 0, nullptr)) CloseHandle(diagnosis);
         return 0;
     }

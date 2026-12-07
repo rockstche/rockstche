@@ -16,7 +16,7 @@ O motor é derivado do projeto **VIctory** (camada de compatibilidade de Xbox Se
 
 | Item | Situação |
 |---|---|
-| **Placa de vídeo** | **No momento funciona só em AMD Radeon** (RDNA2, RDNA3 e RDNA4). **A versão para NVIDIA está sendo ajustada.** Intel não é suportada. |
+| **Placa de vídeo** | A release é voltada para AMD Radeon (RDNA2, RDNA3 e RDNA4). O segundo motor para NVIDIA RTX está **em teste** e disponível no código-fonte. Intel não é suportada. |
 | **Memória RAM** | **Cerca de 12 GB em uso durante o jogo** (antes eram ~25 GB). 16 GB de RAM já bastam. |
 | **Memória de vídeo** | 16 GB recomendados. Num teste de 10 minutos em 4K, só ~1 GB da placa foi para a RAM do PC. |
 | **Resolução** | Nativo AA (1440p), Qualidade (1080p → 1440p), Equilíbrio, Desempenho, 1080p nativo, FSR (720p → 1080p), Qualidade 4K (1440p → 4K) e Desempenho 4K (1080p → 4K), com e sem geração de quadros. |
@@ -32,7 +32,7 @@ O motor é derivado do projeto **VIctory** (camada de compatibilidade de Xbox Se
 ## Requisitos
 
 - **Windows 11** (o Windows 10 pode funcionar, mas não é testado).
-- **Placa AMD Radeon** com DirectX 12 Ultimate (Shader Model 6.6 e mesh shaders): RX 6000, RX 7000 ou RX 9000, com o **driver AMD Adrenalin atualizado**. NVIDIA ainda não (está sendo ajustada).
+- **Placa AMD Radeon** com DirectX 12 Ultimate (Shader Model 6.6 e mesh shaders): RX 6000, RX 7000 ou RX 9000, com o **driver AMD Adrenalin atualizado**. NVIDIA RTX é experimental. Ainda falta validar a estabilidade em jogo.
 - **16 GB de RAM** ou mais (o jogo usa cerca de 12 GB).
 - **Arquivo de paginação do Windows ligado**, de preferência num SSD.
 - **SSD** para a pasta do ROCKSTCHE e para o jogo.
@@ -40,6 +40,22 @@ O motor é derivado do projeto **VIctory** (camada de compatibilidade de Xbox Se
 - A sua própria instalação compatível do jogo, a pasta que tem `game_scarlett_master.exe`.
 
 ---
+
+## Motor NVIDIA experimental
+
+O código oferece dois motores sob o mesmo launcher. Quando o binário experimental está presente, o launcher usa a preferência de GPU de alto desempenho do Windows para selecionar o motor. O motor NVIDIA confirma que o adaptador escolhido é uma NVIDIA compatível. A release v1.10.3 continua com o pacote anterior.
+
+No launcher de teste, a aba **Motor NVIDIA** tem DLAA em 1080p, 1440p, 4K e UWQHD (3440 × 1440). Também há perfis DLSS de 1080p para 1440p ou 4K, e de 1440p para 4K. Reflex e geração de quadros têm controles separados. Cache e saves NVIDIA ficam em uma pasta de teste separada. Os registros ficam em **Logs de erros**.
+
+Para compilar a variante no Windows, a partir da pasta do repositório, com o toolchain MSVC, o Windows SDK e o DXC disponíveis:
+
+```powershell
+cargo build --release --manifest-path motor/Cargo.toml --package rockstche --features nvidia-engine --target-dir target-nvidia
+```
+
+Coloque `target-nvidia\release\rockstche.exe` em `NVIDIA\bin\ROCKSTCHE-NVIDIA.exe` ao lado do launcher compilado, junto da pasta `D3D12` do pacote em `NVIDIA\bin`. O motor convencional é compilado sem a opção `nvidia-engine` e fica como `ROCKSTCHE-motor.exe` no mesmo nível do launcher. Preserve as pastas `shader-replace` e `fidelityfx-fsr4` do pacote.
+
+Se testar numa RTX, envie o modelo da GPU, a versão do driver e o log da sessão junto com o resultado.
 
 ## Instalação (primeira vez)
 

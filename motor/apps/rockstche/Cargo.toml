@@ -39,6 +39,7 @@ tracy = ["rockstche-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`rockstche-gpu` `aftermath.rs`, `ROCKSTCHE_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["rockstche-hle/aftermath"]
+nvidia-engine = ["rockstche-hle/nvidia-engine"]
 
 [lints]
 workspace = true
