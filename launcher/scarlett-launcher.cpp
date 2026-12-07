@@ -1458,8 +1458,10 @@ void Launch(HWND window, bool preload)
             modMenu.assign(value, value + strlen(value));
         }
     }
-    const bool modOn = !preload && !modMenu.empty();
+    const bool modOn = !nvidia && !preload && !modMenu.empty();
     SetEnvironmentVariableW(L"ROCKSTCHE_MODMENU", modOn ? modMenu.c_str() : nullptr);
+    // Enables the motor's controller bridge for compatible in-game menus.
+    SetEnvironmentVariableW(L"ROCKSTCHE_TRAINER", modOn ? L"1" : nullptr);
     {
         wchar_t self[MAX_PATH]{};
         GetModuleFileNameW(nullptr, self, MAX_PATH);

@@ -139,6 +139,10 @@ Cada opção começa em **Padrão**, que deixa a escolha do motor (ou a que voc�
 
 A geração de quadros é escolhida à parte. Nas opções em 1080p ela fica desligada se você não escolher.
 
+### Controle no mod menu
+
+Com um mod menu compatível instalado e selecionado em **Configurações → Controles**, abra o menu no jogo. Use **↑ / ↓ no direcional** para navegar, **A** para selecionar e **B** para voltar. O teclado continua disponível. Este ajuste está no código do launcher e vale para o motor padrão.
+
 ### Modo espera (automático)
 
 Enquanto o jogo está aberto, o launcher baixa a prioridade dos programas em segundo plano (navegadores, Steam, Epic, OneDrive, Teams, WhatsApp, Telegram, Discord, Spotify) e, a cada minuto, libera a memória parada de todos os outros programas abertos. **Nada é fechado.** Quando o jogo fecha, tudo volta ao normal. O Windows, o Explorer e o antivírus nunca são mexidos.
