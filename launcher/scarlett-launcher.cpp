@@ -120,7 +120,7 @@ constexpr GraphicSetting Settings[] = {
     {L"Painel F3 ao abrir", L"FPS, memória e processador no canto da tela. F3 liga e desliga no jogo.",
      "RTCHE_PANEL", 0, {{L"Ligado", "1"}, {L"Desligado", "0"}}},
     {L"Renderização", L"Em que resolução a cena é desenhada. Nativo dá a melhor imagem; os outros ganham FPS com o FSR ou o DLSS.",
-     "RTCHE_FSR", 1, {{L"1440p nativo (2560 × 1440)", "nativo"}, {L"UWQHD nativo (3440 × 1440)", "uw1440"}, {L"1440p Qualidade (1080p → 1440p)", "qualidade"}, {L"1440p Equilíbrio (960p → 1440p)", "equilibrio"}, {L"1440p Desempenho (720p → 1440p)", "desempenho"}, {L"1080p nativo (sem upscale)", "1080nativo"}, {L"FSR (720p → 1080p)", "720p1080"}, {L"Qualidade 4K (1440p → 4K)", "4kqualidade"}, {L"Desempenho 4K (1080p → 4K)", "4kdesempenho"}}},
+     "RTCHE_FSR", 1, {{L"1440p nativo (2560 × 1440)", "nativo"}, {L"1440p Qualidade (1080p → 1440p)", "qualidade"}, {L"1440p Equilíbrio (960p → 1440p)", "equilibrio"}, {L"1440p Desempenho (720p → 1440p)", "desempenho"}, {L"1080p nativo (sem upscale)", "1080nativo"}, {L"FSR (720p → 1080p)", "720p1080"}, {L"Qualidade 4K (1440p → 4K)", "4kqualidade"}, {L"Desempenho 4K (1080p → 4K)", "4kdesempenho"}}},
     {L"Upscaler", L"Padrão: DLSS nas placas NVIDIA RTX, FSR nas AMD. O DLSS é o do próprio driver da NVIDIA (em teste).",
      "RTCHE_UPSCALER", 1, {{L"FSR (AMD e outras)", "fsr"}, {L"DLSS (NVIDIA RTX, teste)", "dlss"}}},
     {L"Geração de quadros", L"Cria quadros entre os reais: mais FPS na tela, um pouco mais de atraso. FSR 4 FG só nas RX 9000.",
@@ -133,7 +133,7 @@ constexpr GraphicSetting Settings[] = {
      "RTCHE_MODMENU", 2, {{L"Desligado", "0"}, {L"LDR Menu", "ldr"}, {L"Z-ROX", "zrox"}}},
     {L"Perfil de imagem", L"Padrão usa DLSS Qualidade em saída 1440p. Vale apenas no motor NVIDIA.",
      "RTCHE_NV_IMAGE", 4, {{L"DLAA 1080p", "native1080"}, {L"DLAA 1440p", "dlaa"},
-         {L"DLAA 4K", "native4k"}, {L"DLAA UWQHD (3440 × 1440)", "uw1440"},
+         {L"DLAA 4K", "native4k"},
          {L"DLSS 1080p → 1440p", "1080to1440"}, {L"DLSS 1080p → 4K", "1080to4k"},
          {L"DLSS 1440p → 4K", "1440to4k"}, {L"DLSS Qualidade 1440p", "quality"},
          {L"DLSS Equilíbrio 1440p", "balanced"}}},
@@ -1325,7 +1325,7 @@ NvidiaImageProfile NvidiaImage(std::string_view choice)
 {
     if (choice == "native1080") return {L"1920x1080", L"1.0"};
     if (choice == "native4k") return {L"3840x2160", L"1.0"};
-    if (choice == "uw1440") return {L"3440x1440", L"1.0"};
+
     if (choice == "1080to1440") return {L"2560x1440", L"0.75"};
     if (choice == "1080to4k") return {L"3840x2160", L"0.5"};
     if (choice == "1440to4k") return {L"3840x2160", L"0.666667"};
@@ -2513,12 +2513,21 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             DarkControl(list);
             SendMessageW(list, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 24);
             SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Padrão"));
+            auto savedValue = saved[setting.key];
+            // Rewrite removed ultrawide profiles before the engine reads the file.
+            if (savedValue == "uw1440") {
+                if (strcmp(setting.key, "RTCHE_FSR") == 0) savedValue = "nativo";
+                if (strcmp(setting.key, "RTCHE_NV_IMAGE") == 0) savedValue = "dlaa";
+            }
             int selected = 0;
             for (int option = 0; setting.options[option].label; ++option) {
                 SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(setting.options[option].label));
-                if (saved[setting.key] == setting.options[option].value) selected = option + 1;
+                if (savedValue == setting.options[option].value) selected = option + 1;
             }
             SendMessageW(list, CB_SETCURSEL, selected, 0);
+            if (savedValue != saved[setting.key]) {
+                SetPropW(list, L"Changed", reinterpret_cast<HANDLE>(1));
+            }
         }
         std::filesystem::path folder;
         try { folder = LoadGameFolder(); } catch (const std::exception&) {}

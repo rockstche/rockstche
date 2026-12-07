@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.11.1** (07/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.11.2** (07/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -45,7 +45,7 @@ O motor é derivado do projeto **VIctory** (camada de compatibilidade de Xbox Se
 
 O código oferece dois motores sob o mesmo launcher. Quando o binário experimental está presente, o launcher usa a preferência de GPU de alto desempenho do Windows para selecionar o motor. O motor NVIDIA confirma que o adaptador escolhido é uma NVIDIA compatível. A v1.11.0 inclui os dois motores no pacote completo e na atualização.
 
-No launcher de teste, a aba **Motor NVIDIA** tem DLAA em 1080p, 1440p, 4K e UWQHD (3440 × 1440). Também há perfis DLSS de 1080p para 1440p ou 4K, e de 1440p para 4K. Reflex e geração de quadros têm controles separados. Cache e saves NVIDIA ficam em uma pasta de teste separada. Os registros ficam em **Logs de erros**.
+No launcher de teste, a aba **Motor NVIDIA** tem DLAA em 1080p, 1440p e 4K. Também há perfis DLSS de 1080p para 1440p ou 4K, e de 1440p para 4K. Reflex e geração de quadros têm controles separados. Cache e saves NVIDIA ficam em uma pasta de teste separada. Os registros ficam em **Logs de erros**.
 
 Para compilar a variante no Windows, a partir da pasta do repositório, com o toolchain MSVC, o Windows SDK e o DXC disponíveis:
 
@@ -229,6 +229,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.11.2** (07/12/2026): Tira o perfil ultrawide e migra quem o selecionou para 2560 × 1440 na próxima abertura do jogo.
 - **1.11.1** (07/12/2026): Convite para dar uma estrela a cada abertura. O launcher também cria o atalho do ROCKSTCHE quando ele estiver ausente.
 - **1.11.0** (07/12/2026): segundo motor experimental para NVIDIA RTX, escolha automática da GPU, perfis UWQHD, controle no mod menu compatível e correção da busca por atualizações.
 - **1.10.3** (07/12/2026): Inclui uma proteção de ray tracing voltada a quedas ao entrar no mundo em Radeon RX 6000. Validação em RX 6000 pendente. O launcher agora mostra o código quando o motor encerra com erro.
