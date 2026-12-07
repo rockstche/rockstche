@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.10.3 para Windows (07/12/2026)
+﻿ROCKSTCHE 1.11.0 para Windows (07/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -68,3 +68,5 @@ COMPILAR O MOTOR
 Instale o Visual Studio (Desenvolvimento para desktop com C++) e o Rust (https://rustup.rs).
 Na pasta fontes\motor: cargo build --release --locked -p rockstche
 Renomeie target\release\rockstche.exe para ROCKSTCHE-motor.exe e coloque-o ao lado do ROCKSTCHE.exe.
+
+Motor NVIDIA RTX em teste. O launcher seleciona o motor pela GPU de alto desempenho do Windows. As opções ficam em Configurações > Motor NVIDIA. Cache e saves NVIDIA ficam em %LOCALAPPDATA%\ScarlettPC\nvidia.

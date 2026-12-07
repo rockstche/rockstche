@@ -172,6 +172,28 @@ std::filesystem::path ProfileFolder()
     return std::filesystem::path(path) / L"ScarlettPC";
 }
 
+bool CreateDesktopShortcut(const std::filesystem::path& desktop, const std::filesystem::path& folder)
+{
+    const auto shortcut = desktop / L"ROCKSTCHE.lnk";
+    std::error_code error;
+    if (std::filesystem::exists(shortcut, error)) return true;
+    if (error) return false;
+    Microsoft::WRL::ComPtr<IShellLinkW> link;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
+        FAILED(link->SetPath((folder / L"ROCKSTCHE.exe").c_str())) ||
+        FAILED(link->SetWorkingDirectory(folder.c_str())) ||
+        FAILED(link->SetDescription(L"Abrir o launcher ROCKSTCHE"))) return false;
+    const auto icon = folder / L"rockstche-marca.ico";
+    if (std::filesystem::is_regular_file(icon, error)) link->SetIconLocation(icon.c_str(), 0);
+    Microsoft::WRL::ComPtr<IPersistFile> file;
+    if (FAILED(link.As(&file))) return false;
+    wchar_t staged[MAX_PATH]{};
+    if (!GetTempFileNameW(desktop.c_str(), L"rck", 0, staged)) return false;
+    const bool saved = SUCCEEDED(file->Save(staged, FALSE)) && MoveFileW(staged, shortcut.c_str());
+    DeleteFileW(staged);
+    return saved;
+}
+
 bool IsSettingLine(const std::string& line, const std::string& key)
 {
     return line.compare(0, key.size(), key) == 0 &&
@@ -2460,6 +2482,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 {
     switch (message) {
     case WM_CREATE: {
+        wchar_t desktop[MAX_PATH]{};
+        if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, SHGFP_TYPE_CURRENT, desktop))) {
+            CreateDesktopShortcut(desktop, LauncherFolder());
+        }
         // Tabs.
         const wchar_t* tabs[TabCount] = {L"JOGAR", L"CONFIGURAÇÕES", L"PERFIS"};
         for (int i = 0; i < TabCount; ++i) {
@@ -2547,9 +2573,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
             appVersion.assign(line.begin(), line.end());
         }
-        if (!std::filesystem::is_directory(LauncherFolder() / L"NVIDIA")) {
-            if (HANDLE check = CreateThread(nullptr, 0, CheckForUpdate, window, 0, nullptr)) CloseHandle(check);
-        }
+        if (HANDLE check = CreateThread(nullptr, 0, CheckForUpdate, window, 0, nullptr)) CloseHandle(check);
         if (HANDLE diagnosis = CreateThread(nullptr, 0, DiagnoseAtStart, window, 0, nullptr)) CloseHandle(diagnosis);
         return 0;
     }

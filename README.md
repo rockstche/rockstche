@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.10.3** (07/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.11.0** (07/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -16,7 +16,7 @@ O motor é derivado do projeto **VIctory** (camada de compatibilidade de Xbox Se
 
 | Item | Situação |
 |---|---|
-| **Placa de vídeo** | A release é voltada para AMD Radeon (RDNA2, RDNA3 e RDNA4). O segundo motor para NVIDIA RTX está **em teste** e disponível no código-fonte. Intel não é suportada. |
+| **Placa de vídeo** | A release é voltada para AMD Radeon (RDNA2, RDNA3 e RDNA4). O segundo motor para NVIDIA RTX está **em teste** e acompanha o pacote. Intel não é suportada. |
 | **Memória RAM** | **Cerca de 12 GB em uso durante o jogo** (antes eram ~25 GB). 16 GB de RAM já bastam. |
 | **Memória de vídeo** | 16 GB recomendados. Num teste de 10 minutos em 4K, só ~1 GB da placa foi para a RAM do PC. |
 | **Resolução** | Nativo AA (1440p), Qualidade (1080p → 1440p), Equilíbrio, Desempenho, 1080p nativo, FSR (720p → 1080p), Qualidade 4K (1440p → 4K) e Desempenho 4K (1080p → 4K), com e sem geração de quadros. |
@@ -43,7 +43,7 @@ O motor é derivado do projeto **VIctory** (camada de compatibilidade de Xbox Se
 
 ## Motor NVIDIA experimental
 
-O código oferece dois motores sob o mesmo launcher. Quando o binário experimental está presente, o launcher usa a preferência de GPU de alto desempenho do Windows para selecionar o motor. O motor NVIDIA confirma que o adaptador escolhido é uma NVIDIA compatível. A release v1.10.3 continua com o pacote anterior.
+O código oferece dois motores sob o mesmo launcher. Quando o binário experimental está presente, o launcher usa a preferência de GPU de alto desempenho do Windows para selecionar o motor. O motor NVIDIA confirma que o adaptador escolhido é uma NVIDIA compatível. A v1.11.0 inclui os dois motores no pacote completo e na atualização.
 
 No launcher de teste, a aba **Motor NVIDIA** tem DLAA em 1080p, 1440p, 4K e UWQHD (3440 × 1440). Também há perfis DLSS de 1080p para 1440p ou 4K, e de 1440p para 4K. Reflex e geração de quadros têm controles separados. Cache e saves NVIDIA ficam em uma pasta de teste separada. Os registros ficam em **Logs de erros**.
 
@@ -67,6 +67,8 @@ Se testar numa RTX, envie o modelo da GPU, a versão do driver e o log da sessã
 ---
 
 ## Como usar o launcher
+
+Na primeira abertura, o launcher cria o atalho **ROCKSTCHE** na Área de Trabalho se ainda não houver um atalho com esse nome.
 
 O launcher tem três abas no alto: **JOGAR**, **CONFIGURAÇÕES** e **PERFIS**. O botão **ABRIR JOGO** fica sempre embaixo, à direita, e a barra de baixo mostra o que aconteceu por último.
 
@@ -141,7 +143,7 @@ A geração de quadros é escolhida à parte. Nas opções em 1080p ela fica des
 
 ### Controle no mod menu
 
-Com um mod menu compatível instalado e selecionado em **Configurações → Controles**, abra o menu no jogo. Use **↑ / ↓ no direcional** para navegar, **A** para selecionar e **B** para voltar. O teclado continua disponível. Este ajuste está no código do launcher e vale para o motor padrão.
+Com um mod menu compatível instalado e selecionado em **Configurações → Controles**, abra o menu no jogo. Use **↑ / ↓ no direcional** para navegar, **A** para selecionar e **B** para voltar. O teclado continua disponível. O recurso vale para o motor padrão.
 
 ### Modo espera (automático)
 
@@ -227,6 +229,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.11.0** (07/12/2026): segundo motor experimental para NVIDIA RTX, escolha automática da GPU, perfis UWQHD, controle no mod menu compatível e correção da busca por atualizações.
 - **1.10.3** (07/12/2026): Inclui uma proteção de ray tracing voltada a quedas ao entrar no mundo em Radeon RX 6000. Validação em RX 6000 pendente. O launcher agora mostra o código quando o motor encerra com erro.
 - **1.10.2** (07/12/2026): Corrige dois shaders de cálculo que podiam afetar o movimento da boca e das pálpebras.
 - **1.10.1** (06/12/2026): Correção das quedas da placa de vídeo nas AMD RX 6000 (RX 6600 a 6950 XT): o jogo caía segundos depois de entrar no mundo, em cutscenes e em efeitos de dano. Só liga nas RX 6000; nas outras placas nada muda e o cache de shaders continua valendo. No momento e so amd porem vou ajustar para funcionar em nvidea tambem.
