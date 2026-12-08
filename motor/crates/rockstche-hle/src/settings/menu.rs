@@ -69,7 +69,7 @@ const TABS: [Tab; 5] = [
         name: "MELHORIAS",
         sections: &[(
             "FILTROS DA IMAGEM (LEVES, MENOS DE 1 MS)",
-            &["filter_clarity", "filter_vibrance", "filter_contrast", "filter_deband"],
+            &["filter_visual_lab", "filter_clarity", "filter_vibrance", "filter_contrast", "filter_deband"],
         )],
     },
     Tab { name: "AVANÇADO", sections: &[] },

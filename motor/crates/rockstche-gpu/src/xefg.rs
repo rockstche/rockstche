@@ -160,6 +160,15 @@ pub(crate) fn presents() -> bool {
 
 static PRESENTS: AtomicBool = AtomicBool::new(false);
 
+/// The F10 menu's frame generation off ([`ask_paused`]): Intel's swap chain stays, generating nothing.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// From the F10 menu's frame generation: off pauses XeSS frame generation, on lets it generate again (its history
+/// is reset at the next frame). Its swap chain is made once, at the start, so it can only be paused here.
+pub fn ask_paused(paused: bool) {
+    PAUSED.store(paused, Relaxed);
+}
+
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
@@ -452,6 +461,10 @@ pub(crate) fn tag(
         set_enabled(api, r, false);
         return None;
     };
+    if PAUSED.load(Relaxed) {
+        set_enabled(api, r, false);
+        return Some([input.depth, input.vectors]);
+    }
     let want = (if input.depth_inverted { INIT_INVERTED_DEPTH } else { 0 })
         | (if input.vectors_jittered { INIT_JITTERED_MV } else { 0 })
         | (if input.vectors_at_output { INIT_HIGH_RES_MV } else { 0 });

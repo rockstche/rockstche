@@ -311,6 +311,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::AntiLag2 => rockstche_gpu::antilag::set(value == Some(1.0)),
         Target::FrameGeneration => {
             rockstche_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
+            // Off also pauses XeSS frame generation (the launcher's choice, made at the start).
+            rockstche_gpu::xefg::ask_paused(value == Some(0.0));
         }
         Target::Upscaler => rockstche_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => rockstche_gpu::dlss::ask_scale(value.unwrap_or(0.5)),

@@ -108,7 +108,8 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
     // XeSS's (with XeLL, 2x to 4x), with any of the upscalers.
     match get("RTCHE_FG").as_deref() {
         Some(fg @ ("xess2" | "xess3" | "xess4")) if upscaler != "off" => {
-            set("ROCKSTCHE_FRAME_GENERATION", "off");
+            // On in the F10 menu (its off pauses XeSS); FSR's and DLSS's stay off while XeSS presents.
+            set("ROCKSTCHE_FRAME_GENERATION", "2x");
             set("ROCKSTCHE_XESS_FG", &fg[4..]);
         }
         Some("fsr3" | "fsr4") if upscaler != "off" => {

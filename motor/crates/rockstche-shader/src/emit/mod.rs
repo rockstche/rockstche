@@ -465,11 +465,15 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// b37565055f2f7d3b on RX 7000 in rockstche-amd issues 493 and 526), in order. Every such
 /// program (`all`) protects more, but its form makes AMD's driver compiler take hours on a
 /// first start (measured 6 December 2026: hours for all, under 5 minutes for this list).
-const DEFAULT_NO_LIVE_QUADS: [u64; 5] = [
-    0x35df_f737_5942_8365,
+///
+/// ROCKSTCHE: back to the three of the earlier list. In the other form 35dff73759428365 and
+/// the glass's b37565055f2f7d3b draw wrong on RX 7000 and RX 9000: glass, lamps and their
+/// reflections blow out to white, and the temporal pass carries it on as block trails of the
+/// textures passed by (upstream issues 702 and 632; the engine before 4.6.1 never had them in
+/// that form). `ROCKSTCHE_NO_LIVE_QUADS` still names any list.
+const DEFAULT_NO_LIVE_QUADS: [u64; 3] = [
     0x43fc_2af1_f709_20f1,
     0x59b1_ba49_4f18_c894,
-    0xb375_6505_5f2f_7d3b,
     0xc10e_7d95_d826_6d2a,
 ];
 
