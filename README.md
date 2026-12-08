@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.13.0** (08/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.13.1** (08/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -229,6 +229,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.13.1** (08/12/2026): Agora o pacote ja vem com as DLLs da Intel do XeSS (pasta xess, com a licenca da Intel): no launcher, Geracao de quadros, XeSS FG 2x/3x/4x (com XeLL) funciona direto. Quem tem a 1.13.0 recebe pelo launcher. No momento e so amd porem vou ajustar para funcionar em nvidea tambem.
 - **1.13.0** (08/12/2026): Motor novo, montado do zero sobre uma base mais nova (baseado no VIctory): correcoes de sombra, XeSS FG com XeLL no launcher (Geracao de quadros: XeSS FG 2x/3x/4x; as DLLs da Intel nao vem no pacote), F1 liga e desliga mouse e teclado, F6 solta o mouse, menu F10 em portugues com a opcao Menu em janela (aba IMAGEM), 1080 nativo agora aceita geracao de quadros, filtros sem amarelar a luz. A primeira abertura recompila todos os shaders (alguns minutos). No momento e so amd porem vou ajustar para funcionar em nvidea tambem.
 - **1.12.0** (08/12/2026): Novidades:
 - Menu F10 novo, no estilo da tela de configuração do jogo: abas (Imagem, Desempenho, Tela, Melhorias, Avançado), setas para mudar os valores e descrição de cada opção.
