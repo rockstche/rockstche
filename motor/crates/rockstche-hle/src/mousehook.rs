@@ -35,6 +35,8 @@ const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
 const USER_PAUSE: usize = 0x0abb_e2e0;
 const MENU_PAUSE: usize = 0x0abb_e2e1;
 const SYS_PAUSE: usize = 0x0744_6278;
+const EXTRA_PAUSE: usize = 0x0745_3ed0;
+const UI_MODAL_MGR: usize = 0x09e2_4df8;
 const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 const UI_HUD_MGR: usize = 0x0999_abd8;
 const HUD_STD_STATE_VFN: usize = 0x04df_8430;
@@ -52,6 +54,8 @@ const BLEND_US: u64 = 1_500;
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The image, once its bytes are known to be build 1.0.2.1 (for the read-only checks).
+static READ_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// Mouse counts not yet given to the camera.
 static CAM_DX: AtomicI32 = AtomicI32::new(0);
@@ -296,12 +300,69 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+
+/// Whether the title is on a pause menu, the map or a front-end screen, with a player in the world (for
+/// `rockstche_gpu::pager`'s loan past a lowered stream budget).
+fn paused_for_streaming() -> bool {
+    matches!(menu_or_paused_cause(), Some(cause) if cause != "no_local_player")
+}
+
+/// The first check that finds the title on a menu, paused or without a player, or `None`.
+pub fn menu_or_paused_cause() -> Option<&'static str> {
+    let base = READ_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `READ_BASE` is set only for the known build; the RVAs lie in its `.data`.
+    unsafe {
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0 {
+            return Some("frontend");
+        }
+        if *((base + USER_PAUSE) as *const u8) != 0 {
+            return Some("user_pause");
+        }
+        if *((base + MENU_PAUSE) as *const u8) != 0 {
+            return Some("menu_pause");
+        }
+        if *((base + SYS_PAUSE) as *const u8) != 0 {
+            return Some("sys_pause");
+        }
+        if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
+            return Some("no_local_player");
+        }
+        if let Some((entries, count)) = hud_table(base) {
+            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU) {
+                return Some("hud_pause_menu");
+            }
+            if hud_comp_visible(base, entries, count, HUD_SHOP_MENU) {
+                return Some("hud_shop_menu");
+            }
+            if hud_comp_visible(base, entries, count, HUD_QUICK_SELECT) {
+                return None;
+            }
+        }
+        if ((base + EXTRA_PAUSE) as *const u32).read_unaligned() != 0 {
+            return Some("extra_pause");
+        }
+        let modal_mgr = ((base + UI_MODAL_MGR) as *const u64).read_unaligned();
+        if ptr_ok(modal_mgr) && ((modal_mgr + 0x14) as *const u32).read_unaligned() != 0 {
+            return Some("modal");
+        }
+    }
+    None
+}
 /// Places the look hook when `ROCKSTCHE_MOUSE_CAMERA=direct` and the image is
 /// build 1.0.2.1 (its hook's prologue matches).
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
+    // The read-only menu and pause checks, for the build whose look function is known (with or
+    // without the camera hook): the pager lends past a lowered stream budget on a menu or the map.
+    if bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len()) == LOOK_PULL_PROLOGUE {
+        READ_BASE.store(base, Ordering::Release);
+        rockstche_gpu::pager::set_paused_probe(paused_for_streaming);
+    }
     if !*WANTED {
         return;
     }

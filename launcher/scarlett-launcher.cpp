@@ -7,8 +7,6 @@
 #include <psapi.h>
 #include <uxtheme.h>
 #include <wrl/client.h>
-#include <dxgi1_6.h>
-#pragma comment(lib, "dxgi.lib")
 
 #include <gdiplus.h>
 #include <dwmapi.h>
@@ -18,13 +16,14 @@
 #include <urlmon.h>
 #pragma comment(lib, "urlmon.lib")
 #pragma comment(lib, "advapi32.lib")
+#include <dxgi.h>
+#pragma comment(lib, "dxgi.lib")
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace {
@@ -47,7 +46,7 @@ constexpr int VerifyButton = 120;
 constexpr int TabFirst = 401;
 constexpr int TabCount = 3;
 constexpr int SideFirst = 411;
-constexpr int SideCount = 5;
+constexpr int SideCount = 4;
 constexpr int LinkProfiles = 421;
 constexpr int LinkSettings = 422;
 constexpr int LinkShaders = 423;
@@ -120,9 +119,11 @@ constexpr GraphicSetting Settings[] = {
     {L"Painel F3 ao abrir", L"FPS, memória e processador no canto da tela. F3 liga e desliga no jogo.",
      "RTCHE_PANEL", 0, {{L"Ligado", "1"}, {L"Desligado", "0"}}},
     {L"Renderização", L"Em que resolução a cena é desenhada. Nativo dá a melhor imagem; os outros ganham FPS com o FSR ou o DLSS.",
-     "RTCHE_FSR", 1, {{L"1440p nativo (2560 × 1440)", "nativo"}, {L"1440p Qualidade (1080p → 1440p)", "qualidade"}, {L"1440p Equilíbrio (960p → 1440p)", "equilibrio"}, {L"1440p Desempenho (720p → 1440p)", "desempenho"}, {L"1080p nativo (sem upscale)", "1080nativo"}, {L"FSR (720p → 1080p)", "720p1080"}, {L"Qualidade 4K (1440p → 4K)", "4kqualidade"}, {L"Desempenho 4K (1080p → 4K)", "4kdesempenho"}}},
+     "RTCHE_FSR", 1, {{L"2560 × 1440 nativo", "nativo"}, {L"2560 × 1440 Qualidade (1080p)", "qualidade"}, {L"2560 × 1440 Equilíbrio (960p)", "equilibrio"}, {L"2560 × 1440 Desempenho (720p)", "desempenho"}, {L"1920 × 1080 nativo", "1080nativo"}, {L"1920 × 1080 FSR (720p)", "720p1080"}, {L"3840 × 2160 Qualidade (1440p)", "4kqualidade"}, {L"3840 × 2160 Desempenho (1080p)", "4kdesempenho"}, {L"3440 × 1440 nativo (ultrawide)", "uw1440"}, {L"3440 × 1440 Qualidade (960p, ultrawide)", "uw1440qualidade"}}},
     {L"Upscaler", L"Padrão: DLSS nas placas NVIDIA RTX, FSR nas AMD. O DLSS é o do próprio driver da NVIDIA (em teste).",
      "RTCHE_UPSCALER", 1, {{L"FSR (AMD e outras)", "fsr"}, {L"DLSS (NVIDIA RTX, teste)", "dlss"}}},
+    {L"Memória da placa", L"Padrão: automático. Placas de 6 GB e de 8 a 10 GB usam o modo econômico (como Series S, menos memória de texturas); 12 GB ou mais, normal.",
+     "RTCHE_MEMORIA", 1, {{L"Normal (12 GB ou mais)", "normal"}, {L"Econômica 8 GB", "8gb"}, {L"Econômica 6 GB", "6gb"}}},
     {L"Geração de quadros", L"Cria quadros entre os reais: mais FPS na tela, um pouco mais de atraso. FSR 4 FG só nas RX 9000.",
      "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"DLSS FG (RTX 40/50, teste)", "dlss"}, {L"Desligada", "0"}}},
     {L"Sensibilidade do mouse", L"A velocidade da câmera com o mouse.",
@@ -131,26 +132,15 @@ constexpr GraphicSetting Settings[] = {
      "RTCHE_INVERT", 2, {{L"Não", "0"}, {L"Sim", "1"}}},
     {L"Mod Menu (teste)", L"Menu de trapaças do modo história. F4 abre no jogo. Precisa da pasta zrox na pasta do jogo.",
      "RTCHE_MODMENU", 2, {{L"Desligado", "0"}, {L"LDR Menu", "ldr"}, {L"Z-ROX", "zrox"}}},
-    {L"Perfil de imagem", L"Padrão usa DLSS Qualidade em saída 1440p. Vale apenas no motor NVIDIA.",
-     "RTCHE_NV_IMAGE", 4, {{L"DLAA 1080p", "native1080"}, {L"DLAA 1440p", "dlaa"},
-         {L"DLAA 4K", "native4k"},
-         {L"DLSS 1080p → 1440p", "1080to1440"}, {L"DLSS 1080p → 4K", "1080to4k"},
-         {L"DLSS 1440p → 4K", "1440to4k"}, {L"DLSS Qualidade 1440p", "quality"},
-         {L"DLSS Equilíbrio 1440p", "balanced"}}},
-    {L"Latência de entrada", L"Controle o NVIDIA Reflex. Padrão deixa Ligado.",
-     "RTCHE_NV_REFLEX", 4, {{L"Ligado", "on"}, {L"Ligado + Boost", "boost"}, {L"Desligado", "off"}}},
-    {L"Geração de quadros NVIDIA", L"Padrão deixa desativada. Para o primeiro teste na RTX 3060, use esse padrão.",
-     "RTCHE_NV_FG", 4, {{L"Desligada", "off"}, {L"DLSS FG (RTX 40/50, teste)", "2x"}}},
 };
 constexpr int SettingCount = static_cast<int>(ARRAYSIZE(Settings));
 
 struct Section { const wchar_t* name; const wchar_t* title; const wchar_t* subtitle; int count; };
 constexpr Section Sections[SideCount] = {
     {L"Tela e saída", L"TELA E SAÍDA", L"Janela, limite de FPS e painel de desempenho", 3},
-    {L"Renderização", L"RENDERIZAÇÃO", L"Resolução da cena, upscaler e geração de quadros", 3},
+    {L"Renderização", L"RENDERIZAÇÃO", L"Resolução, upscaler, memória da placa e geração de quadros", 4},
     {L"Controles", L"CONTROLES", L"Mouse e mod menu", 3},
     {L"Jogo e cache", L"JOGO E CACHE", L"Pasta do jogo, shaders, registros e arquivos", 4},
-    {L"Motor NVIDIA", L"ROCKSTCHE NVIDIA", L"Imagem, resposta e fluidez do motor experimental", 3},
 };
 
 std::filesystem::path LauncherFolder()
@@ -170,28 +160,6 @@ std::filesystem::path ProfileFolder()
         throw std::runtime_error("profile folder unavailable");
     }
     return std::filesystem::path(path) / L"ScarlettPC";
-}
-
-bool CreateDesktopShortcut(const std::filesystem::path& desktop, const std::filesystem::path& folder)
-{
-    const auto shortcut = desktop / L"ROCKSTCHE.lnk";
-    std::error_code error;
-    if (std::filesystem::exists(shortcut, error)) return true;
-    if (error) return false;
-    Microsoft::WRL::ComPtr<IShellLinkW> link;
-    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
-        FAILED(link->SetPath((folder / L"ROCKSTCHE.exe").c_str())) ||
-        FAILED(link->SetWorkingDirectory(folder.c_str())) ||
-        FAILED(link->SetDescription(L"Abrir o launcher ROCKSTCHE"))) return false;
-    const auto icon = folder / L"rockstche-marca.ico";
-    if (std::filesystem::is_regular_file(icon, error)) link->SetIconLocation(icon.c_str(), 0);
-    Microsoft::WRL::ComPtr<IPersistFile> file;
-    if (FAILED(link.As(&file))) return false;
-    wchar_t staged[MAX_PATH]{};
-    if (!GetTempFileNameW(desktop.c_str(), L"rck", 0, staged)) return false;
-    const bool saved = SUCCEEDED(file->Save(staged, FALSE)) && MoveFileW(staged, shortcut.c_str());
-    DeleteFileW(staged);
-    return saved;
 }
 
 bool IsSettingLine(const std::string& line, const std::string& key)
@@ -229,6 +197,20 @@ void SaveGraphics(HWND window, const std::filesystem::path& folder)
         for (std::string line; std::getline(input, line);) {
             bool replaced = false;
             for (const auto& change : changes) {
+                // A setting changed here again drops what F10 kept of it in the game
+                // (RTCHE_JOGO_<engine variable>, written by the engine's menu).
+                static const std::map<std::string, std::vector<std::string>> fromGame = {
+                    {"RTCHE_FSR", {"ROCKSTCHE_RESOLUTION", "ROCKSTCHE_UPSCALER", "ROCKSTCHE_UPSCALER_SCALE"}},
+                    {"RTCHE_UPSCALER", {"ROCKSTCHE_UPSCALER"}},
+                    {"RTCHE_FG", {"ROCKSTCHE_FRAME_GENERATION", "ROCKSTCHE_FRAME_GENERATOR"}},
+                    {"RTCHE_FPS", {"ROCKSTCHE_FRAME_RATE"}},
+                };
+                const auto game = fromGame.find(change.first);
+                if (game != fromGame.end()) {
+                    for (const auto& variable : game->second) {
+                        if (IsSettingLine(line, "RTCHE_JOGO_" + variable)) replaced = true;
+                    }
+                }
                 if (IsSettingLine(line, change.first)) {
                     replaced = true;
                     break;
@@ -319,8 +301,7 @@ bool VictoryIsRunning()
         do {
             found = _wcsicmp(process.szExeFile, L"victory.exe") == 0 ||
                     _wcsicmp(process.szExeFile, L"ScarlettPC-victory.exe") == 0 ||
-                    _wcsicmp(process.szExeFile, L"ROCKSTCHE-motor.exe") == 0 ||
-                    _wcsicmp(process.szExeFile, L"ROCKSTCHE-NVIDIA.exe") == 0;
+                    _wcsicmp(process.szExeFile, L"ROCKSTCHE-motor.exe") == 0;
         } while (!found && Process32NextW(snapshot, &process));
     }
     CloseHandle(snapshot);
@@ -419,13 +400,16 @@ DWORD WINAPI CheckForUpdate(LPVOID parameter)
         }
     }
     if (VersionParts(local).empty()) {
+        PostMessageW(window, AskStar, 0, 0);
         return 0;
     }
     const auto json = std::filesystem::path(temp) / L"rockstche-versoes.json";
     // A fresh answer each time (the query keeps a cached one from being used).
     const std::wstring url = L"https://api.github.com/repos/rockstche/rockstche/releases/latest?t=" +
                              std::to_wstring(GetTickCount64());
+    // No update offered: the star request may show instead.
     if (FAILED(URLDownloadToFileW(nullptr, url.c_str(), json.c_str(), 0, nullptr))) {
+        PostMessageW(window, AskStar, 0, 0);
         return 0;
     }
     std::ifstream input(json, std::ios::binary);
@@ -435,6 +419,7 @@ DWORD WINAPI CheckForUpdate(LPVOID parameter)
     const std::wstring remote = JsonValue(text, "tag_name");
     if (!(VersionParts(local) < VersionParts(remote)) ||
         text.find("rockstche-atualizacao-") == std::string::npos) {
+        PostMessageW(window, AskStar, 0, 0);
         return 0;
     }
     for (size_t at = text.find("\"browser_download_url\""); at != std::string::npos;
@@ -640,6 +625,24 @@ bool SetRegText(const wchar_t* key, const wchar_t* name, const std::wstring& val
 {
     return RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_SZ, value.c_str(),
                            static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+// The most memory of the PC's own graphics cards, in MB (0: unknown):
+// for the engine's "Memória da placa" by default (RTCHE_VRAM_MB).
+unsigned long long CardMemoryMB()
+{
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) return 0;
+    unsigned long long most = 0;
+    IDXGIAdapter1* adapter = nullptr;
+    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+            most = (std::max)(most, static_cast<unsigned long long>(desc.DedicatedVideoMemory) >> 20);
+        adapter->Release();
+    }
+    factory->Release();
+    return most;
 }
 
 // The PC's graphics cards, each once (Microsoft's basic display left out).
@@ -1290,135 +1293,12 @@ void ImportSave(HWND window)
     SetStatus(window, L"Save importado. Já pode abrir o jogo.");
 }
 
-bool PreferNvidia()
-{
-    Microsoft::WRL::ComPtr<IDXGIFactory6> factory;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
-    for (UINT i = 0;; ++i) {
-        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-        if (FAILED(factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                                                       IID_PPV_ARGS(&adapter)))) return false;
-        DXGI_ADAPTER_DESC1 desc{};
-        if (SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
-            return desc.VendorId == 0x10de;
-        }
-    }
-}
-
-std::string SelectedValue(HWND window, const char* key)
-{
-    for (int i = 0; i < SettingCount; ++i) {
-        if (strcmp(Settings[i].key, key) != 0) continue;
-        const auto choice = SendDlgItemMessageW(window, GraphicsFirst + i, CB_GETCURSEL, 0, 0);
-        if (choice > 0) return Settings[i].options[choice - 1].value;
-        break;
-    }
-    return {};
-}
-
-struct NvidiaImageProfile {
-    const wchar_t* output;
-    const wchar_t* scale;
-};
-
-NvidiaImageProfile NvidiaImage(std::string_view choice)
-{
-    if (choice == "native1080") return {L"1920x1080", L"1.0"};
-    if (choice == "native4k") return {L"3840x2160", L"1.0"};
-
-    if (choice == "1080to1440") return {L"2560x1440", L"0.75"};
-    if (choice == "1080to4k") return {L"3840x2160", L"0.5"};
-    if (choice == "1440to4k") return {L"3840x2160", L"0.666667"};
-    if (choice == "dlaa") return {L"2560x1440", L"1.0"};
-    if (choice == "balanced") return {L"2560x1440", L"0.58"};
-    return {L"2560x1440", L"0.667"};
-}
-
-bool StartNvidia(HWND window, const std::filesystem::path& engine, const std::filesystem::path& game,
-                 const std::filesystem::path& profile, PROCESS_INFORMATION& process)
-{
-    const auto bin = engine.parent_path();
-    const auto data = profile / L"nvidia";
-    const auto logs = profile / L"logs";
-    std::filesystem::create_directories(logs);
-    std::filesystem::create_directories(data / L"cache");
-    std::filesystem::create_directories(data / L"data");
-    const auto image = NvidiaImage(SelectedValue(window, "RTCHE_NV_IMAGE"));
-    const auto reflex = SelectedValue(window, "RTCHE_NV_REFLEX");
-    const auto fg = SelectedValue(window, "RTCHE_NV_FG");
-    const auto fps = SelectedValue(window, "RTCHE_FPS");
-    const std::wstring rate(fps.begin(), fps.end());
-    const auto install = bin.parent_path().parent_path();
-    const auto before = GetEnvironmentStringsW();
-    if (!before) return false;
-    const auto less = [](const std::wstring& a, const std::wstring& b) {
-        return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
-    };
-    std::map<std::wstring, std::wstring, decltype(less)> env(less);
-    for (const wchar_t* p = before; *p; p += wcslen(p) + 1) {
-        const std::wstring entry(p);
-        const auto equal = entry.find(L'=', 1);
-        if (equal != std::wstring::npos) env[entry.substr(0, equal)] = entry.substr(equal + 1);
-    }
-    FreeEnvironmentStringsW(before);
-    env[L"VICTORY_HOME"] = profile.wstring();
-    env[L"ROCKSTCHE_GAME_DIR"] = game.parent_path().wstring();
-    env[L"ROCKSTCHE_CACHE_DIR"] = (data / L"cache").wstring();
-    env[L"ROCKSTCHE_DATA_DIR"] = (data / L"data").wstring();
-    env[L"ROCKSTCHE_SHADER_REPLACE"] = (install / L"shader-replace").wstring();
-    env[L"ROCKSTCHE_FSR_PATH"] = (install / L"fidelityfx-fsr4").wstring();
-    env[L"ROCKSTCHE_RESOLUTION"] = image.output;
-    env[L"ROCKSTCHE_UPSCALER"] = L"dlss";
-    env[L"ROCKSTCHE_UPSCALER_SCALE"] = image.scale;
-    env[L"ROCKSTCHE_REFLEX"] = reflex == "boost" ? L"boost" : reflex == "off" ? L"off" : L"on";
-    env[L"ROCKSTCHE_FRAME_GENERATOR"] = L"dlss";
-    env[L"ROCKSTCHE_FRAME_GENERATION"] = fg == "2x" ? L"2x" : L"off";
-    env[L"ROCKSTCHE_FRAME_RATE"] = rate.empty() ? L"60" : rate;
-    env[L"ROCKSTCHE_LOG"] = L"info";
-    std::wstring environment;
-    for (const auto& [key, value] : env) {
-        environment += key + L"=" + value;
-        environment.push_back(L'\0');
-    }
-    environment.push_back(L'\0');
-
-    const auto log = logs / (L"nvidia-" + std::to_wstring(GetTickCount64()) + L".log");
-    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
-    const HANDLE output = CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit,
-                                      CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (output == INVALID_HANDLE_VALUE) return false;
-    const HANDLE input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                     &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (input == INVALID_HANDLE_VALUE) {
-        const auto error = GetLastError();
-        CloseHandle(output);
-        SetLastError(error);
-        return false;
-    }
-    STARTUPINFOW startup{sizeof(startup)};
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdInput = input;
-    startup.hStdOutput = output;
-    startup.hStdError = output;
-    auto command = L"\"" + engine.wstring() + L"\" play \"" + game.wstring() + L"\"";
-    const bool started = CreateProcessW(engine.c_str(), command.data(), nullptr, nullptr, TRUE,
-                                        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, environment.data(),
-                                        bin.c_str(), &startup, &process) != FALSE;
-    const auto error = GetLastError();
-    CloseHandle(input);
-    CloseHandle(output);
-    if (!started) SetLastError(error);
-    return started;
-}
-
 void Launch(HWND window, bool preload)
 {
     const auto folder = LoadGameFolder();
     const auto game = folder / GameExe;
     const auto launcher = LauncherFolder();
-    const auto nvidiaEngine = launcher / L"NVIDIA" / L"bin" / L"ROCKSTCHE-NVIDIA.exe";
-    const bool nvidia = std::filesystem::is_regular_file(nvidiaEngine) && PreferNvidia();
-    const auto victory = nvidia ? nvidiaEngine : launcher / L"ROCKSTCHE-motor.exe";
+    const auto victory = launcher / L"ROCKSTCHE-motor.exe";
     if (folder.empty() || !std::filesystem::is_regular_file(game)) {
         GoTo(window, 1, 3);
         MessageBoxW(window, L"Selecione em Configurações a pasta que contém game_scarlett_master.exe.",
@@ -1426,8 +1306,7 @@ void Launch(HWND window, bool preload)
         return;
     }
     if (victory.empty() || !std::filesystem::is_regular_file(victory)) {
-        MessageBoxW(window, nvidia ? L"Motor NVIDIA ausente. Confira a pasta NVIDIA do pacote de teste."
-                                  : L"Mantenha ROCKSTCHE-motor.exe na mesma pasta que ROCKSTCHE.exe.",
+        MessageBoxW(window, L"Mantenha ROCKSTCHE-motor.exe na mesma pasta que ROCKSTCHE.exe.",
                     L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
         return;
     }
@@ -1438,10 +1317,6 @@ void Launch(HWND window, bool preload)
 
     const auto data = ProfileFolder();
     SaveGraphics(window, data);
-    if (nvidia && preload) {
-        SetStatus(window, L"O motor NVIDIA compila os shaders na primeira abertura do jogo.");
-        return;
-    }
     if (!SetEnvironmentVariableW(L"VICTORY_HOME", data.c_str()) ||
         !SetEnvironmentVariableW(L"SCARLETT_PC_PROFILE", L"1")) {
         MessageBoxW(window, L"Não foi possível preparar o perfil do ROCKSTCHE.",
@@ -1457,6 +1332,8 @@ void Launch(HWND window, bool preload)
                                [&](const std::wstring& name) { return name.find(word) != std::wstring::npos; });
         };
         SetEnvironmentVariableW(L"RTCHE_GPU_NVIDIA", has(L"NVIDIA") && has(L"RTX") && !has(L"Radeon") ? L"1" : nullptr);
+        const unsigned long long vram = CardMemoryMB();
+        SetEnvironmentVariableW(L"RTCHE_VRAM_MB", vram ? std::to_wstring(vram).c_str() : nullptr);
     }
     for (const wchar_t* name : {L"VICTORY_CONFIG", L"VICTORY_GAME_DIR", L"VICTORY_CACHE_DIR",
                                L"VICTORY_DATA_DIR", L"VICTORY_LOG", L"VICTORY_LOG_FILE",
@@ -1476,10 +1353,8 @@ void Launch(HWND window, bool preload)
             modMenu.assign(value, value + strlen(value));
         }
     }
-    const bool modOn = !nvidia && !preload && !modMenu.empty();
+    const bool modOn = !preload && !modMenu.empty();
     SetEnvironmentVariableW(L"ROCKSTCHE_MODMENU", modOn ? modMenu.c_str() : nullptr);
-    // Enables the motor's controller bridge for compatible in-game menus.
-    SetEnvironmentVariableW(L"ROCKSTCHE_TRAINER", modOn ? L"1" : nullptr);
     {
         wchar_t self[MAX_PATH]{};
         GetModuleFileNameW(nullptr, self, MAX_PATH);
@@ -1509,10 +1384,8 @@ void Launch(HWND window, bool preload)
     }
     STARTUPINFOW startup{sizeof(startup)};
     PROCESS_INFORMATION process{};
-    const bool started = nvidia ? StartNvidia(window, victory, game, data, process)
-        : CreateProcessW(victory.c_str(), command.data(), nullptr, nullptr, FALSE, preload ? CREATE_NEW_CONSOLE : 0, nullptr,
-                         game.parent_path().c_str(), &startup, &process) != FALSE;
-    if (!started) {
+    if (!CreateProcessW(victory.c_str(), command.data(), nullptr, nullptr, FALSE, preload ? CREATE_NEW_CONSOLE : 0, nullptr,
+                        game.parent_path().c_str(), &startup, &process)) {
         const std::wstring error = L"Falha ao iniciar o motor do ROCKSTCHE. Código do Windows: " +
                                    std::to_wstring(GetLastError()) +
                                    L"\n\nOs logs para análise ficam nesta pasta:\n" + (data / L"logs").wstring();
@@ -1535,10 +1408,10 @@ void Launch(HWND window, bool preload)
     }
     // Modo espera while the game runs; the launcher waits hidden and puts
     // everything back when the game closes.
-    if (!nvidia) StandbyOn(process.dwProcessId);
+    StandbyOn(process.dwProcessId);
     gameProcess = process.hProcess;
     HANDLE watched = nullptr;
-    if (!nvidia && DuplicateHandle(GetCurrentProcess(), gameProcess, GetCurrentProcess(), &watched,
+    if (DuplicateHandle(GetCurrentProcess(), gameProcess, GetCurrentProcess(), &watched,
                         SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
         HANDLE trimmer = CreateThread(nullptr, 0, KeepTrimming, watched, 0, nullptr);
         if (trimmer) CloseHandle(trimmer); else CloseHandle(watched);
@@ -2003,11 +1876,9 @@ void PaintSettings(HWND window, Gdiplus::Graphics& g)
 
     const auto& section = Sections[currentSection];
     const float left = SideW + 36.0f, right = ClientW - 36.0f;
-    const bool graphicsEngine = currentSection == 4;
-    const COLORREF sectionAccent = graphicsEngine ? RGB(125, 194, 255) : Orange;
-    Txt(g, section.title, Gdiplus::RectF(left, TopH + 20.0f, 400, 22), 14.0f, 1, sectionAccent);
+    Txt(g, section.title, Gdiplus::RectF(left, TopH + 20.0f, 400, 22), 14.0f, 1, Orange);
     Txt(g, section.subtitle, Gdiplus::RectF(left + 300, TopH + 22.0f, right - left - 300, 20), 12.5f, 0, Dim, Gdiplus::StringAlignmentFar);
-    Fill(g, graphicsEngine ? sectionAccent : LineColour, left, TopH + 54.0f, right - left, 1);
+    Fill(g, LineColour, left, TopH + 54.0f, right - left, 1);
 
     auto row = [&](int r, const wchar_t* label, const wchar_t* help) {
         const float y = TopH + 62.0f + r * 76.0f;
@@ -2032,14 +1903,8 @@ void PaintSettings(HWND window, Gdiplus::Graphics& g)
     Card(g, left, boxY, right - left, boxH);
     Accent(g, left, boxY + 16, 3, boxH - 32);
     Txt(g, L"RESUMO ATIVO", Gdiplus::RectF(left + 22, boxY + 14, 300, 18), 11.5f, 1, Dim);
-    const char* keys[] = {
-        graphicsEngine ? "RTCHE_NV_IMAGE" : "RTCHE_FSR", graphicsEngine ? "RTCHE_NV_FG" : "RTCHE_FG",
-        "RTCHE_FPS", graphicsEngine ? "RTCHE_NV_REFLEX" : "RTCHE_WINDOW"
-    };
-    const wchar_t* names[] = {
-        graphicsEngine ? L"IMAGEM NVIDIA" : L"RENDERIZAÇÃO", L"GERAÇÃO DE QUADROS",
-        L"LIMITE DE FPS", graphicsEngine ? L"LATÊNCIA" : L"JANELA"
-    };
+    const char* keys[] = {"RTCHE_FSR", "RTCHE_FG", "RTCHE_FPS", "RTCHE_WINDOW"};
+    const wchar_t* names[] = {L"RENDERIZAÇÃO", L"GERAÇÃO DE QUADROS", L"LIMITE DE FPS", L"JANELA"};
     const float cell = (right - left - 22) / 4;
     for (int k = 0; k < 4; ++k) {
         const float x = left + 22 + cell * k;
@@ -2168,7 +2033,10 @@ void SetUnder(HWND control, COLORREF colour)
     SetWindowLongPtrW(control, GWLP_USERDATA, static_cast<LONG_PTR>(colour) + 1);
 }
 
-// The request appears on each launch. Only "Dar estrela" opens the repository.
+// The request for a star on GitHub, in the launcher's look. "Dar estrela"
+// opens the project's page; it and "Já dei" are remembered (estrela.txt in
+// the profile folder) and the request does not come back; "Agora não" asks
+// again at the next start.
 int starChoice = 0;
 bool starDone = false;
 
@@ -2237,6 +2105,9 @@ LRESULT CALLBACK StarProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
 
 void ShowStarAsk(HWND owner)
 {
+    const auto mark = ProfileFolder() / L"estrela.txt";
+    std::error_code error;
+    if (std::filesystem::exists(mark, error)) return;
     static bool registered = false;
     if (!registered) {
         WNDCLASSW star{};
@@ -2280,6 +2151,10 @@ void ShowStarAsk(HWND owner)
     if (message.message == WM_QUIT) PostQuitMessage(static_cast<int>(message.wParam));
     if (starChoice == StarYesButton) {
         ShellExecuteW(owner, L"open", RepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    if (starChoice == StarYesButton || starChoice == IDOK) {
+        std::filesystem::create_directories(ProfileFolder(), error);
+        std::ofstream(mark, std::ios::binary) << "1\n";
     }
 }
 
@@ -2468,10 +2343,6 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 {
     switch (message) {
     case WM_CREATE: {
-        wchar_t desktop[MAX_PATH]{};
-        if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, SHGFP_TYPE_CURRENT, desktop))) {
-            CreateDesktopShortcut(desktop, LauncherFolder());
-        }
         // Tabs.
         const wchar_t* tabs[TabCount] = {L"JOGAR", L"CONFIGURAÇÕES", L"PERFIS"};
         for (int i = 0; i < TabCount; ++i) {
@@ -2513,21 +2384,12 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             DarkControl(list);
             SendMessageW(list, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 24);
             SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Padrão"));
-            auto savedValue = saved[setting.key];
-            // Rewrite removed ultrawide profiles before the engine reads the file.
-            if (savedValue == "uw1440") {
-                if (strcmp(setting.key, "RTCHE_FSR") == 0) savedValue = "nativo";
-                if (strcmp(setting.key, "RTCHE_NV_IMAGE") == 0) savedValue = "dlaa";
-            }
             int selected = 0;
             for (int option = 0; setting.options[option].label; ++option) {
                 SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(setting.options[option].label));
-                if (savedValue == setting.options[option].value) selected = option + 1;
+                if (saved[setting.key] == setting.options[option].value) selected = option + 1;
             }
             SendMessageW(list, CB_SETCURSEL, selected, 0);
-            if (savedValue != saved[setting.key]) {
-                SetPropW(list, L"Changed", reinterpret_cast<HANDLE>(1));
-            }
         }
         std::filesystem::path folder;
         try { folder = LoadGameFolder(); } catch (const std::exception&) {}
@@ -2568,7 +2430,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
             appVersion.assign(line.begin(), line.end());
         }
-        PostMessageW(window, AskStar, 0, 0);
+        if (HANDLE check = CreateThread(nullptr, 0, CheckForUpdate, window, 0, nullptr)) CloseHandle(check);
         if (HANDLE diagnosis = CreateThread(nullptr, 0, DiagnoseAtStart, window, 0, nullptr)) CloseHandle(diagnosis);
         return 0;
     }
@@ -2578,9 +2440,6 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     case AskStar:
         ShowStarAsk(window);
-        if (IsWindow(window)) {
-            if (HANDLE check = CreateThread(nullptr, 0, CheckForUpdate, window, 0, nullptr)) CloseHandle(check);
-        }
         return 0;
     case WM_LBUTTONUP:
         if (githubStars >= 0 && starsBox.Contains(static_cast<float>(GET_X_LPARAM(lParam)), static_cast<float>(GET_Y_LPARAM(lParam)))) {

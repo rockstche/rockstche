@@ -40,7 +40,6 @@ cc = "1"
 diagnostics = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
 aftermath = []
-nvidia-engine = []
 
 [lints]
 workspace = true

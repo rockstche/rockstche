@@ -16,6 +16,9 @@
 
 mod font;
 pub mod perf;
+mod screen;
+
+pub use screen::{Control, Dialog, Item, LIST_HEIGHT, Line, ROW_HEIGHT, SECTION_GAP, SECTION_HEIGHT, Screen, Tag};
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -101,9 +104,16 @@ const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
+/// What a place shows: a panel, or (the middle only) the full-screen menu.
+#[derive(Debug, Clone, PartialEq)]
+enum Content {
+    Panel(Panel),
+    Screen(Screen),
+}
+
 struct Slot {
     shown: AtomicBool,
-    panel: Mutex<Option<(u64, Panel)>>,
+    panel: Mutex<Option<(u64, Content)>>,
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
@@ -114,7 +124,7 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
-fn put(place: Place, panel: Panel) {
+fn put(place: Place, panel: Content) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
@@ -132,7 +142,13 @@ fn take_away(place: Place) {
 /// Shows `panel` in the middle from the next present on, in place of the
 /// one shown there.
 pub fn show(panel: Panel) {
-    put(Place::Middle, panel);
+    put(Place::Middle, Content::Panel(panel));
+}
+
+/// Shows the full-screen menu `screen` in the middle from the next present
+/// on, over the whole output.
+pub fn show_screen(screen: Screen) {
+    put(Place::Middle, Content::Screen(screen));
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -143,7 +159,7 @@ pub fn hide() {
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
 pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, panel);
+    put(Place::Corner, Content::Panel(panel));
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -154,7 +170,7 @@ pub(crate) fn hide_corner() {
 /// Shows `panel` in the middle of the top from the next present on, in
 /// place of the one shown there.
 pub(crate) fn show_at_top(panel: Panel) {
-    put(Place::Top, panel);
+    put(Place::Top, Content::Panel(panel));
 }
 
 /// Shows no panel at the top from the next present on.
@@ -529,17 +545,27 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
 /// was drawn with (`look_of` gives it, or none if the panel does not fit),
 /// unless it is the one numbered `drawn`. Drawn outside the place's lock,
 /// which [`show`] takes.
-fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look>) -> Option<(u64, Picture, Look)> {
-    let (number, panel) = {
+fn picture(
+    place: Place,
+    drawn: u64,
+    output: (u32, u32),
+    look_of: impl FnOnce(&Panel) -> Option<Look>,
+) -> Option<(u64, Picture, Option<Look>)> {
+    let (number, content) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
-        let (number, panel) = panel.as_ref()?;
+        let (number, content) = panel.as_ref()?;
         if *number == drawn {
             return None;
         }
-        (*number, panel.clone())
+        (*number, content.clone())
     };
-    let look = look_of(&panel)?;
-    Some((number, raster(&panel, look), look))
+    match content {
+        Content::Panel(panel) => {
+            let look = look_of(&panel)?;
+            Some((number, raster(&panel, look), Some(look)))
+        }
+        Content::Screen(screen) => Some((number, screen::raster(&screen, output.0, output.1), None)),
+    }
 }
 
 pub(crate) use copy::record;
@@ -645,7 +671,7 @@ mod copy {
                 (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
             }
         };
-        if let Some((number, picture, look)) = picture(place, d.number, look_of) {
+        if let Some((number, picture, look)) = picture(place, d.number, (width, height), look_of) {
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -664,7 +690,10 @@ mod copy {
             unsafe { encode(&picture, texel, data, pitch as usize) };
             d.buffer = Some((resource, footprint));
             d.number = number;
-            d.inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
+            d.inset = match look {
+                Some(look) if place != Place::Middle => look.px(CORNER_INSET),
+                _ => 0,
+            };
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;

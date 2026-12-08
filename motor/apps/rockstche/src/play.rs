@@ -9,7 +9,8 @@
 //! environment wins.
 //!
 //! Kept from the ROCKSTCHE engine: the picture fills a wider screen (the
-//! stretch), every logical core works, textures are never made coarser, the
+//! stretch), every logical core works, textures are never made coarser (but
+//! on a card under 11 GB, which streams less by "Memória da placa"), the
 //! menus in Portuguese, the log beside the profile's other logs.
 
 use std::path::{Path, PathBuf};
@@ -56,9 +57,11 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
         Some("equilibrio") => ("2560x1440", "fsr", "0.58"),
         Some("desempenho") => ("2560x1440", "fsr", "0.5"),
         Some("1080nativo") => ("1920x1080", "off", ""),
-        Some("uw1440") => ("3440x1440", "fsr", "1.0"),
         Some("720p1080") => ("1920x1080", "fsr", "0.667"),
         // A 4K output, the scene at 2560x1440.
+        // An ultrawide 3440x1440 output (the title widened, Hor+), the scene at it or at two thirds.
+        Some("uw1440") => ("3440x1440", "fsr", "1.0"),
+        Some("uw1440qualidade") => ("3440x1440", "fsr", "0.667"),
         Some("4kqualidade") => ("3840x2160", "fsr", "0.667"),
         // A 4K output, the scene at 1920x1080 (as the game itself runs as a Series X).
         Some("4kdesempenho") => ("3840x2160", "fsr", "0.5"),
@@ -149,6 +152,20 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
             unsafe { std::env::set_var(k, v) };
         }
     }
+    // What F10 changed of the launcher's choices (`rockstche_hle::settings`
+    // menu, `keep_for_launcher`): `RTCHE_JOGO_<variable>=<value>` in the
+    // profile, over the launcher's value; empty: the game's own settings.
+    for (k, v) in text.lines().filter_map(|l| l.trim().strip_prefix("RTCHE_JOGO_")?.split_once('=')) {
+        let (k, v) = (k.trim(), v.trim());
+        if k.starts_with("ROCKSTCHE_") {
+            // SAFETY: nothing else runs yet.
+            unsafe {
+                if v.is_empty() { std::env::remove_var(k) } else { std::env::set_var(k, v) }
+            }
+        }
+    }
+    // SAFETY: nothing else runs yet.
+    unsafe { std::env::set_var("RTCHE_PROFILE_FILE", home.join(PROFILE)) };
     for (k, v) in folders {
         if std::env::var_os(k).is_none_or(|v| v.is_empty()) {
             // SAFETY: nothing else runs yet.
@@ -181,12 +198,32 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
     }
     let _ = std::env::set_current_dir(&exe_dir);
 
+    // The launcher's "Memória da placa": for a card with less memory than the
+    // console's, the title runs as a Series S and streams less (the engine's
+    // table by card memory, docs/setup-and-quickstart.md). By default by the
+    // card's memory the launcher read (RTCHE_VRAM_MB): under 7 GB the 6 GB
+    // budget, under 11 GB the 8 GB one, the rest as it is.
+    let vram: u64 = std::env::var("RTCHE_VRAM_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    let memory = match get("RTCHE_MEMORIA").as_deref() {
+        Some("normal") => None,
+        Some("8gb") => Some("2500"),
+        Some("6gb") => Some("1500"),
+        _ if vram > 0 && vram < 7 * 1024 => Some("1500"),
+        _ if vram > 0 && vram < 11 * 1024 => Some("2500"),
+        _ => None,
+    };
+
     let me = args.first().cloned().unwrap_or_else(|| "rockstche".to_owned());
     Ok(if preload_only {
         // Every pipeline of earlier runs made, with no game running.
         vec![me, "preload".to_owned()]
     } else {
-        vec![me, "run".to_owned(), game.to_string_lossy().into_owned(), "--execute".to_owned(), "--".to_owned(), "-skipToIIS".to_owned()]
+        let mut run = vec![me, "run".to_owned(), game.to_string_lossy().into_owned(), "--execute".to_owned()];
+        if let Some(budget) = memory {
+            run.extend(["--console", "series-s", "--stream-budget", budget].map(str::to_owned));
+        }
+        run.extend(["--", "-skipToIIS"].map(str::to_owned));
+        run
     })
 }
 

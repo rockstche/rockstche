@@ -125,6 +125,7 @@ impl Pending {
             done.notify_all();
             return;
         }
+        super::blobs::pipeline_key(&self.key);
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -1224,7 +1225,8 @@ fn next() -> Arc<Pending> {
 /// 83,579 listed pipelines anew in 253 s.
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let env_val = std::env::var("ROCKSTCHE_PRELOAD_THREADS")
+    let env_val = std::env::var("ROCKSTCHE_PIPELINE_WORKERS")
+        .or_else(|_| std::env::var("ROCKSTCHE_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("ROCKSTCHE_PRELOAD_CPU"))
         .ok();
     let workers = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {

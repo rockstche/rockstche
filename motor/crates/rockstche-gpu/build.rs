@@ -14,4 +14,8 @@ fn main() {
         .file("d3d12ma/shim.cpp")
         .warnings(false)
         .compile("rockstche_d3d12ma");
+    cc::Build::new()
+        .file("d3d12ma/seh_guard.c")
+        .warnings(false)
+        .compile("rockstche_seh_guard");
 }

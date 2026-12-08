@@ -424,6 +424,69 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     }
 }
 
+/// The least free physical RAM, in MiB, for making new host copies
+/// (`ROCKSTCHE_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
+/// Ported from Kelvaroq's 0091 host RAM floor: a run there died
+/// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
+/// 147 MB of RAM resident — commit charge is not the resource that ran
+/// out.
+fn host_ram_floor_mb() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| host_ram_floor_from(std::env::var("ROCKSTCHE_HOST_RAM_FLOOR_MB").ok().as_deref()))
+}
+
+/// `ROCKSTCHE_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
+/// (default 768, junk reads as the default).
+fn host_ram_floor_from(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(768)
+        .min(1 << 26)
+}
+
+/// Whether new host copies may be made with `avail` bytes of free
+/// physical RAM: always when the floor is off or RAM could not be asked
+/// (an unanswerable host counts as room, as in Kelvaroq's gate).
+fn host_ram_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
+    floor_mb == 0 || avail.map_or(true, |a| (a >> 20) >= floor_mb)
+}
+
+/// Whether a new host copy may be made now: [`host_ram_ok_for`] at the
+/// run's floor and the RAM available at this moment. Consulted only
+/// where a copy is *optional* (a card-side shadow copy): paths that
+/// return host memory (uploads) are never gated on it.
+pub(crate) fn host_ram_ok() -> bool {
+    host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
+}
+
+#[cfg(test)]
+mod host_ram_floor_tests {
+    use super::*;
+
+    #[test]
+    fn the_ram_floor_is_a_megabyte_count_with_a_sane_default() {
+        assert_eq!(host_ram_floor_from(None), 768);
+        assert_eq!(host_ram_floor_from(Some("512")), 512);
+        assert_eq!(host_ram_floor_from(Some(" 0 ")), 0);
+        assert_eq!(host_ram_floor_from(Some("soon")), 768);
+    }
+
+    #[test]
+    fn the_measured_death_state_is_not_room() {
+        // 147 MiB resident free with a 768 MiB floor: no new host copies.
+        assert!(!host_ram_ok_for(Some(147 << 20), 768));
+        assert!(host_ram_ok_for(Some(768 << 20), 768));
+        assert!(!host_ram_ok_for(Some((768 << 20) - (1 << 20)), 768));
+    }
+
+    #[test]
+    fn unknown_ram_and_a_zero_floor_count_as_room() {
+        assert!(host_ram_ok_for(None, 768));
+        assert!(host_ram_ok_for(Some(0), 0));
+        assert!(host_ram_ok_for(None, 0));
+    }
+}
+
 /// How many references are held on a host object (its COM count): ours
 /// all, since the host's views and commands hold none. A buffer or texture
 /// with one is held by its owner alone: no descriptor slot keeps it
@@ -1446,14 +1509,9 @@ fn create() -> windows::core::Result<Host> {
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
-        #[cfg(feature = "nvidia-engine")]
-        let device = create_nvidia_device()?;
-        #[cfg(not(feature = "nvidia-engine"))]
-        let device = {
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-            device.ok_or_else(windows::core::Error::empty)?
-        };
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        let device = device.ok_or_else(windows::core::Error::empty)?;
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
@@ -1574,38 +1632,6 @@ fn create() -> windows::core::Result<Host> {
 /// barriers (`crate::barriers`), and a title texture's host texture is
 /// made in the layout the title names, which `ID3D12Device10` takes. The
 /// error names the missing one; a device without it is no host device.
-#[cfg(feature = "nvidia-engine")]
-fn create_nvidia_device() -> windows::core::Result<ID3D12Device> {
-    // Adapted from the upstream high-performance adapter selection. This
-    // build requires a physical NVIDIA adapter, even on hybrid systems.
-    let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }?;
-    for index in 0.. {
-        let adapter = match unsafe {
-            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-        } {
-            Ok(adapter) => adapter,
-            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
-            Err(error) => return Err(error),
-        };
-        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
-        if desc.VendorId != 0x10de || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-            continue;
-        }
-        let mut device: Option<ID3D12Device> = None;
-        if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_ok()
-            && let Some(device) = device
-            && enhanced_barriers(&device).is_ok()
-        {
-            let name = String::from_utf16_lossy(&desc.Description);
-            tracing::info!(adapter = name.trim_end_matches('\0'), vram_mb = desc.DedicatedVideoMemory >> 20,
-                "ROCKSTCHE NVIDIA: selected hardware adapter");
-            return Ok(device);
-        }
-    }
-    tracing::error!("ROCKSTCHE NVIDIA: no compatible NVIDIA adapter with enhanced barriers");
-    Err(windows::core::Error::from_hresult(DXGI_ERROR_UNSUPPORTED))
-}
-
 fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
     // SAFETY: writes `options` of the given size.
@@ -7365,7 +7391,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = rockstche_tracy::zone!("wait: the card (a level read back)");
-                WaitForSingleObject(event, INFINITE);
+                wait_card(event, "a level read back");
                 Ok(())
             })()
         };
@@ -7521,7 +7547,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = rockstche_tracy::zone!("wait: the card (card copies fetched)");
-                WaitForSingleObject(event, INFINITE);
+                wait_card(event, "the relay's fetch of card copies");
                 drop(waiting);
                 Ok(after)
             })()
@@ -8192,6 +8218,13 @@ impl Host {
             self.sends_made.store(true, Ordering::Relaxed);
         }
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
+    }
+
+    /// The graphics queue goes behind every copy sent to the copy queue so far, before tile
+    /// mappings of the pieces' buffers, which the copy queue writes (`crate::sparse::send`,
+    /// under the submission lock).
+    pub(crate) fn tiles_behind_copies(&self) {
+        self.behind_copies(crate::queues::GRAPHICS);
     }
 
     /// A send mapped chunks of the pieces' buffers on the graphics queue
@@ -8880,6 +8913,11 @@ impl Host {
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown);
+        // Where the card's compare list goes: it is sent in an ExecuteCommandLists call of its
+        // own (below). Promoted to COPY_DEST by an earlier list of the same call, a buffer it
+        // reads as a root SRV is in an invalid state (debug layer id 538), which removes the
+        // device on RDNA 2 right after entering the world (MrEikka/jaxe v2026.12.06.14, GPL-3.0).
+        let check_at = card.as_ref().and_then(|c| c.check.as_ref()).map(|_| lists.len());
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -8907,6 +8945,14 @@ impl Host {
                     self.behind_fetch();
                     order
                 });
+                // The compare list in a call of its own (see `check_at`).
+                if let Some(at) = check_at
+                    && at > 0
+                    && !ends.contains(&at)
+                {
+                    ends.push(at);
+                    ends.sort_unstable();
+                }
                 // A group that would end with the submission's last list
                 // is the submission itself.
                 ends.retain(|&end| end < lists.len());
@@ -8975,11 +9021,22 @@ impl Host {
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
                 .map(|(&a, &b)| &lists[a..b])
                 .collect()
+        } else if let Some(at) = check_at
+            && at > 0
+        {
+            vec![&lists[..at], &lists[at..]]
         } else {
             vec![&lists[..]]
         };
+        // The compare list in a call of its own (see `check_at`).
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups: Vec<&[Option<ID3D12CommandList>]> = if let Some(at) = check_at
+            && at > 0
+        {
+            vec![&lists[..at], &lists[at..]]
+        } else {
+            vec![&lists[..]]
+        };
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
@@ -11541,9 +11598,40 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        // Sasha's stall probe: the same wait, in 1 s slices. After 10 s it
+        // says where the card stands (once); a removed device ends the run.
+        let started = std::time::Instant::now();
+        let mut said = false;
+        loop {
+            // SAFETY: an event of ours.
+            if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+                if said {
+                    tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
+                }
+                return;
+            }
+            let Some(host) = host() else {
+                continue;
+            };
+            if !said && started.elapsed() >= std::time::Duration::from_secs(10) {
+                said = true;
+                // SAFETY: plain queries.
+                let done = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+                let sent = [host.signalled[0].load(Ordering::Acquire), host.signalled[1].load(Ordering::Acquire)];
+                tracing::warn!(
+                    what,
+                    graphics_done = done[0],
+                    compute_done = done[1],
+                    graphics_signalled = sent[0],
+                    compute_signalled = sent[1],
+                    "card wait: not ended after 10 s"
+                );
+            }
+            // SAFETY: a plain query.
+            if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+                fail(format_args!("host GPU device removed while {what} waited for the card"));
+            }
+        }
     }
 }
 
@@ -12422,22 +12510,11 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let largest = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
-        // The title can retain a legacy 4K UI plane at lower output sizes.
-        // Compose it into the requested output rather than letting it size the swap chain.
-        static OUTPUT: OnceLock<Option<(u32, u32)>> = OnceLock::new();
-        let requested = *OUTPUT.get_or_init(|| match std::env::var("ROCKSTCHE_RESOLUTION").as_deref() {
-            Ok("1920x1080") => Some((1920, 1080)),
-            Ok("2560x1440") => Some((2560, 1440)),
-            Ok("3440x1440") => Some((3440, 1440)),
-            Ok("3840x2160") => Some((3840, 2160)),
-            _ => None,
-        });
-        let (width, height) = requested.unwrap_or(largest);
+        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)
-            && !crate::planes::exposure_active()
+            && !crate::planes::adjust_active()
             && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -12896,6 +12973,16 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// The host adapter's dedicated video memory in bytes (its physical
+    /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
+    /// budget this does not move with other processes or `--card-budget`.
+    pub(crate) fn adapter_memory(&self) -> u64 {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).

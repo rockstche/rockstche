@@ -1,16 +1,20 @@
 //! The settings menu over the game: toggled with F10, driven by a pad's
-//! d-pad or left stick, A and B and the shoulders, or by the keyboard's
-//! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
-//! gives the buttons held at each of its polls). While it is open, and
-//! until everything is let go after it closes, the title is given no pad
-//! or keyboard input. Drawn by `rockstche_gpu::overlay`.
+//! d-pad or left stick, A, B, X and the shoulders, or by the keyboard's
+//! arrows, Enter, Escape, R, Tab and the page keys
+//! (`crate::modules::gameinput` gives the buttons held at each of its
+//! polls). While it is open, and until everything is let go after it
+//! closes, the title is given no pad or keyboard input. Drawn by
+//! `rockstche_gpu::overlay` as a page over the whole output, laid out like
+//! the title's own settings screen: tabs, a list of options under section
+//! headings, the selected option's description; left and right change the
+//! selected option at once, X (R) puts every option back to its default.
 
 use std::time::{Duration, Instant};
 
 use rockstche_game::settings::{Page, Target, When};
-use rockstche_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use rockstche_gpu::overlay::{self, Control, Dialog, Item, Line, Screen, Tag};
 
-use super::{Pick, QUEUED, State, file, save, state};
+use super::{Opt, Pick, QUEUED, State, file, save, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -24,59 +28,192 @@ pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
 /// Not the menu's: F7 switches the `first_person` option, menu open or not.
 pub const FIRST_PERSON: u32 = 0x200;
+/// Every option back to its default (asked first).
+pub const RESTORE: u32 = 0x400;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
-const REPEAT_EVERY: Duration = Duration::from_millis(90);
+const REPEAT_EVERY: Duration = Duration::from_millis(120);
 
-const COLUMNS: u16 = 76;
-/// Options shown at once; the list scrolls past them.
-const VISIBLE: usize = 14;
-const LABEL_AT: u16 = 2;
-const VALUE_AT: u16 = 34;
-const WHEN_AT: u16 = 60;
-/// Rows of the selected option's description.
-const ABOUT_ROWS: usize = 2;
-/// Rows of when its change takes effect.
-const EFFECT_ROWS: usize = 2;
+/// The tabs: a name, and its sections (a heading and the options' keys).
+/// An option of the picture page no tab names goes to the last tab's
+/// "others", the untested page's options to the last tab.
+struct Tab {
+    name: &'static str,
+    sections: &'static [(&'static str, &'static [&'static str])],
+}
+
+const TABS: [Tab; 5] = [
+    Tab {
+        name: "IMAGEM",
+        sections: &[
+            ("RESOLUÇÃO E UPSCALER", &["resolution", "upscaler", "upscaler_mode", "upscaler_sharpening", "scaling_mode"]),
+            ("QUALIDADE", &["texture_detail", "taa"]),
+            ("MOVIMENTO", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+        ],
+    },
+    Tab {
+        name: "DESEMPENHO",
+        sections: &[
+            ("QUADROS", &["frame_rate", "frame_generation", "frame_generator", "sync_interval"]),
+            ("LATÊNCIA E MEMÓRIA", &["reflex", "nvapi_cvv"]),
+        ],
+    },
+    Tab {
+        name: "TELA",
+        sections: &[("BRILHO", &["exposure", "gamma"]), ("CÂMERA E IDIOMA", &["first_person", "language"])],
+    },
+    Tab {
+        name: "MELHORIAS",
+        sections: &[(
+            "FILTROS DA IMAGEM (LEVES, MENOS DE 1 MS)",
+            &["filter_clarity", "filter_vibrance", "filter_contrast", "filter_deband"],
+        )],
+    },
+    Tab { name: "AVANÇADO", sections: &[] },
+];
+
+const UNTESTED: &str = "NÃO TESTADAS (O EFEITO PODE VARIAR)";
+const OTHERS: &str = "OUTRAS";
 
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
-    page: usize,
-    /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 2],
-    top: [usize; 2],
-    /// While a value is being chosen: its index in the option's picks
-    /// (0 the default).
-    edit: Option<usize>,
+    tab: usize,
+    /// Per tab: the option the cursor is on (among the tab's options) and
+    /// the first row shown (among its rows).
+    cursor: [usize; 5],
+    top: [usize; 5],
     /// What was held at the last poll.
     held: u32,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
     /// Closed, and the title gets nothing until all is let go.
     swallow: bool,
-    /// A line for the next panel (a refused change).
+    /// A line for the next page (a done restore).
     note: Option<String>,
+    /// The restore's question is shown.
+    confirm: bool,
 }
 
-const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+/// A row of a tab: a heading, or an option by index into the state's.
+#[derive(Clone)]
+enum Entry {
+    Section(&'static str),
+    Opt(usize),
+}
 
-/// The options of page `page`, by index into the state's.
-fn on_page(s: &State, page: usize) -> Vec<usize> {
-    (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page])
+fn find(s: &State, key: &str) -> Option<usize> {
+    s.opts.iter().position(|o| o.def.key == key)
+}
+
+/// The rows of tab `tab`.
+fn entries(s: &State, tab: usize) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for (heading, keys) in TABS[tab].sections {
+        let opts: Vec<usize> = keys.iter().filter_map(|k| find(s, k)).collect();
+        if !opts.is_empty() {
+            out.push(Entry::Section(heading));
+            out.extend(opts.into_iter().map(Entry::Opt));
+        }
+    }
+    if tab == TABS.len() - 1 {
+        let named = |key: &str| TABS.iter().any(|t| t.sections.iter().any(|(_, keys)| keys.contains(&key)));
+        let others: Vec<usize> =
+            (0..s.opts.len()).filter(|&i| s.opts[i].def.page == Page::Picture && !named(s.opts[i].def.key)).collect();
+        if !others.is_empty() {
+            out.push(Entry::Section(OTHERS));
+            out.extend(others.into_iter().map(Entry::Opt));
+        }
+        let untested: Vec<usize> = (0..s.opts.len()).filter(|&i| s.opts[i].def.page == Page::Untested).collect();
+        if !untested.is_empty() {
+            out.push(Entry::Section(UNTESTED));
+            out.extend(untested.into_iter().map(Entry::Opt));
+        }
+    }
+    out
+}
+
+/// The options of a tab's rows, and where each stands among the rows.
+fn options(rows: &[Entry]) -> Vec<(usize, usize)> {
+    rows.iter()
+        .enumerate()
+        .filter_map(|(at, e)| match e {
+            Entry::Opt(o) => Some((at, *o)),
+            Entry::Section(_) => None,
+        })
         .collect()
 }
 
-/// Where `pick` stands in an option's picks: the default first.
+/// Whether rows `from..=to` fit the list.
+fn fits(rows: &[Entry], from: usize, to: usize) -> bool {
+    let mut h = 0;
+    for (n, e) in rows[from..=to].iter().enumerate() {
+        h += match e {
+            Entry::Section(_) if n > 0 => overlay::SECTION_GAP + overlay::SECTION_HEIGHT,
+            Entry::Section(_) => overlay::SECTION_HEIGHT,
+            Entry::Opt(_) => overlay::ROW_HEIGHT,
+        };
+    }
+    h <= overlay::LIST_HEIGHT
+}
+
+/// Where `pick` stands in an option's values: the default first.
 fn index(pick: Pick) -> usize {
     pick.map_or(0, |i| i + 1)
 }
 
 fn pick(index: usize) -> Pick {
     index.checked_sub(1)
+}
+
+/// The value an option stands at, as an index into its values (the
+/// default first); `None` for a launcher's value that is none of them.
+fn current(opt: &Opt) -> Option<usize> {
+    match &opt.env {
+        Some((_, v)) => opt.def.choices.iter().position(|c| (c.value - *v).abs() < 1e-4).map(|i| i + 1),
+        None => Some(index(opt.wanted)),
+    }
+}
+
+/// An option of two values, off and on.
+fn is_switch(opt: &Opt) -> bool {
+    let c = opt.def.choices;
+    c.len() == 2 && c[0].text == "off" && c[1].text == "on"
+}
+
+/// Whether a switch is on as things stand.
+fn switch_on(opt: &Opt) -> bool {
+    match (&opt.env, opt.wanted) {
+        (Some((_, v)), _) => *v >= 0.5,
+        (None, Some(i)) => opt.def.choices[i].value >= 0.5,
+        (None, None) => opt.title.map(|v| v >= 0.5).unwrap_or_else(|| opt.def.target.layer_default() == Some("on")),
+    }
+}
+
+/// An option of five numbers or more: drawn as a bar.
+fn is_scale(opt: &Opt) -> bool {
+    opt.def.choices.len() >= 5 && opt.def.choices.iter().all(|c| c.text.parse::<f64>().is_ok())
+}
+
+/// How far along a scale's bar stands, 0 to 1.
+fn scale_at(opt: &Opt) -> f32 {
+    let n = opt.def.choices.len();
+    let at = match current(opt).and_then(pick) {
+        Some(i) => Some(i),
+        None => {
+            let v = opt.title.or_else(|| opt.def.target.layer_default().and_then(|t| t.parse().ok()));
+            v.map(|v| {
+                (0..n)
+                    .min_by(|&a, &b| {
+                        (opt.def.choices[a].value - v).abs().total_cmp(&(opt.def.choices[b].value - v).abs())
+                    })
+                    .unwrap_or(0)
+            })
+        }
+    };
+    at.map_or(0.0, |i| i as f32 / (n - 1).max(1) as f32)
 }
 
 /// Whether the menu is shown (the map's mouse stays out of the way while it is).
@@ -109,6 +246,8 @@ pub fn input(held: u32, anything: bool) -> bool {
         } else {
             s.menu.open = true;
             s.menu.swallow = false;
+            s.menu.confirm = false;
+            s.menu.note = None;
             show(s);
         }
         return true;
@@ -145,69 +284,123 @@ pub fn input(held: u32, anything: bool) -> bool {
 
 fn close(s: &mut State) {
     s.menu.open = false;
-    s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
+    s.menu.confirm = false;
     s.menu.swallow = true;
     overlay::hide();
 }
 
 fn act_on(s: &mut State, act: u32) {
-    let page = s.menu.page;
-    let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let Some(&o) = list.get(at) else { return };
-    s.menu.note = None;
-    if let Some(e) = s.menu.edit {
-        let n = s.opts[o].def.choices.len() + 1;
-        if act & (UP | LEFT) != 0 {
-            s.menu.edit = Some((e + n - 1) % n);
-        } else if act & (DOWN | RIGHT) != 0 {
-            s.menu.edit = Some((e + 1) % n);
-        } else if act & CONFIRM != 0 {
-            s.menu.edit = None;
-            change(s, o, pick(e));
-        } else if act & BACK != 0 {
-            s.menu.edit = None;
+    if s.menu.confirm {
+        if act & CONFIRM != 0 {
+            s.menu.confirm = false;
+            restore_all(s);
+        } else if act & (BACK | RESTORE) != 0 {
+            s.menu.confirm = false;
         }
         return;
     }
-    if act & UP != 0 {
-        s.menu.cursor[page] = (at + list.len() - 1) % list.len();
-    } else if act & DOWN != 0 {
-        s.menu.cursor[page] = (at + 1) % list.len();
-    } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
-    } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGES.len();
-    } else if act & CONFIRM != 0 {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-            Some(var) => {
-                s.menu.note = Some(rockstche_core::i18n::format("menu.note.fixed_by_env", &[&var]));
-            }
-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
-        }
-    } else if act & BACK != 0 {
+    let tab = s.menu.tab;
+    let rows = entries(s, tab);
+    let opts = options(&rows);
+    if act & (PREV_PAGE | NEXT_PAGE) != 0 {
+        s.menu.tab = if act & PREV_PAGE != 0 { (tab + TABS.len() - 1) % TABS.len() } else { (tab + 1) % TABS.len() };
+        s.menu.note = None;
+        return;
+    }
+    if act & BACK != 0 {
         close(s);
         return;
     }
-    // The cursor's row stays in view.
-    let page = s.menu.page;
-    let at = s.menu.cursor[page];
-    let top = &mut s.menu.top[page];
-    if at < *top {
-        *top = at;
-    } else if at >= *top + VISIBLE {
-        *top = at + 1 - VISIBLE;
+    if act & RESTORE != 0 {
+        s.menu.confirm = true;
+        return;
     }
+    if opts.is_empty() {
+        return;
+    }
+    let at = s.menu.cursor[tab].min(opts.len() - 1);
+    let o = opts[at].1;
+    if act & UP != 0 {
+        s.menu.cursor[tab] = (at + opts.len() - 1) % opts.len();
+        s.menu.note = None;
+    } else if act & DOWN != 0 {
+        s.menu.cursor[tab] = (at + 1) % opts.len();
+        s.menu.note = None;
+    } else if act & (LEFT | RIGHT | CONFIRM) != 0 {
+        let opt = &s.opts[o];
+        if is_switch(opt) {
+            let on = switch_on(opt);
+            // Left is off, right is on, A switches.
+            let to = if act & LEFT != 0 { false } else if act & RIGHT != 0 { true } else { !on };
+            if to != on || opt.env.is_some() || opt.wanted.is_none() {
+                change(s, o, Some(usize::from(to)));
+            }
+        } else {
+            let n = opt.def.choices.len() + 1;
+            let to = match (current(opt), act & LEFT != 0, act & RIGHT != 0) {
+                (Some(i), true, _) => i.checked_sub(1),
+                (Some(i), _, true) => (i + 1 < n).then_some(i + 1),
+                // A steps on, round to the default after the last.
+                (Some(i), _, _) => Some((i + 1) % n),
+                (None, true, _) => Some(0),
+                (None, _, _) => Some(1),
+            };
+            if let Some(to) = to {
+                change(s, o, pick(to));
+            }
+        }
+        s.menu.note = None;
+    }
+    // The cursor's row stays in view, with its heading if that is just
+    // above it.
+    let at = opts[s.menu.cursor[tab].min(opts.len() - 1)].0;
+    let top = &mut s.menu.top[tab];
+    if at < *top || (at > 0 && at - 1 < *top && matches!(rows[at - 1], Entry::Section(_))) {
+        *top = if at > 0 && matches!(rows[at - 1], Entry::Section(_)) { at - 1 } else { at };
+    }
+    while *top < at && !fits(&rows, *top, at) {
+        *top += 1;
+    }
+}
+
+/// Every option back to its default: those the launcher set and the menu
+/// left alone stay as the launcher has them; the menu's changes to the
+/// launcher's options are dropped from its profile, so that the
+/// launcher's own come back at the next start.
+fn restore_all(s: &mut State) {
+    let mut n = 0;
+    for o in 0..s.opts.len() {
+        if s.opts[o].env.is_none() && s.opts[o].wanted.is_some() {
+            change(s, o, None);
+            n += 1;
+        }
+    }
+    forget_for_launcher();
+    println!("settings       menu: {n} options put back to their defaults");
+    s.menu.note = Some(
+        "Pronto: tudo voltou ao padrão. O que foi escolhido no launcher volta a valer na próxima abertura.".to_owned(),
+    );
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
-    if opt.wanted == to {
+    if opt.wanted == to && opt.env.is_none() {
         return;
+    }
+    // Set by the launcher: from now on the menu's value, here and at the
+    // next start (the launcher's profile keeps it, `keep_for_launcher`).
+    opt.env = None;
+    if let Some(var) = opt.def.env {
+        let def = opt.def;
+        let text = to.map(|i| match def.target {
+            Target::UpscalerScale => format!("{}", def.choices[i].value),
+            _ => def.choices[i].text.to_owned(),
+        });
+        keep_for_launcher(var, text.as_deref());
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
@@ -232,86 +425,7 @@ fn change(s: &mut State, o: usize, to: Pick) {
         }
         When::Start(why) => format!("at the next start ({why})"),
     };
-    println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        opt.text(to)
-    );
-}
-
-/// Words / characters of `text` in lines of at most `width` display columns.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    let mut col = 0usize;
-    let mut is_first_word = true;
-    for word in text.split_whitespace() {
-        let word_w = rockstche_core::i18n::display_width(word);
-        let need_space = usize::from(!is_first_word && col > 0);
-        if col > 0 && col + need_space + word_w <= width {
-            let line = lines.last_mut().expect("one line at least");
-            if need_space > 0 {
-                line.push(' ');
-                col += 1;
-            }
-            line.push_str(word);
-            col += word_w;
-        } else if word_w <= width {
-            if col > 0 {
-                lines.push(String::new());
-            }
-            let line = lines.last_mut().expect("one line at least");
-            line.push_str(word);
-            col = word_w;
-        } else {
-            // Long CJK run or unspaced token: break on char boundaries by display width.
-            if col > 0 && need_space > 0 {
-                let first_cw = word.chars().next().map_or(1, rockstche_core::i18n::char_width);
-                if col + 1 + first_cw <= width {
-                    lines.last_mut().expect("one line at least").push(' ');
-                    col += 1;
-                } else {
-                    lines.push(String::new());
-                    col = 0;
-                }
-            }
-            for ch in word.chars() {
-                let cw = rockstche_core::i18n::char_width(ch);
-                if col > 0 && col + cw > width {
-                    lines.push(String::new());
-                    col = 0;
-                }
-                lines.last_mut().expect("one line at least").push(ch);
-                col += cw;
-            }
-        }
-        is_first_word = false;
-    }
-    lines
-}
-
-fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
-    Span {
-        column,
-        text: text.into(),
-        tone,
-    }
-}
-
-fn row(band: Band, spans: Vec<Span>) -> Row {
-    Row { band, spans }
-}
-
-fn rule() -> Row {
-    row(Band::Rule, Vec::new())
-}
-
-fn when_text(when: When) -> (&'static str, Tone) {
-    match when {
-        When::Now => (rockstche_core::i18n::text("menu.when.now"), Tone::Now),
-        When::Reset => (rockstche_core::i18n::text("menu.when.reset"), Tone::Now),
-        When::Start(_) => (rockstche_core::i18n::text("menu.when.start"), Tone::Later),
-    }
+    println!("settings       menu: {} {} -> {}, {when}; {saved}", def.key, was, opt.text(to));
 }
 
 fn setting_label(def: &rockstche_game::settings::Setting) -> &str {
@@ -324,149 +438,147 @@ fn setting_about(def: &rockstche_game::settings::Setting) -> &str {
     rockstche_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
-/// The panel for the menu as it stands, shown from the next present.
-fn show(s: &State) {
-    let page = s.menu.page;
-    let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let top = s.menu.top[page];
-    let mut rows = Vec::new();
-    let mut title = vec![
-        span(1, "ROCKSTCHE", Tone::Rgb([236, 72, 52])),
-        span(11, rockstche_core::i18n::text("menu.title").to_uppercase(), Tone::Heading),
-    ];
-    let page_names = [
-        rockstche_core::i18n::text("menu.page.picture"),
-        rockstche_core::i18n::text("menu.page.untested"),
-    ];
-    let tabs_width: u16 = page_names
-        .iter()
-        .map(|name| rockstche_core::i18n::display_width(name) as u16 + 4)
-        .sum();
-    let mut column = (COLUMNS - 2).saturating_sub(tabs_width);
-    for (i, name) in page_names.iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
-        let text = if i == page {
-            format!("> {}", name.to_uppercase())
-        } else {
-            format!("  {}", name.to_uppercase())
-        };
-        let width = rockstche_core::i18n::display_width(&text) as u16 + 2;
-        title.push(span(column, text, tone));
-        column += width;
+/// At most `n` characters of `text`.
+fn short(text: String, n: usize) -> String {
+    if text.chars().count() <= n {
+        return text;
     }
-    rows.push(row(Band::Title, title));
-    let about_page = match PAGES[page] {
-        Page::Picture => rockstche_core::i18n::text("menu.page_about.picture"),
-        Page::Untested => rockstche_core::i18n::text("menu.page_about.untested"),
+    let mut cut: String = text.chars().take(n - 3).collect();
+    cut.push_str("...");
+    cut
+}
+
+/// An option's row.
+fn line(s: &State, o: usize, selected: bool) -> Line {
+    let opt = &s.opts[o];
+    let n = opt.def.choices.len() + 1;
+    let cur = current(opt);
+    let value = match (&opt.env, cur) {
+        (Some(_), Some(i)) => opt.display_text(pick(i)),
+        (Some((text, _)), None) => text.clone(),
+        (None, _) => opt.display_text(opt.wanted),
     };
-    rows.push(row(
-        Band::Plain,
-        vec![
-            span(1, about_page, Tone::Dim),
-            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
-        ],
-    ));
-    rows.push(rule());
-    for slot in 0..VISIBLE {
-        let Some(&o) = list.get(top + slot) else {
-            rows.push(row(Band::Plain, Vec::new()));
-            continue;
-        };
-        let opt = &s.opts[o];
-        let selected = top + slot == at;
-        let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
-        if selected {
-            spans.insert(0, span(0, ">", Tone::Value));
-        }
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                spans.push(span(WHEN_AT, rockstche_core::i18n::text("menu.when.env"), Tone::Fixed));
-            }
-            (None, Some(e)) => {
-                spans.push(span(
-                    VALUE_AT,
-                    format!("< {} >", opt.display_text(pick(e))),
-                    Tone::Value,
-                ));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
-            }
-            (None, None) => {
-                spans.push(span(VALUE_AT, opt.display_text(opt.wanted), Tone::Value));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
-            }
-        }
-        rows.push(row(
-            if selected {
-                Band::Selected
-            } else {
-                Band::Plain
-            },
-            spans,
-        ));
-    }
-    rows.push(rule());
-    let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(setting_about(o.def), (COLUMNS - 2) as usize));
-    about.resize(ABOUT_ROWS, String::new());
-    for line in about.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
-    }
-    let (effect, effect_tone, state_line) = match selected {
-        Some(o) => match (&o.env, o.def.env) {
-            (Some((text, _)), Some(var)) => (
-                rockstche_core::i18n::format("menu.effect.env", &[&var, text]),
-                Tone::Fixed,
-                String::new(),
-            ),
-            _ => {
-                let when = o.when(s.live);
-                let tone = if matches!(when, When::Now | When::Reset) {
-                    Tone::Now
-                } else {
-                    Tone::Later
-                };
-                let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
-                    rockstche_core::i18n::format("menu.status.this_run", &[&o.display_text(o.running)])
-                } else {
-                    super::ours_status(o.def.target)
-                };
-                (file::when_localized(when), tone, running)
-            }
-        },
-        None => (String::new(), Tone::Dim, String::new()),
-    };
-    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
-    effect.resize(EFFECT_ROWS, String::new());
-    for line in effect.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
-    }
-    let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
-    if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
-        let last = rows.len() - 1;
-        rows[last] = row(
-            Band::Plain,
-            vec![span(
-                1,
-                rockstche_core::i18n::text("menu.status.no_hooks"),
-                Tone::Fixed,
-            )],
-        );
-    }
-    rows.push(rule());
-    let hints = if s.menu.edit.is_some() {
-        rockstche_core::i18n::text("menu.hints.edit")
+    let (control, value, step) = if is_switch(opt) {
+        let on = switch_on(opt);
+        (Control::Toggle(on), if on { "Sim" } else { "Não" }.to_owned(), None)
+    } else if is_scale(opt) {
+        (Control::Slider(scale_at(opt)), value, None)
     } else {
-        rockstche_core::i18n::text("menu.hints.browse")
+        (Control::Arrows, value, Some((cur.map_or(0, |i| i + 1), n)))
     };
-    rows.push(row(Band::Title, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
-        columns: COLUMNS,
-        rows,
+    let tag = selected.then(|| match opt.when(s.live) {
+        When::Now | When::Reset => ("MUDA JÁ".to_owned(), Tag::Now),
+        When::Start(_) => ("PRÓXIMA ABERTURA".to_owned(), Tag::Later),
     });
+    Line {
+        label: short(setting_label(opt.def).to_owned(), 40),
+        value: short(value, if selected { 26 } else { 34 }),
+        step,
+        control,
+        tag,
+        selected,
+    }
+}
+
+/// The page for the menu as it stands, shown from the next present.
+fn show(s: &State) {
+    let tab = s.menu.tab;
+    let rows = entries(s, tab);
+    let opts = options(&rows);
+    let at = s.menu.cursor[tab].min(opts.len().saturating_sub(1));
+    let selected_row = opts.get(at).map(|&(row, _)| row);
+    let top = s.menu.top[tab].min(rows.len().saturating_sub(1));
+    let mut items = Vec::new();
+    let mut last = top;
+    while last < rows.len() && fits(&rows, top, last) {
+        last += 1;
+    }
+    for (row, e) in rows.iter().enumerate().take(last).skip(top) {
+        items.push(match e {
+            Entry::Section(name) => Item::Section((*name).to_owned()),
+            Entry::Opt(o) => Item::Line(line(s, *o, Some(row) == selected_row)),
+        });
+    }
+    let (mut about_title, mut about, mut about_dim) = (String::new(), Vec::new(), Vec::new());
+    if let Some(&(_, o)) = opts.get(at) {
+        let opt = &s.opts[o];
+        about_title = setting_label(opt.def).to_uppercase();
+        about.push(setting_about(opt.def).to_owned());
+        let when = opt.when(s.live);
+        about_dim.push(file::when_localized(when));
+        if opt.env.is_some() {
+            about_dim.push(
+                "Valor escolhido no launcher. Mudando aqui, a escolha vale também nas próximas aberturas.".to_owned(),
+            );
+        }
+        let running = if opt.wanted != opt.running && !matches!(when, When::Now | When::Reset) {
+            rockstche_core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)])
+        } else {
+            super::ours_status(opt.def.target)
+        };
+        if !running.is_empty() {
+            about_dim.push(running);
+        }
+        if s.manager.is_none() && opt.def.target.in_block() {
+            about_dim.push(rockstche_core::i18n::text("menu.status.no_hooks").to_owned());
+        }
+    }
+    let dialog = s.menu.confirm.then(|| Dialog {
+        title: "RESTAURAR TUDO PARA O PADRÃO?".to_owned(),
+        text: "Todas as configurações deste menu voltam ao padrão. O que foi escolhido no launcher volta a valer \
+               na próxima abertura. Use se algo ficou ruim e você não sabe como voltar."
+            .to_owned(),
+        buttons: vec![("CONFIRMAR".to_owned(), "A".to_owned()), ("CANCELAR".to_owned(), "B".to_owned())],
+    });
+    overlay::show_screen(Screen {
+        title: "CONFIGURAÇÕES".to_owned(),
+        brand: "ROCKSTCHE".to_owned(),
+        corner: "ROCKSTCHE · F10".to_owned(),
+        tabs: TABS.iter().map(|t| t.name.to_owned()).collect(),
+        tab,
+        items,
+        about_title,
+        about,
+        about_dim,
+        note: s.menu.note.clone(),
+        count: if opts.is_empty() { String::new() } else { format!("{} / {}", at + 1, opts.len()) },
+        buttons: vec![("RESTAURAR PADRÃO".to_owned(), "X".to_owned()), ("VOLTAR".to_owned(), "B".to_owned())],
+        keys: "Teclado: setas escolhem e mudam  ·  Tab / PgDn / PgUp trocam a aba  ·  R restaura  ·  Esc ou F10 fecha"
+            .to_owned(),
+        dialog,
+    });
+}
+
+/// Keeps a change of an option the launcher sets (its variable `var`) for
+/// the next start: `RTCHE_JOGO_<var>=<text>` in the launcher's profile
+/// (`RTCHE_PROFILE_FILE`, which `rockstche play` names), which `play` puts
+/// over the launcher's own value; an empty text leaves the title's. The
+/// launcher drops the line when the player changes that setting there.
+fn keep_for_launcher(var: &str, text: Option<&str>) {
+    let key = format!("RTCHE_JOGO_{var}");
+    let line = format!("{key}={}", text.unwrap_or(""));
+    rewrite_profile(|k| k == key, Some(&line));
+}
+
+/// Drops every `RTCHE_JOGO_` line from the launcher's profile: the
+/// launcher's own values come back at the next start.
+fn forget_for_launcher() {
+    rewrite_profile(|k| k.starts_with("RTCHE_JOGO_"), None);
+}
+
+/// The launcher's profile without the lines whose key `drop` names, and
+/// `add` after them.
+fn rewrite_profile(drop: impl Fn(&str) -> bool, add: Option<&str>) {
+    let Some(path) = std::env::var_os("RTCHE_PROFILE_FILE").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<&str> =
+        old.lines().filter(|l| l.trim().split_once('=').is_none_or(|(k, _)| !drop(k.trim()))).collect();
+    lines.extend(add);
+    let mut new = lines.join("\r\n");
+    new.push_str("\r\n");
+    if let Err(e) = save(&path, &new) {
+        println!("settings       menu: the launcher's profile not written ({e})");
+    }
 }

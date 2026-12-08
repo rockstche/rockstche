@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.11.2** (07/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.12.0** (08/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -229,6 +229,16 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.12.0** (08/12/2026): Novidades:
+- Menu F10 novo, no estilo da tela de configuração do jogo: abas (Imagem, Desempenho, Tela, Melhorias, Avançado), setas para mudar os valores e descrição de cada opção.
+- Botão "Restaurar padrão" no F10 (X no controle ou R no teclado): se você mexeu em algo e ficou ruim, ele volta tudo ao padrão (pergunta antes).
+- As opções escolhidas no launcher agora também podem ser mudadas dentro do jogo pelo F10 e ficam guardadas para a próxima abertura.
+- Aba MELHORIAS com filtros leves de imagem (menos de 1 ms): nitidez inteligente, vibrância, contraste e anti-faixas no céu. Vêm desligados.
+- Ultrawide: a tela inicial e as telas de carregamento agora ocupam a tela toda (antes ficavam em 2/3 no canto).
+
+Observação (problema conhecido): em algumas partidas aparecem pessoas invisíveis (elas existem e interagem, mas não são desenhadas). Já estou investigando e a correção vem numa próxima atualização.
+
+No momento é só AMD, porém vou ajustar para funcionar em NVIDIA também.
 - **1.11.2** (07/12/2026): Tira o perfil ultrawide e migra quem o selecionou para 2560 × 1440 na próxima abertura do jogo.
 - **1.11.1** (07/12/2026): Convite para dar uma estrela a cada abertura. O launcher também cria o atalho do ROCKSTCHE quando ele estiver ausente.
 - **1.11.0** (07/12/2026): segundo motor experimental para NVIDIA RTX, escolha automática da GPU, perfis UWQHD, controle no mod menu compatível e correção da busca por atualizações.

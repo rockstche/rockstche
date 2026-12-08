@@ -29,7 +29,7 @@ use rockstche_game::hooks::SettingsManager;
 use rockstche_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input, is_open,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESTORE, RIGHT, TOGGLE, UP, input, is_open,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the
@@ -204,8 +204,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
+        // A filter's strength, 0 to 1, or off and on.
+        Target::Filter(_) => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t if t.eq_ignore_ascii_case("on") => Some(1.0),
+            t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
+        },
         // One of the option's own values, by its text.
-        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Reflex =>s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
         Target::FrameGeneration => match text.trim() {
@@ -267,6 +273,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => rockstche_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => rockstche_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => rockstche_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+        Target::Filter(k) => rockstche_gpu::planes::ask_filter(k, value.unwrap_or(0.0)),
         Target::FrameGenerator => rockstche_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => rockstche_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => rockstche_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
@@ -322,7 +329,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => rockstche_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => rockstche_gpu::nvapi::status(),
         Target::Language | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Language | Target::FirstPerson | Target::Filter(_) | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -633,6 +640,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Filter(_)
             | Target::Language => None,
         }
     }
@@ -652,10 +660,13 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 let (w, h) = size_of(v);
                 write(block, width_at, Kind::U32, f64::from(w));
                 write(block, height_at, Kind::U32, f64::from(h));
-                // When rendering below 4K (e.g. 2560x1440 or 1920x1080 on Series X), enable
+                // When rendering 16:9 below 4K (e.g. 2560x1440 or 1920x1080 on Series X), enable
                 // the title's legacy 4K UI layout flag (+0x638) and size (+0x63C/+0x640) so
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
-                if (w, h) != (3840, 2160) {
+                // For non-16:9 ultrawide outputs (e.g. 3440x1440), keep the single-plane UI so
+                // the ultrawide UI-root scaling patches preserve native 21:9 HUD proportions.
+                let is_non_16_9 = h > 0 && ((f64::from(w) / f64::from(h)) - (16.0 / 9.0)).abs() > 0.02;
+                if (w, h) != (3840, 2160) && !is_non_16_9 {
                     write(block, 0x638, Kind::Bool, 1.0);
                     write(block, 0x63C, Kind::U32, 3840.0);
                     write(block, 0x640, Kind::U32, 2160.0);
@@ -671,6 +682,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Filter(_)
             | Target::Language => {}
         }
     }

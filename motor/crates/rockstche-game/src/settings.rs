@@ -62,6 +62,10 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// A filter over the finished picture (`rockstche_gpu::planes`
+    /// `ask_filter`): 0 smart sharpening, 1 vibrance, 2 contrast, 3 colour
+    /// band smoothing; 0 off.
+    Filter(u8),
 }
 
 impl Target {
@@ -82,6 +86,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::Filter(_) => Some("0"),
         }
     }
 
@@ -100,6 +105,7 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Filter(_)
             | Target::Language => false,
         }
     }
@@ -244,8 +250,11 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("3840x2160", size(3840, 2160)),
+            c("5120x1440", size(5120, 1440)),
+            c("3840x1600", size(3840, 1600)),
             c("3440x1440", size(3440, 1440)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
@@ -492,6 +501,46 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x664, Kind::U32),
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
         when: When::Reset,
+        env: None,
+    },
+    Setting {
+        key: "filter_clarity",
+        page: Page::Picture,
+        label: "Smart sharpening",
+        about: "Sharpens edges and fine detail of the finished picture by local contrast (after AMD CAS), without halos on flat areas. Costs well under a millisecond.",
+        target: Target::Filter(0),
+        choices: &[c("0", 0.0), c("0.2", 0.2), c("0.4", 0.4), c("0.6", 0.6), c("0.8", 0.8), c("1", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "filter_vibrance",
+        page: Page::Picture,
+        label: "Vibrance",
+        about: "More colour where the picture has little, leaving colours that are already strong (and skin) almost as they are.",
+        target: Target::Filter(1),
+        choices: &[c("0", 0.0), c("0.1", 0.1), c("0.2", 0.2), c("0.3", 0.3), c("0.4", 0.4), c("0.5", 0.5)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "filter_contrast",
+        page: Page::Picture,
+        label: "Contrast",
+        about: "An S-curve over the finished picture: darker darks and brighter lights, midtones kept.",
+        target: Target::Filter(2),
+        choices: &[c("0", 0.0), c("0.1", 0.1), c("0.2", 0.2), c("0.3", 0.3), c("0.4", 0.4), c("0.5", 0.5)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "filter_deband",
+        page: Page::Picture,
+        label: "Smooth colour bands",
+        about: "Smooths the steps (bands) that show in skies, fog and dark gradients, with a faint grain that hides what is left.",
+        target: Target::Filter(3),
+        choices: SWITCH,
+        when: When::Now,
         env: None,
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),

@@ -35,6 +35,10 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float clarity;
+    float vibrance;
+    float contrast;
+    float deband;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -57,6 +61,53 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+float3 tap(float2 uv, float2 d) { return plane.SampleLevel(stretch, uv + d, 0).rgb; }
+float hash(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
+// The filters over the finished SDR picture: sharpening by local contrast
+// (after AMD FidelityFX CAS, MIT), smoothing of flat gradients (colour
+// bands), vibrance (more colour where there is little), an S-curve of
+// contrast.
+float3 filtered(Corner c, float3 e0) {
+    uint w, h;
+    plane.GetDimensions(w, h);
+    float2 px = 1.0 / float2(w, h);
+    float3 e = e0;
+    if (clarity > 0.0) {
+        float3 a = tap(c.uv, px * float2(-1, -1)), b = tap(c.uv, px * float2(0, -1)), cc = tap(c.uv, px * float2(1, -1));
+        float3 d = tap(c.uv, px * float2(-1, 0)), f = tap(c.uv, px * float2(1, 0));
+        float3 g = tap(c.uv, px * float2(-1, 1)), hh = tap(c.uv, px * float2(0, 1)), i = tap(c.uv, px * float2(1, 1));
+        float3 mn = min(min(min(d, e), min(f, b)), hh);
+        mn += min(mn, min(min(a, cc), min(g, i)));
+        float3 mx = max(max(max(d, e), max(f, b)), hh);
+        mx += max(mx, max(max(a, cc), max(g, i)));
+        float3 amp = sqrt(saturate(min(mn, 2.0 - mx) / max(mx, 1e-5)));
+        float3 wgt = amp * (-1.0 / lerp(8.0, 5.0, saturate(clarity)));
+        e = saturate((b * wgt + d * wgt + f * wgt + hh * wgt + e) / (1.0 + 4.0 * wgt));
+    }
+    if (deband > 0.0) {
+        float ang = hash(c.at.xy) * 6.2831853;
+        float r = lerp(4.0, 14.0, hash(c.at.xy + 17.0)) * max(float(h) / 1080.0, 0.5);
+        float2 o = float2(cos(ang), sin(ang)) * r * px;
+        float2 o2 = float2(-o.y, o.x);
+        float3 s0 = tap(c.uv, o), s1 = tap(c.uv, -o), s2 = tap(c.uv, o2), s3 = tap(c.uv, -o2);
+        float3 diff = max(max(abs(s0 - e0), abs(s1 - e0)), max(abs(s2 - e0), abs(s3 - e0)));
+        if (all(diff < 0.012)) {
+            e = (s0 + s1 + s2 + s3 + e0) * 0.2;
+        }
+    }
+    if (vibrance != 0.0) {
+        float l = dot(e, float3(0.2126, 0.7152, 0.0722));
+        float sat = max(e.r, max(e.g, e.b)) - min(e.r, min(e.g, e.b));
+        e = saturate(lerp(l.xxx, e, 1.0 + vibrance * (1.0 - sat)));
+    }
+    if (contrast != 0.0) {
+        e = saturate(lerp(e, e * e * (3.0 - 2.0 * e), contrast));
+    }
+    if (deband > 0.0) {
+        e += (hash(c.at.xy + 3.1) - 0.5) / 255.0;
+    }
+    return e;
+}
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
@@ -69,6 +120,9 @@ float4 texel(Corner c) : SV_Target {
         );
         col.rgb = linear_to_pq(lin2020 * paper_white_nits);
         return col;
+    }
+    if ((flags & 1u) == 0u && (clarity > 0.0 || deband > 0.0 || vibrance != 0.0 || contrast != 0.0)) {
+        col.rgb = filtered(c, col.rgb);
     }
     if (exposure_mul != 1.0) {
         if ((flags & 1u) != 0u) {
@@ -99,6 +153,31 @@ pub fn exposure_ev() -> f32 {
 /// Whether a non-zero exposure offset is currently active.
 pub(crate) fn exposure_active() -> bool {
     exposure_ev().abs() > 1e-4
+}
+
+/// The filters over the finished picture, each 0 (off) and up, as `f32` bits:
+/// 0 clarity (sharpening by local contrast, 0 to 1), 1 vibrance (0 to 1), 2
+/// contrast (0 to 1), 3 smoothing of colour bands (0 off, 1 on). Only on an
+/// SDR output.
+static FILTERS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// Sets filter `k` ([`FILTERS`]) to `v` (clamped to 0..=1).
+pub fn ask_filter(k: u8, v: f64) {
+    if let Some(slot) = FILTERS.get(usize::from(k)) {
+        let v = if v.is_finite() { (v as f32).clamp(0.0, 1.0) } else { 0.0 };
+        slot.store(v.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Filter `k`'s strength.
+pub(crate) fn filter(k: u8) -> f32 {
+    FILTERS.get(usize::from(k)).map_or(0.0, |s| f32::from_bits(s.load(Ordering::Relaxed)))
+}
+
+/// Whether the first plane is to be drawn (not copied): an exposure
+/// offset or a filter is on.
+pub(crate) fn adjust_active() -> bool {
+    exposure_active() || (0..4).any(|k| filter(k) > 1e-4)
 }
 
 /// Status string for the F10 settings menu.
@@ -171,7 +250,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 7,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -378,7 +457,16 @@ pub(crate) fn record(
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        let [clarity, vibrance, contrast, deband] = if blend { [0.0f32; 4] } else { std::array::from_fn(|k| filter(k as u8)) };
+        let constants = [
+            exposure_mul.to_bits(),
+            paper_white.to_bits(),
+            flags,
+            clarity.to_bits(),
+            vibrance.to_bits(),
+            contrast.to_bits(),
+            deband.to_bits(),
+        ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let vp = aspect_viewport(size).unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
