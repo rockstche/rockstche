@@ -9,7 +9,6 @@ mod census;
 mod copyback;
 mod heap_events;
 mod hooks;
-mod host_name;
 mod inspect;
 mod mips;
 mod mods;
@@ -32,11 +31,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[derive(Parser)]
 #[command(
     name = "rockstche",
-    version,
+    version = option_env!("ROCKSTCHE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
-    /// Display language (e.g. en, de, fr, es, pl, pt-BR, tr, zh-CN, zh-TW, auto).
+    /// Display language (e.g. en, de, fr, pl, tr, zh-CN, zh-TW, auto).
     #[arg(long, global = true, value_name = "TAG")]
     lang: Option<String>,
     #[command(subcommand)]
@@ -215,7 +214,7 @@ fn real_main() -> Result<()> {
         } => {
             // `ROCKSTCHE_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
-            if let Some(n) = std::env::var("ROCKSTCHE_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+            if let Some(n) = view_limit_from_env(std::env::var("ROCKSTCHE_VIEW_LIMIT").ok().as_deref()) {
                 rockstche_hle::translate_as_host(n);
             }
             translate::run(paths, validate, pipelines, list, jobs)
@@ -231,10 +230,9 @@ fn real_main() -> Result<()> {
             title_args,
         } => {
             if execute {
-                // Before anything that can pull a mod in (see `host_name::apply`).
-                let host = host_name::apply();
                 advisor::check();
-                mods::load_all(host);
+                mods::load_mfg();
+                mods::load_mods();
             }
             run::run(
                 &exe,
@@ -380,4 +378,28 @@ fn fatal_message(text: &str) {
     }
     #[cfg(not(windows))]
     eprintln!("{text}");
+}
+
+/// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other ROCKSTCHE switches do.
+fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
+    value.and_then(|value| value.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod view_limit_tests {
+    use super::view_limit_from_env;
+
+    #[test]
+    fn view_limit_accepts_shell_whitespace() {
+        assert_eq!(view_limit_from_env(Some(" 1024 ")), Some(1024));
+        assert_eq!(view_limit_from_env(Some("1024 ")), Some(1024));
+        assert_eq!(view_limit_from_env(Some("\t1024\n")), Some(1024));
+    }
+
+    #[test]
+    fn view_limit_ignores_missing_or_invalid_values() {
+        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
+            assert_eq!(view_limit_from_env(value), None, "{value:?}");
+        }
+    }
 }

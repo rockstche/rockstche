@@ -9,8 +9,7 @@
 //! environment wins.
 //!
 //! Kept from the ROCKSTCHE engine: the picture fills a wider screen (the
-//! stretch), every logical core works, textures are never made coarser (but
-//! on a card under 11 GB, which streams less by "Memória da placa"), the
+//! stretch), every logical core works, textures are never made coarser, the
 //! menus in Portuguese, the log beside the profile's other logs.
 
 use std::path::{Path, PathBuf};
@@ -67,6 +66,14 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
         Some("4kdesempenho") => ("3840x2160", "fsr", "0.5"),
         _ => ("2560x1440", "fsr", "1.0"),
     };
+    // Frame generation takes its inputs from the upscaler's pass: at "1080
+    // nativo" with one asked for, FSR comes on as anti-aliasing only (the
+    // scene stays at 1920x1080, nothing is lowered).
+    let mut scale = scale;
+    if upscaler == "off" && get("RTCHE_FG").is_some_and(|fg| fg != "0") {
+        upscaler = "fsr";
+        scale = "1.0";
+    }
     // The launcher's "Upscaler": DLSS in FSR's place when chosen, or by
     // default on an NVIDIA card (the launcher says so: RTCHE_GPU_NVIDIA).
     if upscaler == "fsr" {
@@ -90,9 +97,20 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
             set("ROCKSTCHE_DLSS_PATH", &dlss.to_string_lossy());
         }
     }
-    // Frame generation (one picture between two frames): FSR's or DLSS's,
-    // either with either upscaler.
+    // Intel's XeSS frame generation and XeLL (libxess_fg.dll, libxell.dll),
+    // if they are in the xess folder beside the engine.
+    if let Some(xess) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("xess"))) {
+        if xess.join("libxess_fg.dll").is_file() {
+            set("ROCKSTCHE_XESS_PATH", &xess.to_string_lossy());
+        }
+    }
+    // Frame generation (one picture between two frames): FSR's, DLSS's or
+    // XeSS's (with XeLL, 2x to 4x), with any of the upscalers.
     match get("RTCHE_FG").as_deref() {
+        Some(fg @ ("xess2" | "xess3" | "xess4")) if upscaler != "off" => {
+            set("ROCKSTCHE_FRAME_GENERATION", "off");
+            set("ROCKSTCHE_XESS_FG", &fg[4..]);
+        }
         Some("fsr3" | "fsr4") if upscaler != "off" => {
             set("ROCKSTCHE_FRAME_GENERATION", "2x");
             set("ROCKSTCHE_FRAME_GENERATOR", "fsr");
@@ -129,6 +147,12 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_default();
+    // Two files the earlier engine's shader-replace had and this one's has not:
+    // an update over an older package leaves them behind, describing programs
+    // that changed since. Gone before the replacements are read.
+    for stale in ["6871d6e4b3ac9a10.compute.interface", "926c46bab3b86bd6.compute.interface"] {
+        let _ = std::fs::remove_file(exe_dir.join("shader-replace").join(stale));
+    }
     let logs = home.join("logs");
     let _ = std::fs::create_dir_all(&logs);
     let stamp = std::time::SystemTime::now()
@@ -198,32 +222,12 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
     }
     let _ = std::env::set_current_dir(&exe_dir);
 
-    // The launcher's "Memória da placa": for a card with less memory than the
-    // console's, the title runs as a Series S and streams less (the engine's
-    // table by card memory, docs/setup-and-quickstart.md). By default by the
-    // card's memory the launcher read (RTCHE_VRAM_MB): under 7 GB the 6 GB
-    // budget, under 11 GB the 8 GB one, the rest as it is.
-    let vram: u64 = std::env::var("RTCHE_VRAM_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-    let memory = match get("RTCHE_MEMORIA").as_deref() {
-        Some("normal") => None,
-        Some("8gb") => Some("2500"),
-        Some("6gb") => Some("1500"),
-        _ if vram > 0 && vram < 7 * 1024 => Some("1500"),
-        _ if vram > 0 && vram < 11 * 1024 => Some("2500"),
-        _ => None,
-    };
-
     let me = args.first().cloned().unwrap_or_else(|| "rockstche".to_owned());
     Ok(if preload_only {
         // Every pipeline of earlier runs made, with no game running.
         vec![me, "preload".to_owned()]
     } else {
-        let mut run = vec![me, "run".to_owned(), game.to_string_lossy().into_owned(), "--execute".to_owned()];
-        if let Some(budget) = memory {
-            run.extend(["--console", "series-s", "--stream-budget", budget].map(str::to_owned));
-        }
-        run.extend(["--", "-skipToIIS"].map(str::to_owned));
-        run
+        vec![me, "run".to_owned(), game.to_string_lossy().into_owned(), "--execute".to_owned(), "--".to_owned(), "-skipToIIS".to_owned()]
     })
 }
 

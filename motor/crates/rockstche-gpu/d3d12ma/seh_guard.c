@@ -4,12 +4,12 @@
 #include <stdint.h>
 #include <windows.h>
 
-typedef struct HostSehFault {
+typedef struct ROCKSTCHESehFault {
     uint32_t code;
     uint32_t access_kind;
     uint64_t address;
     uint64_t access_address;
-} HostSehFault;
+} ROCKSTCHESehFault;
 
 static int is_compiler_fault(unsigned int code) {
     switch (code) {
@@ -27,7 +27,7 @@ static int is_compiler_fault(unsigned int code) {
     }
 }
 
-static int filter_seh(unsigned int code, PEXCEPTION_POINTERS ep, HostSehFault* out) {
+static int filter_seh(unsigned int code, PEXCEPTION_POINTERS ep, ROCKSTCHESehFault* out) {
     if (!is_compiler_fault(code)) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -50,7 +50,7 @@ static int filter_seh(unsigned int code, PEXCEPTION_POINTERS ep, HostSehFault* o
 
 // Invokes `fn(ctx)` inside an SEH frame. Returns 1 on normal return, 0 if a
 // driver compiler fault was caught (filling `*fault`).
-int rockstche_seh_call(void (*fn)(void*), void* ctx, HostSehFault* fault) {
+int rockstche_seh_call(void (*fn)(void*), void* ctx, ROCKSTCHESehFault* fault) {
 #if defined(_MSC_VER)
     __try {
         fn(ctx);

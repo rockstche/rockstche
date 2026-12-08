@@ -1139,12 +1139,50 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     stats::timed(Phase::Read, || read_from(request, out))
 }
 
+/// Limits concurrent archive reads independently of the workers that decode them.
+struct FileReadLimit {
+    available: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl FileReadLimit {
+    fn acquire(&self) -> FileReadPermit<'_> {
+        let available = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        let mut available = self.ready.wait_while(available, |n| *n == 0).unwrap_or_else(|e| e.into_inner());
+        *available -= 1;
+        FileReadPermit(self)
+    }
+}
+
+struct FileReadPermit<'a>(&'a FileReadLimit);
+
+impl Drop for FileReadPermit<'_> {
+    fn drop(&mut self) {
+        *self.0.available.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.0.ready.notify_one();
+    }
+}
+
+fn file_read_limit() -> Option<&'static FileReadLimit> {
+    static LIMIT: OnceLock<Option<FileReadLimit>> = OnceLock::new();
+    LIMIT.get_or_init(|| {
+        let value = std::env::var("ROCKSTCHE_DSTORAGE_FILE_READS").ok()?;
+        let Ok(reads @ 1..=64) = value.trim().parse::<usize>() else {
+            tracing::warn!(%value, "dstorage: ROCKSTCHE_DSTORAGE_FILE_READS must be between 1 and 64");
+            return None;
+        };
+        tracing::info!(reads, "dstorage: concurrent archive reads limited");
+        Some(FileReadLimit { available: Mutex::new(reads), ready: Condvar::new() })
+    }).as_ref()
+}
+
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
+    let _permit = file_read_limit().map(FileReadLimit::acquire);
     // SAFETY: a file object we created; the title keeps it open.
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
@@ -1207,7 +1245,9 @@ fn into_destination(
 
 /// Slots by the 2020 order, which the argument shapes at
 /// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
-static QUEUE_VTABLE: Methods<12> = Methods([
+/// Spare slots follow, as on the factory: a method a newer interface adds
+/// logs its offset instead of jumping into whatever lies past the table.
+static QUEUE_VTABLE: Methods<16> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
@@ -1220,6 +1260,10 @@ static QUEUE_VTABLE: Methods<12> = Methods([
     missing::<9> as *const (),    // 0x48 (2020: error event)
     missing::<10> as *const (),   // 0x50 (2020: error record)
     missing::<11> as *const (),   // 0x58 (2020: queue info)
+    missing::<12> as *const (),
+    missing::<13> as *const (),
+    missing::<14> as *const (),
+    missing::<15> as *const (),
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -1233,6 +1277,19 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    /// The queue's table has spare slots past the 2020 ones, each its own
+    /// logging stub, so a newer method never jumps past the table.
+    #[test]
+    fn the_queue_table_has_room_after_its_last_method() {
+        let table = &QUEUE_VTABLE.0;
+        assert!(table.len() >= 16, "{} slots", table.len());
+        let spares = &table[12..];
+        assert!(spares.iter().all(|f| !f.is_null()));
+        for (i, f) in spares.iter().enumerate() {
+            assert!(!spares[..i].contains(f), "spare slot {} repeats", 12 + i);
+        }
+    }
 
     fn queue_for_test() -> *mut Instance<Queue> {
         let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };

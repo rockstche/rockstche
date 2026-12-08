@@ -124,8 +124,8 @@ constexpr GraphicSetting Settings[] = {
      "RTCHE_UPSCALER", 1, {{L"FSR (AMD e outras)", "fsr"}, {L"DLSS (NVIDIA RTX, teste)", "dlss"}}},
     {L"Memória da placa", L"Padrão: automático. Placas de 6 GB e de 8 a 10 GB usam o modo econômico (como Series S, menos memória de texturas); 12 GB ou mais, normal.",
      "RTCHE_MEMORIA", 1, {{L"Normal (12 GB ou mais)", "normal"}, {L"Econômica 8 GB", "8gb"}, {L"Econômica 6 GB", "6gb"}}},
-    {L"Geração de quadros", L"Cria quadros entre os reais: mais FPS na tela, um pouco mais de atraso. FSR 4 FG só nas RX 9000.",
-     "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"DLSS FG (RTX 40/50, teste)", "dlss"}, {L"Desligada", "0"}}},
+    {L"Geração de quadros", L"Cria quadros entre os reais: mais FPS na tela, um pouco mais de atraso. FSR 4 FG só nas RX 9000. XeSS FG (a do Xbox) funciona em qualquer placa e usa o XeLL para reduzir o atraso.",
+     "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"DLSS FG (RTX 40/50, teste)", "dlss"}, {L"XeSS FG 2× (com XeLL)", "xess2"}, {L"XeSS FG 3× (com XeLL)", "xess3"}, {L"XeSS FG 4× (com XeLL)", "xess4"}, {L"Desligada", "0"}}},
     {L"Sensibilidade do mouse", L"A velocidade da câmera com o mouse.",
      "RTCHE_MOUSE", 2, {{L"1.0", "1.0"}, {L"1.5", "1.5"}, {L"2.0", "2.0"}, {L"2.5", "2.5"}, {L"3.0", "3.0"}, {L"4.0", "4.0"}}},
     {L"Inverter mouse Y", L"Mouse para cima olha para baixo.",
@@ -202,7 +202,7 @@ void SaveGraphics(HWND window, const std::filesystem::path& folder)
                 static const std::map<std::string, std::vector<std::string>> fromGame = {
                     {"RTCHE_FSR", {"ROCKSTCHE_RESOLUTION", "ROCKSTCHE_UPSCALER", "ROCKSTCHE_UPSCALER_SCALE"}},
                     {"RTCHE_UPSCALER", {"ROCKSTCHE_UPSCALER"}},
-                    {"RTCHE_FG", {"ROCKSTCHE_FRAME_GENERATION", "ROCKSTCHE_FRAME_GENERATOR"}},
+                    {"RTCHE_FG", {"ROCKSTCHE_FRAME_GENERATION", "ROCKSTCHE_FRAME_GENERATOR", "ROCKSTCHE_XESS_FG"}},
                     {"RTCHE_FPS", {"ROCKSTCHE_FRAME_RATE"}},
                 };
                 const auto game = fromGame.find(change.first);

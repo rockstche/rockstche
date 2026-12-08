@@ -5,6 +5,13 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+#[cfg(test)]
+thread_local! {
+    /// `(sampler, nonuniform)` of each view-heap handle made on this thread
+    /// ([`Shader::heap_handle`]), for tests.
+    pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -22,10 +29,22 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// the element index by it; the program's code does not say it, and the
 /// used-resource list only names what tables hold. A shader that has this
 /// root SRV also tells the host that the buffer views of the whole heap
-/// must be ready when it runs, not only those its tables name.
+/// must be ready when it runs, not only those its tables name. The dword's
+/// top bits say more of a typed buffer view ([`VIEW_INTEGER`],
+/// [`VIEW_SIGNED`]): a reader of the stride takes [`VIEW_STRIDE_BITS`].
 pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+/// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
+pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
+/// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) move the
+/// channels' low 16 bits, not halves converted to and from floats (the
+/// face network keeps its tensors in `R16G16B16A16_UINT` and `R16_UINT`
+/// views). After VIctory 4243a96a (by cool_fox 9a6c829d6).
+pub const VIEW_INTEGER: u32 = 1 << 31;
+/// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
+pub const VIEW_SIGNED: u32 = 1 << 30;
 
 /// The root SRV `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads a buffer through a descriptor from a table or the view heap: a raw
@@ -40,7 +59,21 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// offset the console finds outside the view stays outside it), and takes
 /// it from the bytes a size query reports. Root views have their own
 /// dword for it ([`USER_VIEW_BIAS`]).
+///
+/// A slot that shows a host ray-tracing structure has [`SHIFT_STRUCTURE`]
+/// there instead.
 pub const SLOT_SHIFTS: u8 = 253;
+
+/// The [`SLOT_SHIFTS`] dword of a host view heap slot that shows a host
+/// ray-tracing structure (`rockstche_gpu::rt::show`), and of no other slot. A
+/// replacement that picks a structure from the view heap by a slot it reads
+/// from memory (a light record's) traces only a slot with it
+/// (`shaders/replace/trace_shadow_rays.hlsli` `shows_structure`): any other
+/// descriptor read as a structure is undefined, and on AMD RDNA 2 the walk
+/// took its bytes as a node address, page-faulted in the descriptor range
+/// and removed the device, or never ended and hung the GPU, at the world's
+/// first frames. No raw read goes through such a slot, so no offset takes it.
+pub const SHIFT_STRUCTURE: u32 = 0x80;
 
 /// `t<SLOT_TABLES>` in [`ROOT_CBV_SPACE`] is a raw buffer of host view
 /// slots the host binds for the stage: a view table's user-data dword is
@@ -395,12 +428,20 @@ impl Shader {
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 => g,
+            _ => return Err("lane pairs: not a compute program of whole 64-lane waves"),
         };
         let counter = if group > 64 {
-            self.lds_dwords = 1;
-            Some((self.lds(), 0, mode))
+            if self.lds_dwords == 0 && self.lds.is_none() {
+                self.lds_dwords = 1;
+                Some((self.lds(), 0, mode))
+            } else {
+                // (a dword of its own beside the program's group memory)
+                let i32t = self.t.i32;
+                let arr = self.m.array(1, i32t);
+                let g = self.m.global("lds_pairs", arr, 3);
+                Some((g, 0, mode))
+            }
         } else {
             None
         };
@@ -433,6 +474,8 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        #[cfg(test)]
+        record(|| name.to_owned());
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -628,6 +671,8 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
+        #[cfg(test)]
+        record(|| format!("handle {props0:#x} {props1:#x}"));
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
@@ -650,14 +695,16 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        // key-skip
         // On AMD RDNA 2 under Windows (`super::lower::heap_first_lane`): in a pixel program, an
         // index without the non-uniform mark is read as one value for the wave first, ahead of
-        // the clamps below, so the driver makes the handle from a scalar (measured on an
-        // RX 6750 XT: the pixel programs drawn with the indirect mesh draws that faulted). Other
-        // programs are left as they are: there such an index is often a lane's own, and the
-        // first lane's value gave the other lanes a wrong view.
-        // Programs named in `heap_nonuniform_programs` (RDNA 2: compute programs whose lanes
+        // the clamps below, so the driver makes the handle from a scalar (a tester's
+        // measurements on an RX 6750 XT: the pixel programs drawn with the indirect mesh draws
+        // that faulted; nothing for a constant). Other programs are left as they are: there such
+        // an index is often a lane's own (a compute program's thread), and the first lane's value
+        // gave the other lanes a wrong view (compute 3e28ebd6128bd351 faulted on an RX 6650 XT,
+        // issue #13); marking those non-uniform instead made AMD's shader compiler crash on an
+        // RX 7800 XT while the pipelines were made.
+        // Programs named in `heap_nonuniform_programs` (RDNA 2: two compute programs whose lanes
         // hold different indices without the mark) have every non-constant index marked.
         let nonuniform = nonuniform
             || (!matches!(index, V::Const(_)) && super::lower::heap_nonuniform_here());
@@ -673,7 +720,6 @@ impl Shader {
         } else {
             index
         };
-        // key-end
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -700,6 +746,8 @@ impl Shader {
         } else {
             flags::RESOURCE_HEAP
         };
+        #[cfg(test)]
+        HEAP_HANDLES.with(|h| h.borrow_mut().push((sampler, nonuniform)));
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
@@ -1099,6 +1147,9 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        if kind == 0 && super::lower::defer_pixel_discards() {
+            self.m.unify_pixel_discards();
+        }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
@@ -1228,4 +1279,29 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set ([`recording`]): the `dx.op` calls a translation on this
+    /// thread emits, by name, and its handles' properties, in order.
+    static RECORDED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record(what: impl FnOnce() -> String) {
+    RECORDED.with(|r| {
+        if let Some(all) = r.borrow_mut().as_mut() {
+            all.push(what());
+        }
+    });
+}
+
+/// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
+#[cfg(test)]
+pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    (out, all)
 }

@@ -197,9 +197,10 @@ pub(super) enum Rule {
     /// A console wave64 compute program on a host of 32-lane waves: before any other form
     /// for such a host, the program as the console runs it with every thread carrying two
     /// console lanes (`lane_pairs` in the parent module). A host wave then is a whole console
-    /// wave and gives the wave-wide values itself: no group barrier, no group memory but the
-    /// dword the host waves count themselves with. The entry's comment names the wave-wide
-    /// values and why each half-wave's own would be wrong.
+    /// wave and gives the wave-wide values itself: no group barrier and no group memory of its
+    /// own but the dword the host waves count themselves with (the program's own group memory
+    /// and barriers stay as they are). The entry's comment names the wave-wide values and why
+    /// each half-wave's own would be wrong.
     LanePairs,
     /// A console wave64 compute program whose thread group is one console wave, on a host of
     /// 32-lane waves: before any approximate form, the program as the console runs it. The
@@ -343,6 +344,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// Table view containing a scalar unsigned UAV: user-data index and table dword.
+    pub uint_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -360,6 +363,9 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        // The shadow and raster classifiers access packed tile flags through R32_UINT.
+        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+            .then_some((4, 480)),
     }
 }
 
@@ -375,6 +381,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            uint_buffer: None,
         }) };
 }
 
@@ -496,8 +503,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds } =
-            l;
+        let Lowering {
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+        } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
             f.bool(on);
@@ -511,6 +519,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if let Some((user_data, dword)) = uint_buffer {
+            f.u64(8);
+            f.u64(u64::from(user_data));
+            f.u32(dword);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {

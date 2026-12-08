@@ -403,6 +403,9 @@ fn row(c: &mut Canvas, y: f32, line: &Line) {
 
 /// Draws `s` at the output's size.
 pub(super) fn raster(s: &Screen, width: u32, height: u32) -> Picture {
+    if super::screen_window() {
+        return raster_window(s, width, height);
+    }
     let k = (width as f32 / 1920.0).min(height as f32 / 1080.0);
     let (ox, oy) = ((width as f32 - 1920.0 * k) / 2.0, (height as f32 - 1080.0 * k) / 2.0);
     let mut c = Canvas { width, height, pixels: background(width, height, k), k, ox, oy };
@@ -501,6 +504,98 @@ pub(super) fn raster(s: &Screen, width: u32, height: u32) -> Picture {
     Picture { width, height, pixels: c.pixels }
 }
 
+
+/// The menu in a window at the right side ([`super::screen_window`]): the
+/// list with its title, tabs, keys and buttons, without the description, at
+/// seven tenths of the full page's size, over a darker background with an
+/// edge in the brand's colour.
+fn raster_window(s: &Screen, width: u32, height: u32) -> Picture {
+    const W: f32 = LEFT * 2.0 + LIST_W;
+    const H: f32 = 1080.0;
+    let k = (width as f32 / 1920.0).min(height as f32 / 1080.0) * 0.7;
+    let (pw, ph) = (((W * k).ceil() as u32).min(width), ((H * k).ceil() as u32).min(height));
+    let mut pixels = background(pw, ph, k);
+    for p in &mut pixels {
+        *p = mix(*p, [0x14, 0x06, 0x16], 0.45);
+    }
+    let mut c = Canvas { width: pw, height: ph, pixels, k, ox: 0.0, oy: 0.0 };
+    let right = LEFT + LIST_W;
+
+    c.text_right(right, 38.0, &s.corner, 14.0, false, WHITE, 0.6);
+    let x = LEFT + c.text(LEFT, 22.0, &format!("{} ", s.title), 30.0, true, WHITE, 1.0);
+    c.text(x, 22.0, &s.brand, 30.0, true, PINK, 1.0);
+
+    // The tabs, smaller than the page's so that all fit.
+    let (ty, th) = (78.0, 34.0);
+    let mid = ty + th / 2.0;
+    let mut x = LEFT;
+    for (i, name) in s.tabs.iter().enumerate() {
+        let w = c.measure(name, 15.0, true) + 20.0;
+        let on = i == s.tab;
+        c.slant(x, ty, x + w, ty + th, 6.0, WHITE, if on { 1.0 } else { 0.08 });
+        c.text_mid(x + 10.0, mid, name, 15.0, true, if on { DARK } else { TAB_TEXT }, 1.0);
+        x += w + 4.0;
+    }
+
+    let mut y = LIST_TOP;
+    let bottom = LIST_TOP + LIST_HEIGHT as f32;
+    for (n, item) in s.items.iter().enumerate() {
+        match item {
+            Item::Section(name) => {
+                if n > 0 {
+                    y += SECTION_GAP as f32;
+                }
+                if y + SECTION_HEIGHT as f32 > bottom {
+                    break;
+                }
+                c.text(LEFT, y, name, 26.0, true, WHITE, 1.0);
+                y += SECTION_HEIGHT as f32;
+            }
+            Item::Line(line) => {
+                if y + ROW_HEIGHT as f32 > bottom {
+                    break;
+                }
+                row(&mut c, y, line);
+                y += ROW_HEIGHT as f32;
+            }
+        }
+    }
+    c.text(LEFT, 930.0, &s.count, 21.0, false, WHITE, 0.8);
+    if let Some(note) = &s.note {
+        c.text(LEFT, 970.0, note, 18.0, false, ACCENT, 1.0);
+    }
+    c.text(LEFT, 1030.0, &s.keys, 15.0, false, WHITE, 0.6);
+    c.buttons(right, 1043.0, &s.buttons);
+
+    if let Some(d) = &s.dialog {
+        c.rect_px(0.0, 0.0, pw as f32, ph as f32, [0, 0, 0], 0.55);
+        let cx = W / 2.0;
+        let (w, x0) = (W - 80.0, 40.0);
+        let lines = c.wrap(&d.text, 20.0, w - 80.0);
+        let h = 70.0 + 50.0 + lines.len() as f32 * 31.0 + 30.0 + 60.0;
+        let y0 = 540.0 - h / 2.0;
+        c.round(x0, y0, x0 + w, y0 + h, 10.0, DARK, 0.97, None);
+        c.round(x0, y0, x0 + w, y0 + h, 10.0, ACCENT, 1.0, Some(2.0));
+        let tw = c.measure(&d.title, 26.0, true);
+        c.text(cx - tw / 2.0, y0 + 36.0, &d.title, 26.0, true, WHITE, 1.0);
+        let mut y = y0 + 36.0 + 50.0;
+        for line in &lines {
+            let lw = c.measure(line, 20.0, false);
+            c.text(cx - lw / 2.0, y, line, 20.0, false, SOFT, 1.0);
+            y += 31.0;
+        }
+        let bw = c.buttons_width(&d.buttons);
+        c.buttons(cx + bw / 2.0, y0 + h - 44.0, &d.buttons);
+    }
+
+    // The window's edge.
+    let (fw, fh) = (pw as f32, ph as f32);
+    for (x0, y0, x1, y1) in [(0.0, 0.0, fw, 2.0), (0.0, fh - 2.0, fw, fh), (0.0, 0.0, 2.0, fh), (fw - 2.0, 0.0, fw, fh)] {
+        c.rect_px(x0, y0, x1, y1, ACCENT, 0.9);
+    }
+
+    Picture { width: pw, height: ph, pixels: c.pixels }
+}
 #[cfg(test)]
 mod preview {
     use super::*;

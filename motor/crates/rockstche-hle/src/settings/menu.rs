@@ -48,6 +48,7 @@ const TABS: [Tab; 5] = [
     Tab {
         name: "IMAGEM",
         sections: &[
+            ("MENU", &["menu_window"]),
             ("RESOLUÇÃO E UPSCALER", &["resolution", "upscaler", "upscaler_mode", "upscaler_sharpening", "scaling_mode"]),
             ("QUALIDADE", &["texture_detail", "taa"]),
             ("MOVIMENTO", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),

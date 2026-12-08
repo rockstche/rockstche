@@ -98,10 +98,17 @@ float3 filtered(Corner c, float3 e0) {
     if (vibrance != 0.0) {
         float l = dot(e, float3(0.2126, 0.7152, 0.0722));
         float sat = max(e.r, max(e.g, e.b)) - min(e.r, min(e.g, e.b));
-        e = saturate(lerp(l.xxx, e, 1.0 + vibrance * (1.0 - sat)));
+        // Not over the bright, nearly white parts (sunlight, sky, lamps):
+        // there it would tint white light yellow.
+        float hl = saturate((l - 0.55) / 0.3);
+        e = saturate(lerp(l.xxx, e, 1.0 + vibrance * (1.0 - sat) * (1.0 - hl)));
     }
     if (contrast != 0.0) {
-        e = saturate(lerp(e, e * e * (3.0 - 2.0 * e), contrast));
+        // On the brightness only, the colours kept: a curve on each channel
+        // pulls them apart (warm light turns yellow).
+        float l = dot(e, float3(0.2126, 0.7152, 0.0722));
+        float s = lerp(l, l * l * (3.0 - 2.0 * l), contrast);
+        e = saturate(e * (s / max(l, 1e-4)));
     }
     if (deband > 0.0) {
         e += (hash(c.at.xy + 3.1) - 0.5) / 255.0;
@@ -424,6 +431,24 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    let target = host.rtv(0, Some(back), None);
+    record_to(host, list, target, size, format, plane, viewed, blend, aspect_viewport(size))
+}
+
+/// As [`record`], with the caller's render target view and viewport. The AMD
+/// present callback uses its own view and the viewport of the prepared frame.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_to(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    target: D3D12_CPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    viewport: Option<D3D12_VIEWPORT>,
+) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
@@ -437,7 +462,6 @@ pub(crate) fn record(
     };
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
-    let target = host.rtv(0, Some(back), None);
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
@@ -468,7 +492,7 @@ pub(crate) fn record(
             deband.to_bits(),
         ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let vp = aspect_viewport(size).unwrap_or(D3D12_VIEWPORT {
+        let vp = viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
@@ -476,7 +500,7 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
-        if !blend && aspect_viewport(size).is_some() {
+        if !blend && viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
         list.OMSetRenderTargets(1, Some(&target), false, None);

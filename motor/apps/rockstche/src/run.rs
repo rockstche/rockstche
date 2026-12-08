@@ -42,6 +42,7 @@ pub fn run(
     if let Some(heartbeat) = rockstche_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         rockstche_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
+    quiet_title_watchdog(image.base(), &prepared.original_hash);
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -126,15 +127,27 @@ pub fn run(
     //   ROCKSTCHE_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   ROCKSTCHE_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   ROCKSTCHE_PROMPTS=xbox: keep stock Xbox prompts
+    // The settings file first: mouse and keyboard is a setting of the title's (`mnk_mouse`,
+    // the launcher's Controls tab and F10), and `auto` asks whether it is on.
+    rockstche_hle::settings::load(rockstche_hle::runtime::title().settings_file());
     {
         let prompts_env = std::env::var("ROCKSTCHE_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        if let Some(keys) = rockstche_hle::modules::gameinput::mnk::prompt_keys() {
+            rockstche_game::prompts::use_bound_keys(keys);
+        }
+        rockstche_game::prompts::use_printed_letters(
+            rockstche_hle::modules::gameinput::mnk::printed_letters(),
+        );
         let style = match env_lc.as_deref() {
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(rockstche_game::prompts::Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(rockstche_game::prompts::Style::KeyCaps),
             _ if rockstche_hle::modules::gameinput::playstation_pad_present() => {
                 Some(rockstche_game::prompts::Style::PlayStation)
+            }
+            _ if rockstche_hle::modules::gameinput::mnk::enabled() => {
+                Some(rockstche_game::prompts::Style::KeyCaps)
             }
             _ => None,
         };
@@ -152,10 +165,13 @@ pub fn run(
         }
         rockstche_hle::modules::gameinput::install_dualsense_triggers();
     }
+    // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
+    // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
+    // heap reservation always fits.
+    rockstche_hle::modules::xmem::reserve_low4g_cushion();
     // Which processors title threads run on, before anything starts one.
     rockstche_hle::modules::placement::start();
-    // The settings file before the hooks that read it.
-    rockstche_hle::settings::load(rockstche_hle::runtime::title().settings_file());
+    // (The settings file was loaded above, before the button prompts, and so before the hooks that read it.)
     if let Some(res) = rockstche_hle::settings::requested_resolution() {
         crate::hooks::ui_pool_for_resolution(
             &hash,
@@ -176,7 +192,9 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
+    crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -193,9 +211,6 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
-    // The mouse on the world map (build 1.0.2.1 only), before the title runs.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { rockstche_hle::mapmouse::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -203,7 +218,7 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
-    // Direct 1:1 mouse camera (`ROCKSTCHE_MOUSE_CAMERA=direct`), before the title runs.
+    // Mouse and keyboard (`ROCKSTCHE_MNK=1`): the mouse camera hook, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { rockstche_hle::mousehook::install(image.base()) };
     let late = LateDlls {
@@ -462,5 +477,35 @@ impl LoaderLock {
             self.free.notify_one();
         }
         result
+    }
+}
+
+/// `ROCKSTCHE_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
+/// the process when its heartbeat has not changed for 30 one-second ticks,
+/// by writing to address 0 (`+0x23cf683`, which reads as a crash); rockstche
+/// feeds the heartbeat while a draw waits for its pipeline, but a stall
+/// elsewhere (stream-in, a long driver call) still trips it. In
+/// VIctory-NVIDIA every run on an RTX 5060 Laptop that ended at
+/// `+0x23cf683` had stood 30 s with its frames stopped first. The flag is
+/// set again every half second, as the title may clear it while it starts.
+/// Off by default: with it a real hang stays a hang instead of ending.
+fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
+    if !std::env::var("ROCKSTCHE_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    let Some(flag) = rockstche_loader::watchdog_quit_flag(base, hash) else {
+        eprintln!("ROCKSTCHE_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone");
+        return;
+    };
+    eprintln!("ROCKSTCHE_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
+    let started = std::thread::Builder::new().name("rockstche-watchdog-off".to_owned()).spawn(move || loop {
+        // SAFETY: a byte of the image's writable data (the flag the
+        // watchdog reads), found by `watchdog_quit_flag`.
+        let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+        byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+    if let Err(error) = started {
+        eprintln!("ROCKSTCHE_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
     }
 }

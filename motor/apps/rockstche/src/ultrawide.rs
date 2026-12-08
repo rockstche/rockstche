@@ -320,7 +320,7 @@ pub fn apply(base: usize, series_s: bool, (w, h): (u32, u32)) {
 
     // The UI root (and the screen map tied to it) is left as the title has
     // it: with the root at 2160 rows the start and loading screens draw
-    // into the top left two thirds; without it they
+    // into the top left two thirds (upstream issue 788); without it they
     // fill the output and the HUD stands right (tested at 3440x1440).
     // `ROCKSTCHE_UW_UI_ROOT=1` patches it as before.
     let ui_root = std::env::var("ROCKSTCHE_UW_UI_ROOT").is_ok_and(|v| v.trim() == "1");

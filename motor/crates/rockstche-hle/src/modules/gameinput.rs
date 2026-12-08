@@ -24,6 +24,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+pub mod mnk;
 pub mod mouse;
 mod playstation;
 mod script;
@@ -257,7 +258,8 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     if HELD.swap(held, Ordering::Relaxed) != held && held {
         rockstche_gpu::overlay::perf::toggle();
     }
-    keys.retain(|k| k.virtual_key != F3);
+    // F1 is the mouse-and-keyboard switch (`lifecycle`): not the title's either.
+    keys.retain(|k| k.virtual_key != F3 && k.virtual_key != 0x70);
     keys
 }
 
@@ -732,7 +734,15 @@ impl State {
         let any_pad = pads.iter().any(Option::is_some);
         // Until a host pad has pressed something: with a pad in the user's
         // hands the keyboard is a keyboard.
-        let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { fallback(&keys) };
+        // With mouse and keyboard on (`mnk`) the keys and the mouse always
+        // press the pad, a host pad or not.
+        let typed = if mnk::enabled() {
+            mnk::pad(&keys)
+        } else if HOST_PAD_USED.load(Ordering::Relaxed) {
+            PadState::default()
+        } else {
+            fallback(&keys)
+        };
         for (slot, pad) in pads.into_iter().enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1520,10 +1530,9 @@ mod host {
                 self.packets.gone(slot);
             }
             // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
-            let empty_before = (0..slot)
-                .filter(|&i| !CONNECTED[i].load(Ordering::Relaxed))
-                .count();
-            if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
+            if let Some((ps_id, ps_pad)) = super::playstation::hid_for_slot(slot, &self.ps_cache, |i| {
+                PS_SLOT_IDS[i].load(Ordering::Relaxed)
+            }) {
                 PS_SLOT_IDS[slot].store(ps_id, Ordering::Relaxed);
                 return Some(ps_pad);
             }

@@ -33,6 +33,8 @@ pub enum Target {
     /// The driver's low latency mode (`rockstche_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// AMD Radeon Anti-Lag 2 (`rockstche_gpu::antilag`): 0 off, 1 on.
+    AntiLag2,
     /// What answers the title's upscaler (`rockstche_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -41,6 +43,9 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`rockstche_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    /// The window as a borderless one over its monitor (`rockstche_gpu::host::ask_borderless`):
+    /// 0 off, 1 on.
+    Borderless,
     /// The pictures frame generation makes to each of the title's frames
     /// (`rockstche_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -49,12 +54,11 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`rockstche_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
-    /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
-    /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
-    NvapiCvv,
     /// The title's first-person view (`rockstche_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// Mouse and keyboard as in the original port (`rockstche_hle` `gameinput::mnk`): 0 off, 1 on.
+    MnkMouse,
     /// Display language for the layer's menu, overlay and advisor
     /// (`rockstche_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -66,6 +70,8 @@ pub enum Target {
     /// `ask_filter`): 0 smart sharpening, 1 vibrance, 2 contrast, 3 colour
     /// band smoothing; 0 off.
     Filter(u8),
+    /// The F10 menu in a window at the right side, the game in view (`rockstche_gpu::overlay`).
+    MenuWindow,
 }
 
 impl Target {
@@ -79,14 +85,17 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::Reflex => Some("on"),
+            Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
-            Target::NvapiCvv => Some("off"),
-            Target::Language => Some("auto"),
+            Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::Filter(_) => Some("0"),
+            Target::MenuWindow => Some("off"),
+            Target::MnkMouse => Some("off"),
         }
     }
 
@@ -97,15 +106,18 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
+            | Target::Borderless
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Filter(_)
+            | Target::MenuWindow
+            | Target::MnkMouse
             | Target::Language => false,
         }
     }
@@ -229,8 +241,7 @@ pub const SETTINGS: &[Setting] = &[
             c("tr", 4.0),
             c("zh-CN", 5.0),
             c("zh-TW", 6.0),
-            c("es", 7.0),
-            c("pt-BR", 8.0),
+            c("pt-BR", 7.0),
         ],
         when: When::Now,
         env: Some("ROCKSTCHE_LANGUAGE"),
@@ -289,9 +300,10 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: native 1 (the upscaler only smooths edges: FSR native AA, DLAA), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
         target: Target::UpscalerScale,
         choices: &[
+            c("native", 1.0),
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
             c("performance", 0.5),
@@ -347,6 +359,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("ROCKSTCHE_EXPOSURE"),
     },
     Setting {
+        key: "borderless",
+        page: Page::Picture,
+        label: "Borderless fullscreen",
+        about: "The window as a borderless one over its whole monitor (on), or a window with its frame (off). Alt+Enter switches too.",
+        target: Target::Borderless,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("ROCKSTCHE_BORDERLESS"),
+    },
+    Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
@@ -360,9 +382,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, or MVFG, the layer's own (any card, up to 4x). Each works with either upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, or AMD FSR's. Either works with either upscaler.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0)],
         when: When::Now,
         env: Some("ROCKSTCHE_FRAME_GENERATOR"),
     },
@@ -377,6 +399,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("ROCKSTCHE_REFLEX"),
     },
     Setting {
+        key: "antilag2",
+        page: Page::Picture,
+        label: "AMD Anti-Lag 2",
+        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. AMD cards. Off by itself while frame generation runs.",
+        target: Target::AntiLag2,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("ROCKSTCHE_ANTILAG2"),
+    },
+    Setting {
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
@@ -387,16 +419,6 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("ROCKSTCHE_TEXTURE_DETAIL"),
     },
     Setting {
-        key: "nvapi_cvv",
-        page: Page::Picture,
-        label: "NVAPI CPU-Visible VRAM (CVV)",
-        about: "Opt-in NVIDIA NVAPI CPU-visible VRAM for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 GPU_UPLOAD is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50). Off by default; takes effect on next start.",
-        target: Target::NvapiCvv,
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Start("host GPU upload buffers are chosen once at device startup"),
-        env: Some("ROCKSTCHE_CVV"),
-    },
-    Setting {
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
@@ -405,6 +427,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("ROCKSTCHE_FIRST_PERSON"),
+    },
+    Setting {
+        key: "mnk_mouse",
+        page: Page::Picture,
+        label: "Mouse and keyboard",
+        about: "The mouse turns the camera 1:1 and keys come from bindings.ini (the original format). Click into the window to capture the mouse; F6 lets it go; [ and ] change the sensitivity. Off: the mouse turns the right stick as before.",
+        target: Target::MnkMouse,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("ROCKSTCHE_MNK"),
     },
     Setting {
         key: "scaling_mode",
@@ -433,7 +465,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "taa",
         page: Page::Picture,
         label: "Temporal anti-aliasing",
-        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on (1 is the title's default).",
+        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on (1 is the title's default; automatically 0 when DLSS, FSR, or DittoSR is active unless overridden here or by ROCKSTCHE_KEEP_GAME_TAA=1).",
         // graphics.taa: frame_settings_apply_sharpen_taa_fsr (> 0, == 1).
         target: field(0x4CC, Kind::I32),
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
@@ -501,6 +533,16 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x664, Kind::U32),
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
         when: When::Reset,
+        env: None,
+    },
+    Setting {
+        key: "menu_window",
+        page: Page::Picture,
+        label: "Menu in a window",
+        about: "The menu in a window at the right side of the screen, the game in view beside it: what a graphics setting changes shows at once.",
+        target: Target::MenuWindow,
+        choices: SWITCH,
+        when: When::Now,
         env: None,
     },
     Setting {

@@ -7,7 +7,8 @@ ANTES DE COMECAR
 ----------------
 - Espere os shaders terminarem de montar (a contagem no alto da tela) e
   clique com o botao esquerdo dentro da janela do jogo para prender o mouse.
-- Para soltar o mouse: F10 (abre as configuracoes do motor) ou Alt + Tab.
+- Para soltar o mouse: F6, F10 (abre as configuracoes do motor) ou Alt + Tab.
+- F1 liga e desliga o mouse e teclado (para jogar so no controle, por exemplo).
 - Se um controle estiver ligado, ele tambem funciona (Xbox, DualSense e DualShock 4).
 
 
@@ -44,6 +45,8 @@ Esc                              Menu            Fechar / pausar
 
 TECLAS DO MOTOR (nao sao do jogo)
 ---------------------------------
+F1                               Liga / desliga mouse e teclado
+F6                               Solta / prende o mouse
 F10                              Configuracoes do ROCKSTCHE (solta o mouse)
 F3                               Mostra / esconde o painel de desempenho
 Alt + Enter                      Troca entre janela e tela cheia

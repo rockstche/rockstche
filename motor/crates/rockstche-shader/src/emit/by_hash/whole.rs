@@ -2,6 +2,18 @@
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
+    // CS_ShadowRenderTiledMiscCB (8 x 16 threads: one 16 x 16-pixel tile of checkerboarded
+    // local-light shadows per group, two console waves). Its stripped form (deep
+    // `without_skips`, the two host waves exchanging) translates but stands on an RTX 5070 Ti
+    // (driver 621.24) as 16 x 16-pixel blocks in every local-light shadow (issue #391: the
+    // "staircase" tiles); leaving the program out of the run (ROCKSTCHE_LEAVE_OUT) removes them,
+    // and the plain, PPPC and CBPPPC variants left out change nothing in the same scene.
+    // As the console runs it, with each thread carrying two console lanes, the wave-wide
+    // values (the first lane's tile word at 0x70-0xfc, `s_bcnt1` of VCC at 0x2adc and 0x4cf8
+    // deciding the extra depth samples, the flag-word epilogue at 0x54b4-0x555c) are the
+    // whole console wave's with no exchange.
+    (0x804b342cb4b9d1e9, Rule::LanePairs),
+
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
     // - 0x7128-0x7364: six reductions over all 64 lanes (`s_or_saveexec_b64 s16, -1`, DPP
@@ -223,4 +235,17 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // CS_CalcRasterClassificationListCounts (eae3498e6553afa8) and its two siblings
+    // (67353810417f6c19, 4e9b58cc637d9272): 1024 threads to a group, 896 or 928 dwords of LDS,
+    // and the lane numbering of `v_mbcnt` over the whole console wave, with masks read as data
+    // around it. Every other form leaves them at 64 lanes (their LDS accesses sit in lane
+    // branches no meeting can be placed around), which a host of 32-lane waves refuses
+    // (E_INVALIDARG on an RTX 5060 Ti, "Shader wants wave lane count of 64 but maximum wave
+    // lane count for device is 32"): the dispatch is dropped every frame and the sun's direct
+    // light is missing, the scene looking overcast (rockstche-amd issue 177). With two console
+    // lanes per host thread each host wave is a console wave, and the sun comes back (the
+    // opening's cell, the boat at sea).
+    (0xeae3498e6553afa8, Rule::LanePairs),
+    (0x67353810417f6c19, Rule::LanePairs),
+    (0x4e9b58cc637d9272, Rule::LanePairs),
 ]
