@@ -1930,6 +1930,8 @@ fn create() -> windows::core::Result<Host> {
         }
         // The high-performance adapter with enhanced barriers (#852).
         let device = create_host_device()?;
+        // Before anything else has a static sampler.
+        crate::pipeline::samplers::prime(&device);
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         // The runtime's background work (the driver compiling shaders again
