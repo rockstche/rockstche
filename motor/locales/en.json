@@ -107,6 +107,8 @@
     "setting.menu_window.label": "Menu in a window",
     "setting.filter_visual_lab.about": "The player's own filter, calibrated on captures of the game: adaptive sharpening that spares flat areas and strong edges, a luminance curve (contrast, lifted shadows), selective colour and protected highlights. Before the interface; off by default.",
     "setting.filter_visual_lab.label": "Visual Lab (test)",
+    "setting.filter_visual_lab_profile.about": "Which of the lab's profiles the Visual Lab uses, apart from its strength: Lighting (calibrated on captures of the game) or Photographic (fitted on real photographs: lighter sharpening, softer contrast and shadows, a little more colour). Only with the Visual Lab above 0.",
+    "setting.filter_visual_lab_profile.label": "Visual Lab profile",
     "setting.filter_deband.about": "Smooths the steps (bands) that show in skies, fog and dark gradients, with a faint grain that hides what is left.",
     "setting.filter_deband.label": "Smooth colour bands",
     "setting.filter_vibrance.about": "More colour where the picture has little, leaving colours that are already strong (and skin) almost as they are.",

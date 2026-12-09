@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.14.1** (09/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.15.0** (09/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -229,6 +229,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.15.0** (09/12/2026): Partidas longas: o jogo reserva 8 GB de RAM para o Windows nao tirar memoria dele depois de 1 hora (travava e caia para 10 FPS). F10 > MELHORIAS: novo Perfil do Laboratorio Visual (Iluminacao ou Fotografico). Launcher: em Configuracoes > Jogo e cache da para escolher em qual disco ficam os shaders (e mover os que ja existem); o Verificar e corrigir agora baixa o pacote completo sozinho quando o download veio incompleto. RTX 20/30: escolher DLSS FG usa a geracao de quadros do FSR. O log agora diz por que o upscaler nao entrou.
 - **1.14.1** (09/12/2026): Correcao para placas NVIDIA: as configuracoes de textura dos shaders ficam sempre na mesma ordem a cada abertura (antes, da segunda abertura em diante, podiam vir trocadas: sombras em blocos, texturas escuras, possivel queda). Os shaders da NVIDIA compilam de novo uma vez. Em placas AMD nada muda. Quem tiver queda na NVIDIA: coloque a linha RTCHE_JOGO_ROCKSTCHE_D3D12_DRED=1 no arquivo %LOCALAPPDATA%\ScarlettPC\scarlett-pc-settings.txt e mande o log da proxima queda. No momento e so amd porem vou ajustar para funcionar em nvidea tambem.
 - **1.14.0** (08/12/2026): Laboratorio Visual (teste) no menu F10, aba MELHORIAS: filtro de melhoria de imagem, de 0 (desligado, padrao) a 1. Correcao parcial do rastro de texturas em blocos e do brilho estourado em vidro e luzes (os shaders do vidro e das luzes voltaram ao jeito do motor antigo): o rastro diminuiu, ainda estamos procurando o resto. Geracao de quadros desligada no F10 tambem pausa o XeSS FG. Alguns shaders recompilam na primeira abertura. No momento e so amd porem vou ajustar para funcionar em nvidea tambem.
 - **1.13.1** (08/12/2026): Agora o pacote ja vem com as DLLs da Intel do XeSS (pasta xess, com a licenca da Intel): no launcher, Geracao de quadros, XeSS FG 2x/3x/4x (com XeLL) funciona direto. Quem tem a 1.13.0 recebe pelo launcher. No momento e so amd porem vou ajustar para funcionar em nvidea tambem.

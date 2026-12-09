@@ -19,6 +19,7 @@
 #include <dxgi.h>
 #pragma comment(lib, "dxgi.lib")
 #include <algorithm>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -41,6 +42,7 @@ constexpr int SavesFolderButton = 117;
 constexpr int ProfilesCombo = 118;
 constexpr int ErrorLogsButton = 119;
 constexpr int VerifyButton = 120;
+constexpr int ShaderDiskCombo = 121;
 // Tabs (Jogar, Configurações, Perfis), the settings' sections, and the
 // links of the play page's cards.
 constexpr int TabFirst = 401;
@@ -140,7 +142,7 @@ constexpr Section Sections[SideCount] = {
     {L"Tela e saída", L"TELA E SAÍDA", L"Janela, limite de FPS e painel de desempenho", 3},
     {L"Renderização", L"RENDERIZAÇÃO", L"Resolução, upscaler, memória da placa e geração de quadros", 4},
     {L"Controles", L"CONTROLES", L"Mouse e mod menu", 3},
-    {L"Jogo e cache", L"JOGO E CACHE", L"Pasta do jogo, shaders, registros e arquivos", 4},
+    {L"Jogo e cache", L"JOGO E CACHE", L"Pasta do jogo, shaders, registros, arquivos e disco dos shaders", 5},
 };
 
 std::filesystem::path LauncherFolder()
@@ -287,6 +289,78 @@ void SaveGameFolder(const std::filesystem::path& path)
         DeleteFileW(temporary);
         throw std::runtime_error("folder setting save failed");
     }
+}
+
+// A line of the profile (KEY=VALUE, the last one counts), or "".
+std::string ProfileValue(const std::string& key)
+{
+    std::ifstream input(ProfileFolder() / L"scarlett-pc-settings.txt", std::ios::binary);
+    std::string value;
+    for (std::string line; std::getline(input, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (IsSettingLine(line, key)) value = line.substr(key.size() + 1);
+    }
+    return value;
+}
+
+// Sets (or, with "", takes away) a line of the profile.
+void SetProfileValue(const std::string& key, const std::string& value)
+{
+    const auto folder = ProfileFolder();
+    const auto profile = folder / L"scarlett-pc-settings.txt";
+    std::string contents;
+    {
+        std::ifstream input(profile, std::ios::binary);
+        for (std::string line; std::getline(input, line);) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!IsSettingLine(line, key)) contents += line + "\r\n";
+        }
+    }
+    if (!value.empty()) contents += key + "=" + value + "\r\n";
+    std::filesystem::create_directories(folder);
+    wchar_t temporary[MAX_PATH]{};
+    if (!GetTempFileNameW(folder.c_str(), L"set", 0, temporary)) {
+        throw std::runtime_error("temporary profile unavailable");
+    }
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    output << contents;
+    output.close();
+    if (!output || !MoveFileExW(temporary, profile.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temporary);
+        throw std::runtime_error("profile save failed");
+    }
+}
+
+// Where the engine keeps the shaders it made (with the pipelines and the
+// DirectStorage store): RTCHE_SHADERS_DISCO=<letter> in the profile puts
+// them in <letter>:\ROCKSTCHE-shaders; none, in the profile folder.
+constexpr char ShaderDiskKey[] = "RTCHE_SHADERS_DISCO";
+
+std::filesystem::path ShaderFolder(const std::string& disk)
+{
+    if (disk.empty()) return ProfileFolder() / L"cache-rtche";
+    return std::filesystem::path(std::wstring(1, static_cast<wchar_t>(disk[0])) + L":\\ROCKSTCHE-shaders");
+}
+
+// The PC's fixed disks other than Windows' own, with their free space.
+struct Disk { wchar_t letter; unsigned long long freeGB; };
+std::vector<Disk> OtherDisks()
+{
+    std::vector<Disk> disks;
+    wchar_t system = 0;
+    try { system = static_cast<wchar_t>(towupper(ProfileFolder().wstring()[0])); } catch (const std::exception&) {}
+    const DWORD mask = GetLogicalDrives();
+    for (int i = 0; i < 26; ++i) {
+        if (!(mask & (1u << i))) continue;
+        const wchar_t letter = static_cast<wchar_t>(L'A' + i);
+        if (letter == system) continue;
+        const std::wstring root = std::wstring(1, letter) + L":\\";
+        if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED) continue;
+        ULARGE_INTEGER free{};
+        if (!GetDiskFreeSpaceExW(root.c_str(), &free, nullptr, nullptr)) continue;
+        disks.push_back({letter, free.QuadPart >> 30});
+    }
+    return disks;
 }
 
 bool VictoryIsRunning()
@@ -524,8 +598,10 @@ std::vector<PackageFile> PackageList()
     }
     if (files.empty()) {
         // No list (an older package): what the engine cannot start without.
+        // arquivos.txt itself too: without it the package is incomplete (a
+        // download of only part of it), and the repair puts back all of it.
         for (const wchar_t* name : {L"ROCKSTCHE-motor.exe", L"D3D12\\D3D12Core.dll", L"D3D12\\d3d12SDKLayers.dll",
-                                    L"msvcp140.dll", L"vcruntime140.dll", L"vcruntime140_1.dll", L"versao.txt"}) {
+                                    L"msvcp140.dll", L"vcruntime140.dll", L"vcruntime140_1.dll", L"versao.txt", L"arquivos.txt"}) {
             files.push_back({name, 0});
         }
     }
@@ -557,12 +633,30 @@ DWORD WINAPI RepairFiles(LPVOID parameter)
     std::filesystem::remove_all(unpacked, error);
     std::filesystem::create_directories(unpacked, error);
     DeleteFileW(zip.c_str());
+    auto* result = new std::wstring;
+    // No versao.txt (a download of only part of the package): the newest
+    // version on GitHub.
+    if (job->version.empty()) {
+        const auto json = std::filesystem::path(temp) / L"rockstche-verificar.json";
+        const std::wstring api = L"https://api.github.com/repos/rockstche/rockstche/releases/latest?t=" +
+                                 std::to_wstring(GetTickCount64());
+        if (SUCCEEDED(URLDownloadToFileW(nullptr, api.c_str(), json.c_str(), 0, nullptr))) {
+            std::ifstream input(json, std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            input.close();
+            std::wstring tag = JsonValue(text, "tag_name");
+            if (!tag.empty() && (tag[0] == L'v' || tag[0] == L'V')) tag.erase(0, 1);
+            job->version = tag;
+        }
+        DeleteFileW(json.c_str());
+    }
     const std::wstring url = L"https://github.com/rockstche/rockstche/releases/download/v" + job->version +
                              L"/rockstche-v" + job->version + L".zip";
-    auto* result = new std::wstring;
-    if (FAILED(URLDownloadToFileW(nullptr, url.c_str(), zip.c_str(), 0, nullptr))) {
+    if (job->version.empty()) {
+        *result = L"Não consegui saber a versão mais recente no GitHub. Confira a internet e tente de novo.";
+    } else if (FAILED(URLDownloadToFileW(nullptr, url.c_str(), zip.c_str(), 0, nullptr))) {
         *result = L"Não consegui baixar o pacote da versão " + job->version +
-                  L". Confira a internet e tente de novo, ou baixe o pacote completo no GitHub.";
+                  L". Confira a internet e tente de novo.";
     } else {
         std::wstring command = L"tar.exe -xf \"" + zip.wstring() + L"\" -C \"" + unpacked.wstring() + L"\"";
         STARTUPINFOW startup{sizeof(startup)};
@@ -572,23 +666,46 @@ DWORD WINAPI RepairFiles(LPVOID parameter)
             CloseHandle(process.hThread);
             CloseHandle(process.hProcess);
         }
-        const auto folder = LauncherFolder();
-        int fixed = 0;
-        std::wstring failed;
-        for (const auto& name : job->missing) {
-            const auto to = folder / name;
-            std::error_code copyError;
-            std::filesystem::create_directories(to.parent_path(), copyError);
-            if (std::filesystem::copy_file(unpacked / L"ROCKSTCHE" / name, to, std::filesystem::copy_options::overwrite_existing, copyError)) {
-                ++fixed;
-            } else {
-                failed += L"\n" + name;
+        // The package's folder in the zip (ROCKSTCHE), or wherever its engine is.
+        std::filesystem::path base = unpacked / L"ROCKSTCHE";
+        if (!std::filesystem::is_regular_file(base / L"ROCKSTCHE-motor.exe", error)) {
+            base = unpacked;
+            for (const auto& entry : std::filesystem::directory_iterator(unpacked, error)) {
+                if (std::filesystem::is_regular_file(entry.path() / L"ROCKSTCHE-motor.exe", error)) base = entry.path();
             }
         }
-        *result = std::to_wstring(fixed) + L" de " + std::to_wstring(job->missing.size()) + L" arquivo(s) reposto(s).";
+        // Everything of the full package that is missing here or of another
+        // size: what was named missing, and all the rest a partial download
+        // left out. The running launcher stays (its update comes by itself).
+        const auto folder = LauncherFolder();
+        int fixed = 0, wanted = 0;
+        std::wstring failed;
+        for (auto it = std::filesystem::recursive_directory_iterator(base, error);
+             it != std::filesystem::recursive_directory_iterator(); it.increment(error)) {
+            if (error || !it->is_regular_file(error)) continue;
+            const auto relative = std::filesystem::relative(it->path(), base, error);
+            if (error || relative.empty()) continue;
+            if (_wcsicmp(relative.c_str(), L"ROCKSTCHE.exe") == 0) continue;
+            const auto to = folder / relative;
+            std::error_code sizeError;
+            const auto have = std::filesystem::file_size(to, sizeError);
+            const bool named = std::any_of(job->missing.begin(), job->missing.end(),
+                                           [&](const std::wstring& name) { return _wcsicmp(name.c_str(), relative.c_str()) == 0; });
+            if (!named && !sizeError && have == it->file_size(error)) continue;
+            ++wanted;
+            std::error_code copyError;
+            std::filesystem::create_directories(to.parent_path(), copyError);
+            if (std::filesystem::copy_file(it->path(), to, std::filesystem::copy_options::overwrite_existing, copyError)) {
+                ++fixed;
+            } else {
+                failed += L"\n" + relative.wstring();
+            }
+        }
+        *result = L"Pacote " + job->version + L" baixado: " + std::to_wstring(fixed) + L" de " + std::to_wstring(wanted) +
+                  L" arquivo(s) que faltavam foram colocados na pasta do ROCKSTCHE.";
         if (!failed.empty()) {
-            *result += L"\n\nNão consegui repor:" + failed +
-                       L"\n\nConfira se o antivírus não está apagando esses arquivos, ou baixe o pacote completo no GitHub.";
+            *result += L"\n\nNão consegui colocar:" + failed +
+                       L"\n\nConfira se o antivírus não está apagando esses arquivos e tente de novo.";
         }
     }
     DeleteFileW(zip.c_str());
@@ -728,7 +845,7 @@ std::vector<Issue> Diagnose()
     // The engine's files, and an update that did not finish.
     size_t total = 0;
     if (const auto missing = MissingFiles(&total); !missing.empty()) {
-        issues.push_back({std::to_wstring(missing.size()) + L" arquivo(s) do motor faltando ou danificados: baixo só esses do GitHub.", Fix::Files, {}});
+        issues.push_back({std::to_wstring(missing.size()) + L" arquivo(s) do ROCKSTCHE faltando ou danificados: baixo o pacote completo do GitHub e coloco tudo o que faltar.", Fix::Files, {}});
     }
     if (fs::exists(LauncherFolder() / L"atualizacao-falhou.txt", error)) {
         issues.push_back({L"A última atualização automática não terminou: confiro os arquivos de novo.", Fix::UpdateMarker, {}});
@@ -874,12 +991,13 @@ void CheckAndFix(HWND window, int button)
     }
     InvalidateRect(window, nullptr, FALSE);
     const auto missing = files ? MissingFiles(nullptr) : std::vector<std::wstring>{};
-    if (!missing.empty() && !appVersion.empty()) {
+    if (!missing.empty()) {
+        // The full package is downloaded and everything missing put in place,
+        // even for a download that left most of it out.
         StartRepair(window, button, missing);
         return;
     }
     std::wstring report = std::to_wstring(done) + L" ajuste(s) feito(s).";
-    if (!missing.empty()) report += L" Faltam arquivos: baixe o pacote completo no GitHub e extraia por cima desta pasta.";
     if (!manual.empty()) report += L"\n\nAinda falta você fazer:" + manual;
     MessageBoxW(window, report.c_str(), title, MB_OK | MB_ICONINFORMATION);
     SetStatus(window, std::to_wstring(done) + L" ajuste(s) feito(s) pelo Verificar e corrigir.", {});
@@ -888,8 +1006,8 @@ void CheckAndFix(HWND window, int button)
 void StartRepair(HWND window, int button, const std::vector<std::wstring>& missing)
 {
     EnableWindow(GetDlgItem(window, button), FALSE);
-    SetStatus(window, L"Baixando o pacote " + appVersion + L" para repor " + std::to_wstring(missing.size()) +
-                          L" arquivo(s)... (pode levar alguns minutos)", {});
+    SetStatus(window, L"Baixando o pacote completo " + (appVersion.empty() ? std::wstring(L"mais recente") : appVersion) +
+                          L" para colocar o que falta... (pode levar alguns minutos)", {});
     auto* job = new VerifyJob{window, appVersion, missing};
     if (HANDLE thread = CreateThread(nullptr, 0, RepairFiles, job, 0, nullptr)) {
         CloseHandle(thread);
@@ -1339,6 +1457,20 @@ void Launch(HWND window, bool preload)
                                L"VICTORY_DATA_DIR", L"VICTORY_LOG", L"VICTORY_LOG_FILE",
                                L"VICTORY_FIDELITYFX_DIR", L"VICTORY_STREAMLINE_DIR"}) {
         SetEnvironmentVariableW(name, nullptr);
+    }
+    // The disk chosen for the shaders (Jogo e cache): the engine's cache
+    // folder there; if that disk is gone, the profile folder's.
+    {
+        const auto disk = ProfileValue(ShaderDiskKey);
+        std::error_code error;
+        const auto shaders = ShaderFolder(disk);
+        const bool there = !disk.empty() && std::filesystem::create_directories(shaders, error) | std::filesystem::is_directory(shaders, error);
+        SetEnvironmentVariableW(L"ROCKSTCHE_CACHE_DIR", there ? shaders.c_str() : nullptr);
+        if (!disk.empty() && !there) {
+            MessageBoxW(window, (L"O disco " + std::wstring(1, static_cast<wchar_t>(disk[0])) +
+                                 L": escolhido para os shaders não está disponível. Desta vez eles ficam na pasta do usuário.").c_str(),
+                        L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
+        }
     }
     // A mod menu loader beside the engine runs before the engine's own code, so
     // what it reads comes from here: ROCKSTCHE_MODMENU, and the NAME=VALUE lines
@@ -1891,6 +2023,8 @@ void PaintSettings(HWND window, Gdiplus::Graphics& g)
         row(1, L"Shaders", L"Prepara os shaders antes de jogar. Faça depois de atualizar o ROCKSTCHE ou o driver de vídeo.");
         row(2, L"Registros das partidas", L"Os logs de cada partida: servem para achar a causa de travadas.");
         row(3, L"Verificar e corrigir", L"Confere arquivos, pasta do jogo e ajustes do Windows. Corrige sozinho o que for simples e diz o que você precisa fazer.");
+        row(4, L"Disco dos shaders", L"Onde ficam os shaders prontos (alguns GB). Num SSD com espaço livre o jogo trava menos. Ao trocar, dá para mover os que já existem.");
+        return; // no summary under this section: its rows fill the page
     } else {
         int r = 0;
         for (int i = 0; i < SettingCount; ++i) {
@@ -2282,7 +2416,7 @@ void GoTo(HWND window, int page, int section)
     for (int id : {SaveProfileCombo, LinkProfiles, LinkSettings, LinkShaders, LinkFolder}) show(id, page == 0);
     for (int i = 0; i < SideCount; ++i) show(SideFirst + i, page == 1);
     for (int i = 0; i < SettingCount; ++i) show(GraphicsFirst + i, page == 1 && Settings[i].section == currentSection);
-    for (int id : {PathField, BrowseButton, PreloadButton, LogsButton, VerifyButton}) show(id, page == 1 && currentSection == 3);
+    for (int id : {PathField, BrowseButton, PreloadButton, LogsButton, VerifyButton, ShaderDiskCombo}) show(id, page == 1 && currentSection == 3);
     for (int id : {ProfilesCombo, NewProfileButton, ImportSaveButton, SavesFolderButton}) show(id, page == 2);
     for (int i = 0; i < TabCount; ++i) InvalidateRect(GetDlgItem(window, TabFirst + i), nullptr, FALSE);
     for (int i = 0; i < SideCount; ++i) InvalidateRect(GetDlgItem(window, SideFirst + i), nullptr, FALSE);
@@ -2337,6 +2471,120 @@ void DefaultStatus()
     try { profile = ActiveProfile(); } catch (const std::exception&) {}
     statusText = L"Perfil de save: " + profile + L".  F10 no jogo abre as configurações, F3 mostra os FPS.";
     statusTitle.clear();
+}
+
+// The disks listed in the shaders' list, after "Padrão" (index 0).
+std::vector<Disk> shaderDisks;
+
+// Fills the shaders' disk list and selects the saved disk.
+void FillShaderDisks(HWND window)
+{
+    HWND combo = GetDlgItem(window, ShaderDiskCombo);
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    std::wstring system = L"C";
+    try { system = ProfileFolder().wstring().substr(0, 1); } catch (const std::exception&) {}
+    SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>((L"Padrão (" + system + L":, pasta do usuário)").c_str()));
+    shaderDisks = OtherDisks();
+    std::string saved;
+    try { saved = ProfileValue(ShaderDiskKey); } catch (const std::exception&) {}
+    int selected = 0;
+    for (size_t i = 0; i < shaderDisks.size(); ++i) {
+        const auto& disk = shaderDisks[i];
+        const std::wstring text = std::wstring(1, disk.letter) + L":  ·  " + std::to_wstring(disk.freeGB) + L" GB livres";
+        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
+        if (!saved.empty() && towupper(static_cast<wchar_t>(saved[0])) == disk.letter) selected = static_cast<int>(i) + 1;
+    }
+    if (!saved.empty() && selected == 0) {
+        // Chosen before and not here now (a disk taken out): said so in the list.
+        const std::wstring text = std::wstring(1, static_cast<wchar_t>(saved[0])) + L":  ·  não encontrado";
+        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
+        shaderDisks.push_back({static_cast<wchar_t>(towupper(static_cast<wchar_t>(saved[0]))), 0});
+        selected = static_cast<int>(shaderDisks.size());
+    }
+    SendMessageW(combo, CB_SETCURSEL, selected, 0);
+}
+
+// The shaders' disk chosen in the list: the made shaders are moved there
+// (if the player wants), then the profile says where they are.
+void ChangeShaderDisk(HWND window)
+{
+    HWND combo = GetDlgItem(window, ShaderDiskCombo);
+    const auto selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+    const std::string to = selected > 0 && static_cast<size_t>(selected) <= shaderDisks.size()
+        ? std::string(1, static_cast<char>(shaderDisks[selected - 1].letter)) : std::string{};
+    const std::string from = ProfileValue(ShaderDiskKey);
+    if (to == from) return;
+    if (VictoryIsRunning()) {
+        MessageBoxW(window, L"Feche o jogo (ou o pré-carregamento) antes de trocar o disco dos shaders.", L"ROCKSTCHE", MB_OK | MB_ICONINFORMATION);
+        FillShaderDisks(window);
+        return;
+    }
+    const auto source = ShaderFolder(from);
+    const auto target = ShaderFolder(to);
+    std::error_code error;
+    std::filesystem::create_directories(target, error);
+    if (!std::filesystem::is_directory(target, error)) {
+        MessageBoxW(window, (L"Não consegui criar a pasta " + target.wstring() + L". Escolha outro disco.").c_str(), L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
+        FillShaderDisks(window);
+        return;
+    }
+    const bool made = std::filesystem::is_directory(source, error) && !std::filesystem::is_empty(source, error);
+    if (made) {
+        const std::wstring ask = L"Mover os shaders já prontos para " + target.wstring() + L"?\n\n"
+            L"Sim: move tudo (pode levar alguns minutos; não precisa compilar de novo).\n"
+            L"Não: começa do zero no disco novo (a primeira partida compila os shaders de novo).";
+        const int answer = MessageBoxW(window, ask.c_str(), L"ROCKSTCHE - disco dos shaders", MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (answer == IDCANCEL) {
+            FillShaderDisks(window);
+            return;
+        }
+        if (answer == IDYES) {
+            // Room for them on the new disk first (with 1 GB to spare).
+            SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+            SetStatus(window, L"Calculando o tamanho dos shaders...");
+            UpdateWindow(window);
+            unsigned long long size = 0;
+            for (auto it = std::filesystem::recursive_directory_iterator(source, error);
+                 it != std::filesystem::recursive_directory_iterator(); it.increment(error)) {
+                if (!error && it->is_regular_file(error)) size += it->file_size(error);
+            }
+            ULARGE_INTEGER free{};
+            if (GetDiskFreeSpaceExW(target.root_path().c_str(), &free, nullptr, nullptr) && free.QuadPart < size + (1ull << 30)) {
+                const std::wstring full = L"Os shaders ocupam " + std::to_wstring(size >> 30) + L" GB e o disco " +
+                    target.root_name().wstring() + L" tem só " + std::to_wstring(free.QuadPart >> 30) +
+                    L" GB livres. Libere espaço ou escolha outro disco.";
+                MessageBoxW(window, full.c_str(), L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
+                FillShaderDisks(window);
+                SetStatus(window, L"Disco dos shaders não trocado.");
+                return;
+            }
+            // Everything in the folder, into the new one (double-null ended lists).
+            std::wstring items = (source / L"*").wstring();
+            items.push_back(L'\0');
+            std::wstring into = target.wstring();
+            into.push_back(L'\0');
+            SHFILEOPSTRUCTW move{};
+            move.hwnd = window;
+            move.wFunc = FO_MOVE;
+            move.pFrom = items.c_str();
+            move.pTo = into.c_str();
+            move.fFlags = FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI;
+            move.lpszProgressTitle = L"ROCKSTCHE - movendo os shaders";
+            SetStatus(window, L"Movendo os shaders para " + target.wstring() + L"...");
+            const int result = SHFileOperationW(&move);
+            if (result != 0 || move.fAnyOperationsAborted) {
+                MessageBoxW(window, L"Os shaders não foram movidos inteiros. O disco continua o de antes; tente de novo.",
+                            L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
+                FillShaderDisks(window);
+                SetStatus(window, L"Disco dos shaders não trocado.");
+                return;
+            }
+            std::filesystem::remove(source, error); // only if it was left empty
+        }
+    }
+    SetProfileValue(ShaderDiskKey, to);
+    FillShaderDisks(window);
+    SetStatus(window, L"Disco dos shaders: " + target.wstring() + L". Vale ao abrir o jogo.");
 }
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -2404,6 +2652,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                             controlX, TopH + 62 + 152 + 19, 330, 40, LogsButton), Background);
         SetUnder(AddControl(window, L"BUTTON", L"Verificar e corrigir", WS_TABSTOP | BS_OWNERDRAW,
                             controlX, TopH + 62 + 228 + 19, 330, 40, VerifyButton), Background);
+        HWND disks = AddControl(window, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                controlX, TopH + 62 + 304 + 22, 330, 300, ShaderDiskCombo);
+        DarkControl(disks);
+        SendMessageW(disks, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 24);
+        try { FillShaderDisks(window); } catch (const std::exception&) {}
         // Perfis.
         HWND profiles = AddControl(window, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
                                    40, TopH + 160, 360, 300, ProfilesCombo);
@@ -2569,6 +2822,17 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 SetStatus(window, L"Não foi possível salvar a configuração.", L"ERRO AO SALVAR");
             }
             InvalidateRect(window, nullptr, FALSE);
+            return 0;
+        }
+        // The shaders' disk: once a choice is made (the list closed on it),
+        // not while the list is gone through.
+        if (HIWORD(wParam) == CBN_SELENDOK && id == ShaderDiskCombo) {
+            try {
+                ChangeShaderDisk(window);
+            } catch (const std::exception&) {
+                MessageBoxW(window, L"Não foi possível trocar o disco dos shaders.", L"ROCKSTCHE", MB_OK | MB_ICONERROR);
+                try { FillShaderDisks(window); } catch (const std::exception&) {}
+            }
             return 0;
         }
         if (HIWORD(wParam) == CBN_SELCHANGE && (id == SaveProfileCombo || id == ProfilesCombo)) {

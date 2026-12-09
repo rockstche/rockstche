@@ -224,3 +224,122 @@ fn name_of(thread: HANDLE) -> String {
         text
     }
 }
+
+/// `ROCKSTCHE_PROFILE_STACKS=<seconds>`: that many seconds after the start and
+/// every minute after, the busiest threads (by processor time over two
+/// seconds) are sampled for four seconds, and where each was found most
+/// often goes to the log: the first frames of its stack, as `module+rva`,
+/// with the share of the samples. What a thread at half a core does the
+/// other half (a wait, and on what) shows there.
+pub fn profile_on_schedule() {
+    let Ok(at) = std::env::var("ROCKSTCHE_PROFILE_STACKS").map(|v| v.trim().parse::<f64>().unwrap_or(120.0)) else {
+        return;
+    };
+    let _ = std::thread::Builder::new().name("rockstche profile".to_owned()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs_f64(at.max(0.0)));
+        loop {
+            profile_once();
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    });
+}
+
+/// The process's other threads.
+fn other_threads() -> Vec<u32> {
+    // SAFETY: plain queries and a snapshot of this process's threads.
+    let (me, process, snapshot) =
+        unsafe { (GetCurrentThreadId(), GetCurrentProcessId(), CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)) };
+    let mut ids = Vec::new();
+    if snapshot == INVALID_HANDLE_VALUE {
+        return ids;
+    }
+    // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+    // SAFETY: `snapshot` is open; `entry` is sized.
+    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    while more {
+        if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
+            ids.push(entry.th32ThreadID);
+        }
+        // SAFETY: as above.
+        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: we opened it.
+    unsafe { CloseHandle(snapshot) };
+    ids
+}
+
+/// A thread's processor time so far, in 100 ns units.
+fn cpu_of(id: u32) -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetThreadTimes, THREAD_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a handle of our own process opened and closed here.
+    unsafe {
+        let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id);
+        if thread.is_null() {
+            return 0;
+        }
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut c, mut e, mut k, mut u) = (zero, zero, zero, zero);
+        let ok = GetThreadTimes(thread, &mut c, &mut e, &mut k, &mut u) != 0;
+        CloseHandle(thread);
+        let t = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+        if ok { t(k) + t(u) } else { 0 }
+    }
+}
+
+fn profile_once() {
+    const BUSIEST: usize = 4;
+    const SAMPLES: usize = 400;
+    const DEPTH: usize = 9;
+    let ids = other_threads();
+    let before: Vec<(u32, u64)> = ids.iter().map(|&id| (id, cpu_of(id))).collect();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let mut busy: Vec<(u32, u64)> = before.iter().map(|&(id, c)| (id, cpu_of(id).saturating_sub(c))).collect();
+    busy.sort_by(|a, b| b.1.cmp(&a.1));
+    busy.truncate(BUSIEST);
+    let mut found: Vec<std::collections::HashMap<Vec<u64>, u32>> = vec![Default::default(); busy.len()];
+    for _ in 0..SAMPLES {
+        for (slot, &(id, _)) in busy.iter().enumerate() {
+            // SAFETY: opens a thread of our own process.
+            let thread =
+                unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id) };
+            if thread.is_null() {
+                continue;
+            }
+            let (mut frames, _) = frames_of(thread);
+            // SAFETY: we opened it.
+            unsafe { CloseHandle(thread) };
+            frames.truncate(DEPTH);
+            *found[slot].entry(frames).or_default() += 1;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    for (slot, &(id, cpu)) in busy.iter().enumerate() {
+        let total: u32 = found[slot].values().sum::<u32>().max(1);
+        let mut rows: Vec<(&Vec<u64>, &u32)> = found[slot].iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(a.1));
+        // The innermost frame alone, summed: where the thread is, whatever called it.
+        let mut leaf: std::collections::HashMap<String, u32> = Default::default();
+        for (frames, n) in &found[slot] {
+            if let Some(pc) = frames.first() {
+                *leaf.entry(locate(*pc as usize)).or_default() += *n;
+            }
+        }
+        let mut leaf: Vec<(String, u32)> = leaf.into_iter().collect();
+        leaf.sort_by(|a, b| b.1.cmp(&a.1));
+        tracing::info!(
+            "profile: thread {id} ({:.0}% of a core): innermost {}",
+            cpu as f64 / 2e7 * 100.0,
+            leaf.iter().take(8).map(|(at, n)| format!("{at} {:.0}%", f64::from(*n) * 100.0 / f64::from(total))).collect::<Vec<_>>().join(", ")
+        );
+        for (frames, n) in rows.iter().take(6) {
+            tracing::info!(
+                "profile: thread {id} {:.0}%: {}",
+                f64::from(**n) * 100.0 / f64::from(total),
+                frames.iter().map(|pc| locate(*pc as usize)).collect::<Vec<_>>().join(" < ")
+            );
+        }
+    }
+}

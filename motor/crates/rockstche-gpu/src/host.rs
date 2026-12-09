@@ -13369,6 +13369,7 @@ impl Meter {
             );
             crate::cardzones::report();
             crate::shadow::memory_line();
+            crate::threadcpu::report(fps);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

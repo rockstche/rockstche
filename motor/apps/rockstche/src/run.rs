@@ -184,8 +184,10 @@ pub fn run(
     rockstche_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     rockstche_hle::modules::kernel::report_host_aborts();
     rockstche_hle::runtime::use_console_timers();
+    reserve_ram();
     // Every thread's stack when the title stops for good (the stall observer).
     rockstche_hle::modules::d3d12x::stacks_at_stall(rockstche_loader::dump_stacks);
+    rockstche_loader::profile_on_schedule();
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
@@ -294,6 +296,7 @@ fn dlss(hash: &str, image: &rockstche_loader::LoadedImage) -> Result<()> {
     }
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
+        tracing::info!("dlss           not used: {why}");
         dlss::not_used(why);
     };
     const DLL: &str = "amd_fidelityfx_loader_xbox";
@@ -317,10 +320,12 @@ fn dlss(hash: &str, image: &rockstche_loader::LoadedImage) -> Result<()> {
         match prepared {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
+                tracing::info!("dlss           {name}: {line}");
                 ready = true;
             }
             Err(why) => {
                 println!("dlss           {name} not there: {why}");
+                tracing::info!("dlss           {name} not there: {why}");
                 dlss::missing(upscaler, &why);
             }
         }
@@ -343,7 +348,10 @@ fn dlss(hash: &str, image: &rockstche_loader::LoadedImage) -> Result<()> {
         // ready, AMD's where its runtime loads (`rockstche_hle::ffx::prepare`).
         for line in rockstche_hle::dlssfg::prepare() {
             println!("dlss           {line}");
+            tracing::info!("dlss           {line}");
         }
+    } else {
+        tracing::warn!("dlss           the title's upscaler pick was not detoured: the title keeps its own, frame generation gets no inputs");
     }
     Ok(())
 }
@@ -507,5 +515,71 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
     });
     if let Err(error) = started {
         eprintln!("ROCKSTCHE_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+/// ROCKSTCHE: a minimum working set for the game, so Windows keeps its memory
+/// in RAM when other programs grow. Long sessions (an hour and more) showed
+/// the game's private working set cut from about 9.5 GB to 5.4 GB while it
+/// held the same memory: from there it read its pages back from the disk,
+/// lost a quarter of its frames and, later, stood at about 10 a second until
+/// closed. The game uses 8 to 10 GB, so 8 GB (half the RAM on a PC with
+/// less than 16 GB) is asked as the minimum. It is the soft minimum: the
+/// memory manager trims a process above it first and below it only when the
+/// system has no memory left, and nothing is locked or allocated by asking.
+/// `ROCKSTCHE_RESERVE_RAM_GB=<n>` asks another size, 0 none.
+fn reserve_ram() {
+    use windows_sys::Win32::System::Memory::{
+        GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE,
+        SetProcessWorkingSetSizeEx,
+    };
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const GB: u64 = 1 << 30;
+    let asked = match std::env::var("ROCKSTCHE_RESERVE_RAM_GB") {
+        Ok(text) => text.trim().parse::<u64>().unwrap_or_else(|_| {
+            tracing::warn!("RAM: ROCKSTCHE_RESERVE_RAM_GB={text} is not a number of GB; 8 kept");
+            8
+        }),
+        Err(_) => 8,
+    };
+    if asked == 0 {
+        tracing::info!("RAM: no minimum working set asked (ROCKSTCHE_RESERVE_RAM_GB=0)");
+        return;
+    }
+    // SAFETY: a plain C struct; zero is a valid value of every field.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a status with its length set.
+    let total = if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 { status.ullTotalPhys } else { 0 };
+    if total == 0 {
+        tracing::warn!("RAM: the PC's RAM is not known; no minimum working set asked");
+        return;
+    }
+    let min = (asked * GB).min(total / 2);
+    // SAFETY: this process's own pseudo handle.
+    let process = unsafe { GetCurrentProcess() };
+    let (mut old_min, mut old_max, mut flags) = (0usize, 0usize, 0u32);
+    // SAFETY: this process and three outputs.
+    unsafe { GetProcessWorkingSetSizeEx(process, &mut old_min, &mut old_max, &mut flags) };
+    let max = (total as usize).max(min as usize).max(old_max);
+    // SAFETY: this process; a soft minimum and maximum.
+    let ok = unsafe {
+        SetProcessWorkingSetSizeEx(
+            process,
+            min as usize,
+            max,
+            QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+        )
+    } != 0;
+    if ok {
+        tracing::info!(
+            "RAM: {} MB kept for the game as its minimum working set ({} MB of RAM in the PC; ROCKSTCHE_RESERVE_RAM_GB)",
+            min >> 20,
+            total >> 20
+        );
+    } else {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!("RAM: the minimum working set of {} MB was refused: {error}", min >> 20);
     }
 }

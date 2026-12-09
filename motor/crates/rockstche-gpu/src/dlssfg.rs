@@ -191,10 +191,12 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
 }
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
-/// can generate, else FSR where it can.
+/// can generate, else FSR where it can. DLSS named on a card that has no DLSS
+/// frame generation (RTX 20 and 30, AMD, Intel) takes FSR's where FSR can.
 fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
-        1 => Generator::Dlss,
+        1 if can(Generator::Dlss) || !can(Generator::Fsr) => Generator::Dlss,
+        1 => Generator::Fsr,
         2 => Generator::Fsr,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,

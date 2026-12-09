@@ -124,25 +124,34 @@ float3 filtered(Corner c, float3 e0) {
 // weight 0.6134 times the lighting profile's 1.25, contrast 0.5391,
 // shadows 0.2425, colour gain 0.18 (knee 0.1804, highlights from 0.7686),
 // edges: flat 0.01877, from 0.1087 to 0.3762, least gain 0.45.
+// Above 1 the value picks the lab's "Fotográfico" profile at `k - 1`
+// (fitted on public photographs, checked on another): detail 0.9,
+// contrast 0.3774, shadows 0.1645, colour gain 0.24; the rest as above.
 float vbright(float3 v) { return dot(v, float3(0.2126, 0.7152, 0.0722)); }
-float3 visual_lab(Corner c, float3 color, float k) {
+float3 visual_lab(Corner c, float3 color, float v) {
+    bool photo = v > 1.0;
+    float k = photo ? v - 1.0 : v;
+    float detail_mul = photo ? 0.9 : 1.25;
+    float tone_contrast = photo ? 0.3774132 : 0.5391201;
+    float tone_shadows = photo ? 0.1644946 : 0.2425394;
+    float colour_gain = photo ? 0.24 : 0.18;
     uint w, h;
     plane.GetDimensions(w, h);
     float2 px = 1.0 / float2(w, h);
     float y = vbright(color);
     float left = vbright(tap(c.uv, float2(-px.x, 0))), right = vbright(tap(c.uv, float2(px.x, 0)));
     float above = vbright(tap(c.uv, float2(0, -px.y))), below = vbright(tap(c.uv, float2(0, px.y)));
-    float detail = 0.6133958 * 1.25 * k * (y - (left + right + above + below) * 0.25);
+    float detail = 0.6133958 * detail_mul * k * (y - (left + right + above + below) * 0.25);
     float localHigh = max(y, max(max(left, right), max(above, below)));
     float localLow = min(y, min(min(left, right), min(above, below)));
     float localRange = localHigh - localLow;
     detail *= smoothstep(0.0, 0.0187741, localRange) * lerp(1.0, 0.45, smoothstep(0.1086870, 0.3762416, localRange));
     float delta = detail;
-    delta += y * (1.0 - y) * (0.5391201 * k * (2.0 * y - 1.0) + 0.2425394 * k * (1.0 - y));
+    delta += y * (1.0 - y) * (tone_contrast * k * (2.0 * y - 1.0) + tone_shadows * k * (1.0 - y));
     float high = max(color.r, max(color.g, color.b));
     float low = min(color.r, min(color.g, color.b));
     float highlight = smoothstep(0.7686275, 0.99, high);
-    float chroma = 0.18 * k * (1.0 - smoothstep(0.0, 0.1803922, high - low)) * smoothstep(0.06, 0.25, y) * (1.0 - highlight);
+    float chroma = colour_gain * k * (1.0 - smoothstep(0.0, 0.1803922, high - low)) * smoothstep(0.06, 0.25, y) * (1.0 - highlight);
     color += (color - y.xxx) * chroma;
     float brightened = high + (high - y) * chroma;
     float darkened = low + (low - y) * chroma;
@@ -204,7 +213,7 @@ pub(crate) fn exposure_active() -> bool {
 /// 0 clarity (sharpening by local contrast, 0 to 1), 1 vibrance (0 to 1), 2
 /// contrast (0 to 1), 3 smoothing of colour bands (0 off, 1 on). Only on an
 /// SDR output.
-static FILTERS: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+static FILTERS: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
 
 /// Sets filter `k` ([`FILTERS`]) to `v` (clamped to 0..=1).
 pub fn ask_filter(k: u8, v: f64) {
@@ -520,6 +529,9 @@ pub(crate) fn record_to(
             0
         };
         let [clarity, vibrance, contrast, deband, visual] = if blend { [0.0f32; 5] } else { std::array::from_fn(|k| filter(k as u8)) };
+        // Filter 5 picks the Visual Lab's profile (0 Iluminação, 1 Fotográfico): the
+        // shader reads a strength above 1 as the second one.
+        let visual = if visual > 0.0 && filter(5) > 0.5 { visual + 1.0 } else { visual };
         let constants = [
             exposure_mul.to_bits(),
             paper_white.to_bits(),
