@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.16.0** (10/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.17.0** (10/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -120,7 +120,7 @@ Dá para ter vários saves (por exemplo, um para cada pessoa da casa) e trocar e
 3. Para criar um perfil, clique em **Novo perfil** (aba Perfis) e digite o nome (até 24 letras ou números). Ele começa vazio: o jogo começa do zero, ou você usa **Importar save** com esse perfil escolhido.
 4. **Abrir pasta dos saves** abre no Explorer a pasta do save em uso.
 
-O zip traz um **save com 70% do jogo** para testar, no perfil **perfil70**. Se você ainda não tem save, ele vira o seu save; se já tem, o seu fica como está e o perfil70 aparece na aba Perfis para escolher. O primeiro perfil, **Principal**, é o save que você já tinha. O save do perfil escolhido fica em `data\7952987A\saves`. Os outros ficam guardados em `data\7952987A\perfis\<nome>\saves` e voltam para o lugar quando você os escolhe.
+O zip traz um **save com 70% do jogo** só para testar, no perfil **perfil70**. O jogo sempre começa com o seu save (perfil **Principal**; sem save, do zero). Para testar o 70%, escolha o perfil70 na aba Jogar ou na aba Perfis, com o jogo fechado; para voltar, escolha Principal. O primeiro perfil, **Principal**, é o save que você já tinha. O save do perfil escolhido fica em `data\7952987A\saves`. Os outros ficam guardados em `data\7952987A\perfis\<nome>\saves` e voltam para o lugar quando você os escolhe.
 
 ### Aba Configurações
 
@@ -229,6 +229,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.17.0** (10/12/2026): Launcher: nova opcao Comecar com (Mouse e teclado ou Controle) em Configuracoes > Controles; quem nunca escolheu responde ao clicar em Abrir jogo, entao quem nao tem controle nao fica mais sem teclado. O jogo agora sempre comeca do zero (perfil Principal); o save de 70% ficou so como perfil de teste perfil70, e Principal aparece sempre na lista para voltar. Sensibilidade do mouse de 0.1 a 6.0 no F10 (aba TELA, grupo MOUSE E TECLADO): camera, vertical, mirando, roleta de armas e inverter Y, valendo na hora; o launcher mostra o mesmo valor. Correcao: a sensibilidade antiga do launcher deixava o mouse no maximo.
 - **1.16.0** (10/12/2026): Laboratorio Visual com 4 perfis (Iluminacao, Fotografico, Retratos e Somente detalhes, com cubos de cor treinados em fotos). Icones de botao agora seguem o ultimo aparelho usado: voltam para os do controle depois do teclado. Nova chave no F10 para desligar todo o ray tracing em PCs mais fracos. Launcher: em placas NVIDIA confere a memoria de shaders do driver (512 MB derruba o jogo com erro 0x887A0005) e corrige para 2048 MB com um clique em Verificar e corrigir. ABRIR-SEM-LAUNCHER agora usa a mesma pasta de dados e o FSR do launcher.
 - **1.15.0** (09/12/2026): Partidas longas: o jogo reserva 8 GB de RAM para o Windows nao tirar memoria dele depois de 1 hora (travava e caia para 10 FPS). F10 > MELHORIAS: novo Perfil do Laboratorio Visual (Iluminacao ou Fotografico). Launcher: em Configuracoes > Jogo e cache da para escolher em qual disco ficam os shaders (e mover os que ja existem); o Verificar e corrigir agora baixa o pacote completo sozinho quando o download veio incompleto. RTX 20/30: escolher DLSS FG usa a geracao de quadros do FSR. O log agora diz por que o upscaler nao entrou.
 - **1.14.1** (09/12/2026): Correcao para placas NVIDIA: as configuracoes de textura dos shaders ficam sempre na mesma ordem a cada abertura (antes, da segunda abertura em diante, podiam vir trocadas: sombras em blocos, texturas escuras, possivel queda). Os shaders da NVIDIA compilam de novo uma vez. Em placas AMD nada muda. Quem tiver queda na NVIDIA: coloque a linha RTCHE_JOGO_ROCKSTCHE_D3D12_DRED=1 no arquivo %LOCALAPPDATA%\ScarlettPC\scarlett-pc-settings.txt e mande o log da proxima queda.

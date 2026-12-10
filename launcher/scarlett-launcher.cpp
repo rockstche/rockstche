@@ -108,7 +108,7 @@ struct GraphicSetting {
     const wchar_t* help;
     const char* key;
     int section;
-    Choice options[11]; // the last stays empty: the lists end there
+    Choice options[24]; // the last stays empty: the lists end there
 };
 // The RTche engine's own settings (read by `ROCKSTCHE-motor.exe play`, also
 // changed by F10 in the game). The first entry of each list, "Padrão", leaves
@@ -128,10 +128,16 @@ constexpr GraphicSetting Settings[] = {
      "RTCHE_MEMORIA", 1, {{L"Normal (12 GB ou mais)", "normal"}, {L"Econômica 8 GB", "8gb"}, {L"Econômica 6 GB", "6gb"}}},
     {L"Geração de quadros", L"Cria quadros entre os reais: mais FPS na tela, um pouco mais de atraso. FSR 4 FG só nas RX 9000. XeSS FG (a do Xbox) funciona em qualquer placa e usa o XeLL para reduzir o atraso.",
      "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"DLSS FG (RTX 40/50, teste)", "dlss"}, {L"XeSS FG 2× (com XeLL)", "xess2"}, {L"XeSS FG 3× (com XeLL)", "xess3"}, {L"XeSS FG 4× (com XeLL)", "xess4"}, {L"Desligada", "0"}}},
-    {L"Sensibilidade do mouse", L"A velocidade da câmera com o mouse.",
-     "RTCHE_MOUSE", 2, {{L"1.0", "1.0"}, {L"1.5", "1.5"}, {L"2.0", "2.0"}, {L"2.5", "2.5"}, {L"3.0", "3.0"}, {L"4.0", "4.0"}}},
-    {L"Inverter mouse Y", L"Mouse para cima olha para baixo.",
-     "RTCHE_INVERT", 2, {{L"Não", "0"}, {L"Sim", "1"}}},
+    // The same line the engine's F10 switch keeps (RTCHE_JOGO_ROCKSTCHE_MNK): the
+    // engine reads it at start. "Padrão" (no line) starts with the controller.
+    {L"Começar com", L"Como o jogo abre: com mouse e teclado ligados ou com controle. Sem controle, escolha Mouse e teclado. No jogo dá para trocar pelo F10.",
+     "RTCHE_JOGO_ROCKSTCHE_MNK", 2, {{L"Mouse e teclado", "on"}, {L"Controle", "off"}}},
+    // The same lines the engine's F10 mouse options keep: the launcher and F10
+    // show and change one value. Vertical, aiming and weapon wheel are in F10.
+    {L"Sensibilidade do mouse", L"A velocidade da câmera com o mouse (1.0 é a normal). No F10 também tem sensibilidade vertical, mirando e da roleta de armas.",
+     "RTCHE_JOGO_ROCKSTCHE_MOUSE_SCALE", 2, {{L"0.1", "0.1"}, {L"0.2", "0.2"}, {L"0.3", "0.3"}, {L"0.4", "0.4"}, {L"0.5", "0.5"}, {L"0.6", "0.6"}, {L"0.7", "0.7"}, {L"0.8", "0.8"}, {L"0.9", "0.9"}, {L"1.0 (normal)", "1.0"}, {L"1.25", "1.25"}, {L"1.5", "1.5"}, {L"1.75", "1.75"}, {L"2.0", "2.0"}, {L"2.5", "2.5"}, {L"3.0", "3.0"}, {L"3.5", "3.5"}, {L"4.0", "4.0"}, {L"4.5", "4.5"}, {L"5.0", "5.0"}, {L"5.5", "5.5"}, {L"6.0", "6.0"}}},
+    {L"Inverter mouse Y", L"Mouse para cima olha para baixo. Também muda pelo F10.",
+     "RTCHE_JOGO_ROCKSTCHE_MOUSE_INVERT_Y", 2, {{L"Não", "off"}, {L"Sim", "on"}}},
     {L"Mod Menu (teste)", L"Menu de trapaças do modo história. F4 abre no jogo. Precisa da pasta zrox na pasta do jogo.",
      "RTCHE_MODMENU", 2, {{L"Desligado", "0"}, {L"LDR Menu", "ldr"}, {L"Z-ROX", "zrox"}}},
 };
@@ -141,7 +147,7 @@ struct Section { const wchar_t* name; const wchar_t* title; const wchar_t* subti
 constexpr Section Sections[SideCount] = {
     {L"Tela e saída", L"TELA E SAÍDA", L"Janela, limite de FPS e painel de desempenho", 3},
     {L"Renderização", L"RENDERIZAÇÃO", L"Resolução, upscaler, memória da placa e geração de quadros", 4},
-    {L"Controles", L"CONTROLES", L"Mouse e mod menu", 3},
+    {L"Controles", L"CONTROLES", L"Mouse e teclado ou controle, mouse e mod menu", 4},
     {L"Jogo e cache", L"JOGO E CACHE", L"Pasta do jogo, shaders, registros, arquivos e disco dos shaders", 5},
 };
 
@@ -213,6 +219,13 @@ void SaveGraphics(HWND window, const std::filesystem::path& folder)
                         if (IsSettingLine(line, "RTCHE_JOGO_" + variable)) replaced = true;
                     }
                 }
+                // The launcher's older lines for the mouse, now the F10 menu's.
+                static const std::map<std::string, std::string> older = {
+                    {"RTCHE_JOGO_ROCKSTCHE_MOUSE_SCALE", "RTCHE_MOUSE"},
+                    {"RTCHE_JOGO_ROCKSTCHE_MOUSE_INVERT_Y", "RTCHE_INVERT"},
+                };
+                const auto old = older.find(change.first);
+                if (old != older.end() && IsSettingLine(line, old->second)) replaced = true;
                 if (IsSettingLine(line, change.first)) {
                     replaced = true;
                     break;
@@ -1503,6 +1516,24 @@ void Launch(HWND window, bool preload)
     }
 
     const auto data = ProfileFolder();
+    // Never chosen how to play ("Padrão"): ask once, so a player without a
+    // controller does not start with the keyboard off.
+    if (!preload) {
+        for (int i = 0; i < SettingCount; ++i) {
+            if (strcmp(Settings[i].key, "RTCHE_JOGO_ROCKSTCHE_MNK") != 0) continue;
+            HWND combo = GetDlgItem(window, GraphicsFirst + i);
+            if (SendMessageW(combo, CB_GETCURSEL, 0, 0) > 0) break;
+            const int answer = MessageBoxW(window,
+                L"Como você vai jogar?\n\n"
+                L"Sim: mouse e teclado\n"
+                L"Não: controle\n\n"
+                L"Dá para trocar depois em Configurações → Controles → Começar com, ou no jogo pelo F10.",
+                L"ROCKSTCHE", MB_YESNO | MB_ICONQUESTION);
+            SendMessageW(combo, CB_SETCURSEL, answer == IDYES ? 1 : 2, 0);
+            SetPropW(combo, L"Changed", reinterpret_cast<HANDLE>(1));
+            break;
+        }
+    }
     SaveGraphics(window, data);
     if (!SetEnvironmentVariableW(L"VICTORY_HOME", data.c_str()) ||
         !SetEnvironmentVariableW(L"SCARLETT_PC_PROFILE", L"1")) {
@@ -1734,6 +1765,12 @@ std::vector<std::wstring> SaveProfiles()
             others.push_back(name);
         }
     }
+    // "Principal" is always there to pick, saves or not: picking it with none
+    // starts the game from the beginning (a way back from the 70% test save).
+    if (_wcsicmp(active.c_str(), DefaultProfile) != 0 &&
+        std::none_of(others.begin(), others.end(), [](const std::wstring& n) { return _wcsicmp(n.c_str(), DefaultProfile) == 0; })) {
+        others.push_back(DefaultProfile);
+    }
     std::sort(others.begin(), others.end(), [](const std::wstring& a, const std::wstring& b) {
         return _wcsicmp(a.c_str(), b.c_str()) < 0;
     });
@@ -1810,9 +1847,8 @@ bool SwitchProfile(HWND window, const std::wstring& to)
             return false;
         }
     } else {
-        // A new profile: an empty saves folder, so the game starts from the
-        // beginning (with none, the engine would take it for a first run and
-        // put the package's 70% save there).
+        // A new profile (or "Principal" never used): an empty saves folder, so the game starts from the
+        // beginning.
         std::filesystem::create_directories(saves, error);
     }
     try {

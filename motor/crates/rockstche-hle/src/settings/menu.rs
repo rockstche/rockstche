@@ -63,7 +63,11 @@ const TABS: [Tab; 5] = [
     },
     Tab {
         name: "TELA",
-        sections: &[("BRILHO", &["exposure", "gamma"]), ("CÂMERA E IDIOMA", &["first_person", "language"])],
+        sections: &[
+            ("BRILHO", &["exposure", "gamma"]),
+            ("CÂMERA E IDIOMA", &["first_person", "language"]),
+            ("MOUSE E TECLADO", &["mnk_mouse", "mouse_sensitivity", "mouse_vertical", "mouse_aim", "mouse_wheel", "mouse_invert_y"]),
+        ],
     },
     Tab {
         name: "MELHORIAS",

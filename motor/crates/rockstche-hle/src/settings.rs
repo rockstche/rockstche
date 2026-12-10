@@ -288,6 +288,22 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // Invert Y: 0 or 1, off or on.
+        Target::Mouse(4) => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        // A sensitivity, times the usual: one of the choices, or a number
+        // from 0.1 to 6.
+        Target::Mouse(_) => {
+            let t = text.trim();
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value)
+                .or_else(|| t.parse::<f64>().ok().filter(|v| (0.1..=6.0).contains(v)))
+        }
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
         Target::FrameGeneration => match text.trim() {
@@ -354,6 +370,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => rockstche_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::MnkMouse => crate::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
+        Target::Mouse(k) => crate::modules::gameinput::mnk::set_mouse_option(k, value),
         Target::RayTracingOff => RT_OFF.store(value == Some(1.0), Ordering::Relaxed),
         Target::Language => {
             const LANG_TAGS: [&str; 8] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "pt-BR"];
@@ -407,7 +424,7 @@ fn ours_status(target: Target) -> String {
         Target::Borderless => rockstche_gpu::borderless_status(),
         Target::FrameGenerator => rockstche_gpu::dlssfg::status(),
         Target::TextureDetail => rockstche_gpu::cardmem::texture_drop_status(),
-        Target::Language | Target::FirstPerson | Target::Filter(_) | Target::MenuWindow | Target::MnkMouse | Target::RayTracingOff | Target::Field { .. } | Target::OutputSize { .. } => {
+        Target::Language | Target::FirstPerson | Target::Filter(_) | Target::MenuWindow | Target::MnkMouse | Target::Mouse(_) | Target::RayTracingOff | Target::Field { .. } | Target::OutputSize { .. } => {
             String::new()
         }
     }
@@ -723,6 +740,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FirstPerson
             | Target::Filter(_)
             | Target::MenuWindow
+            | Target::Mouse(_)
             | Target::MnkMouse
             | Target::RayTracingOff
             | Target::Language => None,
@@ -769,6 +787,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FirstPerson
             | Target::Filter(_)
             | Target::MenuWindow
+            | Target::Mouse(_)
             | Target::MnkMouse
             | Target::RayTracingOff
             | Target::Language => {}

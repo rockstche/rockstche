@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.16.0 para Windows (10/12/2026)
+﻿ROCKSTCHE 1.17.0 para Windows (10/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -34,9 +34,9 @@ Ainda em teste: às vezes um aperto anda duas linhas.
 
 SAVE DE 70% PARA TESTAR
 O pacote traz um save com 70% do jogo (pasta save-70).
-- Se você ainda não tem save, ele já vira o seu save, no perfil "perfil70".
-- Se você já tem save, o seu fica como está e o de 70% aparece como o perfil "perfil70"
-  na aba Perfis do launcher. Escolha ele lá (com o jogo fechado) para testar.
+- O jogo sempre começa com o seu save (perfil "Principal"; sem save, começa do zero).
+- O de 70% aparece como o perfil "perfil70" na aba Jogar (quadro "Perfil de save") e na aba Perfis.
+  Escolha ele lá (com o jogo fechado) só para testar. Para voltar, escolha "Principal".
 
 PERFIS DE SAVE
 Na aba Jogar (quadro "Perfil de save") ou na aba Perfis, escolha qual save o jogo usa (com o jogo fechado).

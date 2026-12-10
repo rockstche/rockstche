@@ -76,7 +76,60 @@ static ON: LazyLock<std::sync::atomic::AtomicBool> =
     LazyLock::new(|| std::sync::atomic::AtomicBool::new(var_is("ROCKSTCHE_MNK", "1")));
 /// The mouse may turn the camera while mouse and keyboard is on (`ROCKSTCHE_NATIVE_MOUSE=0` never).
 static NATIVE_MOUSE_ALLOWED: LazyLock<bool> = LazyLock::new(|| !var_is("ROCKSTCHE_NATIVE_MOUSE", "0"));
-static MOUSE_INVERT_Y: LazyLock<bool> = LazyLock::new(|| var_is("ROCKSTCHE_MOUSE_INVERT_Y", "1"));
+/// Up and down turned around: `ROCKSTCHE_MOUSE_INVERT_Y` (1 or on) at the start, then F10.
+static MOUSE_INVERT_Y: LazyLock<std::sync::atomic::AtomicBool> = LazyLock::new(|| {
+    let on = std::env::var("ROCKSTCHE_MOUSE_INVERT_Y").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "ON" | "On"));
+    std::sync::atomic::AtomicBool::new(on)
+});
+/// The F10 menu's mouse sensitivities, times the usual (`set_mouse_option`):
+/// camera, vertical against horizontal, while aiming, the weapon wheel.
+static MOUSE_SCALES: LazyLock<[AtomicU32; 4]> = LazyLock::new(|| {
+    ["ROCKSTCHE_MOUSE_SCALE", "ROCKSTCHE_MOUSE_Y_SCALE", "ROCKSTCHE_MOUSE_AIM_SCALE", "ROCKSTCHE_WHEEL_SCALE"]
+        .map(|name| AtomicU32::new(var_f32(name).filter(|v| (0.1..=6.0).contains(v)).unwrap_or(1.0).to_bits()))
+});
+
+fn mouse_scale(k: usize) -> f32 {
+    f32::from_bits(MOUSE_SCALES[k].load(Ordering::Relaxed))
+}
+
+/// An F10 mouse option (`rockstche_game::settings::Target::Mouse`): 0 to 3
+/// a sensitivity times the usual (`None`: 1.0), 4 invert Y.
+pub fn set_mouse_option(k: u8, value: Option<f64>) {
+    match k {
+        0..=3 => {
+            let v = value.map_or(1.0, |v| v as f32).clamp(0.1, 6.0);
+            MOUSE_SCALES[usize::from(k)].store(v.to_bits(), Ordering::Relaxed);
+            tracing::info!(option = k, scale = v, "mouse and keyboard: mouse sensitivity set in the menu");
+        }
+        4 => {
+            MOUSE_INVERT_Y.store(value == Some(1.0), Ordering::Relaxed);
+            tracing::info!(invert = value == Some(1.0), "mouse and keyboard: invert Y set in the menu");
+        }
+        _ => {}
+    }
+}
+
+/// The right button is held on foot with the mouse captured: the camera
+/// aims, and turns at the aiming sensitivity.
+fn aiming() -> bool {
+    if !mouse_captured() {
+        return false;
+    }
+    let held = LATCHED.load(Ordering::Relaxed) & !SWALLOWED.load(Ordering::Relaxed);
+    held & 1 << 2 != 0 && mousehook::vehicle_seat() != VehicleSeat::Driver
+}
+
+/// The camera's turn per mouse count, left and right then up and down:
+/// the sensitivity ([`mouse_sensitivity`]) times the F10 menu's camera
+/// sensitivity, its aiming one while aiming, and the vertical one for up
+/// and down.
+pub fn look_sensitivity() -> (f32, f32) {
+    let mut x = mouse_sensitivity() * mouse_scale(0);
+    if aiming() {
+        x *= mouse_scale(2);
+    }
+    (x, x * mouse_scale(1))
+}
 static BINDINGS_ONLY: LazyLock<bool> = LazyLock::new(|| var_is("ROCKSTCHE_BINDINGS_ONLY", "1"));
 static MOUSE_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
     let sens = var_f32("ROCKSTCHE_MOUSE_SENS")
@@ -124,7 +177,7 @@ pub fn mouse_sensitivity() -> f32 {
 }
 
 pub fn mouse_invert_y() -> bool {
-    *MOUSE_INVERT_Y
+    MOUSE_INVERT_Y.load(Ordering::Relaxed)
 }
 
 /// Sensitivity times `factor` (`[`, `]`), within its bounds; logged.
@@ -832,7 +885,7 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
                 RAW_DX.swap(0, Ordering::AcqRel),
                 RAW_DY.swap(0, Ordering::AcqRel),
             );
-            let (mut x, mut y) = (w.0 + dx as f32 * *WHEEL_SENS, w.1 - dy as f32 * *WHEEL_SENS);
+            let (mut x, mut y) = (w.0 + dx as f32 * *WHEEL_SENS * mouse_scale(3), w.1 - dy as f32 * *WHEEL_SENS * mouse_scale(3));
             let len = (x * x + y * y).sqrt();
             if len > 1.0 {
                 (x, y) = (x / len, y / len);

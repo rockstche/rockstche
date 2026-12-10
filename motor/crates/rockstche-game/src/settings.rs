@@ -59,6 +59,11 @@ pub enum Target {
     FirstPerson,
     /// Mouse and keyboard as in the original port (`rockstche_hle` `gameinput::mnk`): 0 off, 1 on.
     MnkMouse,
+    /// The mouse with mouse and keyboard on (`rockstche_hle` `gameinput::mnk`
+    /// `set_mouse_option`): 0 camera sensitivity, 1 vertical against
+    /// horizontal, 2 while aiming (right button held on foot), 3 the weapon
+    /// wheel (all times the usual), 4 up and down turned around (0 or 1).
+    Mouse(u8),
     /// Display language for the layer's menu, overlay and advisor
     /// (`rockstche_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -102,6 +107,8 @@ impl Target {
             Target::Filter(_) => Some("0"),
             Target::MenuWindow => Some("off"),
             Target::MnkMouse => Some("off"),
+            Target::Mouse(4) => Some("off"),
+            Target::Mouse(_) => Some("1.0"),
             Target::RayTracingOff => Some("off"),
         }
     }
@@ -125,6 +132,7 @@ impl Target {
             | Target::Filter(_)
             | Target::MenuWindow
             | Target::MnkMouse
+            | Target::Mouse(_)
             | Target::RayTracingOff
             | Target::Language => false,
         }
@@ -209,6 +217,13 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// Mouse sensitivities, times the usual.
+const SENS: &[Choice] = &[c("0.1", 0.1), c("0.2", 0.2), c("0.3", 0.3), c("0.4", 0.4), c("0.5", 0.5), c("0.6", 0.6), c("0.7", 0.7), c("0.8", 0.8), c("0.9", 0.9), c("1.0", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("1.75", 1.75), c("2.0", 2.0), c("2.5", 2.5), c("3.0", 3.0), c("3.5", 3.5), c("4.0", 4.0), c("4.5", 4.5), c("5.0", 5.0), c("5.5", 5.5), c("6.0", 6.0)];
+
+/// One of the mouse's options ([`Target::Mouse`]), taking effect at once.
+const fn mouse(key: &'static str, label: &'static str, about: &'static str, which: u8, choices: &'static [Choice], env: &'static str) -> Setting {
+    Setting { key, page: Page::Picture, label, about, target: Target::Mouse(which), choices, when: When::Now, env: Some(env) }
+}
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -446,6 +461,11 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("ROCKSTCHE_MNK"),
     },
+    mouse("mouse_sensitivity", "Mouse: camera sensitivity", "How fast the camera turns with the mouse, times the usual (1.0). [ and ] in the game change it too, for this run.", 0, SENS, "ROCKSTCHE_MOUSE_SCALE"),
+    mouse("mouse_vertical", "Mouse: vertical sensitivity", "Up and down against left and right: below 1.0 the camera rises and falls slower than it turns.", 1, SENS, "ROCKSTCHE_MOUSE_Y_SCALE"),
+    mouse("mouse_aim", "Mouse: sensitivity while aiming", "The camera while the right button is held on foot (aiming), times the camera sensitivity: below 1.0 for steadier aim.", 2, SENS, "ROCKSTCHE_MOUSE_AIM_SCALE"),
+    mouse("mouse_wheel", "Mouse: weapon wheel sensitivity", "How far the mouse moves the weapon wheel (Tab held) choice, times the usual.", 3, SENS, "ROCKSTCHE_WHEEL_SCALE"),
+    mouse("mouse_invert_y", "Mouse: invert Y", "Mouse up looks down.", 4, SWITCH, "ROCKSTCHE_MOUSE_INVERT_Y"),
     Setting {
         key: "scaling_mode",
         page: Page::Picture,

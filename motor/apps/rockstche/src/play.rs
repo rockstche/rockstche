@@ -128,8 +128,13 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
     set("ROCKSTCHE_DISPLAY_MODE", if windowed { "windowed" } else { "borderless" });
     // The picture fills a wider screen, as the ROCKSTCHE engine's does.
     set("ROCKSTCHE_STRETCH", "1");
-    if let Some(sens) = get("RTCHE_MOUSE").filter(|v| v.parse::<f32>().is_ok_and(|s| s > 0.0)) {
-        set("ROCKSTCHE_MOUSE_SENS", &sens);
+    // The launcher's old "Sensibilidade do mouse" (1.0 to 4.0): times the
+    // usual, as the F10 menu's camera sensitivity. (It went to
+    // ROCKSTCHE_MOUSE_SENS, radians per count, where any of them was the
+    // fastest there is.) The menu's own choice, kept as
+    // RTCHE_JOGO_ROCKSTCHE_MOUSE_SCALE, comes after and wins.
+    if let Some(sens) = get("RTCHE_MOUSE").filter(|v| v.parse::<f32>().is_ok_and(|s| (0.1..=6.0).contains(&s))) {
+        set("ROCKSTCHE_MOUSE_SCALE", &sens);
     }
     // The launcher's "Painel F3 ao abrir": the performance panel from the start.
     if get("RTCHE_PANEL").as_deref() == Some("1") {
@@ -197,27 +202,16 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
             unsafe { std::env::set_var(k, v) };
         }
     }
-    // The 70% save that comes with the package (`save-70`): for a player
-    // with no saves, the saves of the profile "perfil70", in use; for one
-    // with saves, that profile beside theirs, to pick in the launcher's
-    // Perfis. Never over a save there is.
+    // The 70% save that comes with the package (`save-70`): only as the
+    // profile "perfil70", to pick in the launcher's Perfis for a test. The
+    // game itself starts from the beginning (players did not know how to
+    // leave the 70% save when it was put in use on a first run). Never over
+    // a save there is.
     let data = std::env::var_os("ROCKSTCHE_DATA_DIR").map_or(data, PathBuf::from);
     let shipped = exe_dir.join("save-70");
     if shipped.is_dir() {
-        let title = data.join(TITLE);
-        let saves = title.join("saves");
-        let profile = title.join("perfis").join("perfil70");
-        // No saves and no profiles yet: a first run. A new profile of the
-        // launcher (perfis there) starts from the beginning instead.
-        if !saves.exists() && !title.join("perfis").exists() {
-            if copy_dir(&shipped, &saves).is_ok() {
-                let _ = std::fs::create_dir_all(&profile);
-                let marker = home.join("save-profile.txt");
-                if !marker.exists() {
-                    let _ = std::fs::write(marker, "perfil70\n");
-                }
-            }
-        } else if !profile.exists() {
+        let profile = data.join(TITLE).join("perfis").join("perfil70");
+        if !profile.exists() {
             let _ = copy_dir(&shipped, &profile.join("saves"));
         }
     }
