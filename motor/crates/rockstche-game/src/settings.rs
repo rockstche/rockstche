@@ -72,6 +72,11 @@ pub enum Target {
     Filter(u8),
     /// The F10 menu in a window at the right side, the game in view (`rockstche_gpu::overlay`).
     MenuWindow,
+    /// One switch over the title's ray tracing (`rockstche_hle::settings`
+    /// `RT_OFF`): on, its ray-traced shadows are put off and its ray-tracing
+    /// structures at their lowest, over what the other options say; off,
+    /// those options again.
+    RayTracingOff,
 }
 
 impl Target {
@@ -93,9 +98,11 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
+            Target::Filter(5) => Some("Iluminação"),
             Target::Filter(_) => Some("0"),
             Target::MenuWindow => Some("off"),
             Target::MnkMouse => Some("off"),
+            Target::RayTracingOff => Some("off"),
         }
     }
 
@@ -118,6 +125,7 @@ impl Target {
             | Target::Filter(_)
             | Target::MenuWindow
             | Target::MnkMouse
+            | Target::RayTracingOff
             | Target::Language => false,
         }
     }
@@ -599,9 +607,19 @@ pub const SETTINGS: &[Setting] = &[
         key: "filter_visual_lab_profile",
         page: Page::Picture,
         label: "Visual Lab profile",
-        about: "Which of the lab's profiles the Visual Lab uses, apart from its strength: Lighting and detail (calibrated on captures of the game) or Photographic (fitted on public photographs: lighter sharpening, softer contrast and shadows, a little more colour).",
+        about: "Which of the lab's profiles the Visual Lab uses, apart from its strength: Lighting and detail (calibrated on captures of the game), Photographic (fitted on public photographs: lighter sharpening, softer contrast and shadows, a little more colour, and its colour table), Portraits (the same with the colour table fitted on portraits, for skin tones) or Detail only (the sharpening alone).",
         target: Target::Filter(5),
-        choices: &[c("Iluminação", 0.0), c("Fotográfico", 1.0)],
+        choices: &[c("Iluminação", 0.0), c("Fotográfico", 1.0), c("Retratos", 2.0), c("Somente detalhes", 3.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "ray_tracing_off",
+        page: Page::Picture,
+        label: "Ray tracing off (all)",
+        about: "One switch for slower PCs: on, every ray-traced shadow is off and the ray-tracing structures at their lowest, whatever the ray-tracing options of the advanced page say; off, those options again. Takes effect at once.",
+        target: Target::RayTracingOff,
+        choices: SWITCH,
         when: When::Now,
         env: None,
     },

@@ -719,7 +719,7 @@ DWORD WINAPI RepairFiles(LPVOID parameter)
 // safe things (the game's folder, the engine's files, the user's own Windows
 // choices for games) it puts right itself, once asked; the rest (BIOS, driver,
 // memory) it says how to do.
-enum class Fix { None, Files, GameFolder, GpuPreference, GameMode, WindowedGames, UpdateMarker };
+enum class Fix { None, Files, GameFolder, GpuPreference, GameMode, WindowedGames, UpdateMarker, NvShaderHeap };
 struct Issue { std::wstring text; Fix fix; std::wstring data; };
 constexpr wchar_t GpuPreferences[] = L"Software\\Microsoft\\DirectX\\UserGpuPreferences";
 constexpr UINT DiagnosisFound = WM_APP + 6;
@@ -826,6 +826,64 @@ std::string NewestLog()
     return std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
 }
 
+// NVIDIA's shader heap (driver setting 0x001ABC0F) for the engine: at the
+// driver's 512 MB the game's ~90 thousand pipelines end sessions in
+// 0x887A0005. The engine's own "nv-profile" reads it (no administrator) and
+// sets it to 2048 MB (administrator). False only when it said it is not set.
+bool NvShaderHeapSet()
+{
+    const auto folder = LauncherFolder();
+    const auto motor = (folder / L"ROCKSTCHE-motor.exe").wstring();
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    HANDLE read = nullptr, write = nullptr;
+    if (!CreatePipe(&read, &write, &inherit, 0)) return true;
+    SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW startup{sizeof(startup)};
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdOutput = write;
+    startup.hStdError = write;
+    PROCESS_INFORMATION process{};
+    std::wstring command = L"\"" + motor + L"\" nv-profile";
+    const bool started = CreateProcessW(motor.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                                        nullptr, folder.c_str(), &startup, &process) != FALSE;
+    CloseHandle(write);
+    std::string out;
+    if (started) {
+        char buffer[4096];
+        DWORD got = 0;
+        while (out.size() < (1u << 20) && ReadFile(read, buffer, sizeof(buffer), &got, nullptr) && got) out.append(buffer, got);
+        WaitForSingleObject(process.hProcess, 10000);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    CloseHandle(read);
+    // "ROCKSTCHE-motor.exe: profile "...", shader heap 2048 MiB (0x80000000)"
+    // or "ROCKSTCHE-motor.exe: in no profile, shader heap not set (...)".
+    const auto at = out.find("ROCKSTCHE-motor.exe:");
+    if (at == std::string::npos) return true;
+    const auto line = out.substr(at, out.find('\n', at) - at);
+    return line.find("1024 MiB") != std::string::npos || line.find("2048 MiB") != std::string::npos;
+}
+
+bool SetNvShaderHeap()
+{
+    const auto folder = LauncherFolder();
+    const auto motor = (folder / L"ROCKSTCHE-motor.exe").wstring();
+    SHELLEXECUTEINFOW run{sizeof(run)};
+    run.fMask = SEE_MASK_NOCLOSEPROCESS;
+    run.lpVerb = L"runas";
+    run.lpFile = motor.c_str();
+    run.lpParameters = L"nv-profile --mb 2048";
+    run.lpDirectory = folder.c_str();
+    run.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&run) || !run.hProcess) return false;
+    WaitForSingleObject(run.hProcess, 60000);
+    DWORD code = 1;
+    GetExitCodeProcess(run.hProcess, &code);
+    CloseHandle(run.hProcess);
+    return code == 0;
+}
+
 std::vector<Issue> Diagnose()
 {
     std::vector<Issue> issues;
@@ -868,7 +926,14 @@ std::vector<Issue> Diagnose()
         return name.find(L"AMD") != std::wstring::npos || name.find(L"Radeon") != std::wstring::npos;
     });
     if (!adapters.empty() && !amd) {
-        issues.push_back({L"Placa sem ser AMD: o jogo pode tentar abrir, mas no momento é só AMD; estou ajustando para funcionar em NVIDIA também.", Fix::None, {}});
+        issues.push_back({L"Placa sem ser AMD: a versão para NVIDIA está em ajustes e teste. Se o jogo cair, mande o log (botão Logs de erros).", Fix::None, {}});
+    }
+    const bool nvidia = std::any_of(adapters.begin(), adapters.end(), [](const std::wstring& name) {
+        return name.find(L"NVIDIA") != std::wstring::npos;
+    });
+    if (nvidia && fs::is_regular_file(LauncherFolder() / L"ROCKSTCHE-motor.exe", error) && !NvShaderHeapSet()) {
+        issues.push_back({L"Placa NVIDIA: a memória de shaders do driver está no padrão (512 MB), o que derruba o jogo (erro 0x887A0005). "
+                          L"Aumento para 2048 MB (o Windows vai pedir permissão de administrador).", Fix::NvShaderHeap, {}});
     }
     MEMORYSTATUSEX memory{sizeof(memory)};
     if (GlobalMemoryStatusEx(&memory)) {
@@ -892,8 +957,9 @@ std::vector<Issue> Diagnose()
                           L"\"Above 4G Decoding\" e \"Resizable BAR\" (ou SAM). Sem ele o jogo pode travar ou ficar com a tela preta.", Fix::None, {}});
     }
     if (log.find("device removed") != std::string::npos) {
-        issues.push_back({L"Na última partida o driver da placa de vídeo caiu. Atualize o driver (AMD Software: Adrenalin); "
-                          L"se acontecer de novo, mande o log (botão Logs de erros).", Fix::None, {}});
+        issues.push_back({std::wstring(L"Na última partida o driver da placa de vídeo caiu. Atualize o driver (") +
+                              (nvidia ? L"NVIDIA App ou nvidia.com" : L"AMD Software: Adrenalin") +
+                              L"); se acontecer de novo, mande o log (botão Logs de erros).", Fix::None, {}});
     }
     return issues;
 }
@@ -982,6 +1048,9 @@ void CheckAndFix(HWND window, int button)
             files = true;
             break;
         }
+        case Fix::NvShaderHeap:
+            done += SetNvShaderHeap();
+            break;
         case Fix::Files:
             files = true;
             break;

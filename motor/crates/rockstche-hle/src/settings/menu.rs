@@ -50,7 +50,7 @@ const TABS: [Tab; 5] = [
         sections: &[
             ("MENU", &["menu_window"]),
             ("RESOLUÇÃO E UPSCALER", &["resolution", "upscaler", "upscaler_mode", "upscaler_sharpening", "scaling_mode"]),
-            ("QUALIDADE", &["texture_detail", "taa"]),
+            ("QUALIDADE", &["texture_detail", "taa", "ray_tracing_off"]),
             ("MOVIMENTO", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     },
@@ -427,6 +427,9 @@ fn change(s: &mut State, o: usize, to: Pick) {
         When::Start(why) => format!("at the next start ({why})"),
     };
     println!("settings       menu: {} {} -> {}, {when}; {saved}", def.key, was, opt.text(to));
+    if def.target == Target::RayTracingOff {
+        super::requeue_ray_tracing(s);
+    }
 }
 
 fn setting_label(def: &rockstche_game::settings::Setting) -> &str {

@@ -28,7 +28,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-const SOURCE: &str = r#"
+const SOURCE: &str = concat!(include_str!("visual_cubes.hlsl"), r#"
 Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
@@ -124,16 +124,41 @@ float3 filtered(Corner c, float3 e0) {
 // weight 0.6134 times the lighting profile's 1.25, contrast 0.5391,
 // shadows 0.2425, colour gain 0.18 (knee 0.1804, highlights from 0.7686),
 // edges: flat 0.01877, from 0.1087 to 0.3762, least gain 0.45.
-// Above 1 the value picks the lab's "Fotográfico" profile at `k - 1`
-// (fitted on public photographs, checked on another): detail 0.9,
-// contrast 0.3774, shadows 0.1645, colour gain 0.24; the rest as above.
+// The value is the strength plus the profile: (0, 1] that one, (1, 2] the
+// lab's "Fotográfico" (fitted on public photographs, checked on another:
+// detail 0.9, contrast 0.3774, shadows 0.1645, colour gain 0.24, the rest
+// as above, and its colour cube), (2, 3] "Retratos" (the same with the
+// portraits' cube), (3, 4] "Somente detalhes" (the learned sharpening
+// alone, no curve, colour or edge limits). The cube is looked up by the
+// colour as it came, trilinear, and its residual added at the strength.
 float vbright(float3 v) { return dot(v, float3(0.2126, 0.7152, 0.0722)); }
+float3 visual_cube_at(uint which, uint3 p) {
+    uint i = p.r + p.g * 16u + p.b * 256u;
+    uint4 e = which == 1u ? visual_cube_photo[i >> 2] : visual_cube_portrait[i >> 2];
+    uint packed = e[i & 3u];
+    return float3(float((packed >> 16) & 255u), float((packed >> 8) & 255u), float(packed & 255u));
+}
+float3 visual_cube(uint which, float3 original) {
+    float3 pos = saturate(original) * 15.0;
+    uint3 a = uint3(floor(pos));
+    uint3 b = min(a + 1u, uint3(15u, 15u, 15u));
+    float3 f = pos - float3(a);
+    float3 c00 = lerp(visual_cube_at(which, uint3(a.r, a.g, a.b)), visual_cube_at(which, uint3(b.r, a.g, a.b)), f.r);
+    float3 c10 = lerp(visual_cube_at(which, uint3(a.r, b.g, a.b)), visual_cube_at(which, uint3(b.r, b.g, a.b)), f.r);
+    float3 c01 = lerp(visual_cube_at(which, uint3(a.r, a.g, b.b)), visual_cube_at(which, uint3(b.r, a.g, b.b)), f.r);
+    float3 c11 = lerp(visual_cube_at(which, uint3(a.r, b.g, b.b)), visual_cube_at(which, uint3(b.r, b.g, b.b)), f.r);
+    float3 bytes = lerp(lerp(c00, c10, f.g), lerp(c01, c11, f.g), f.b);
+    return (bytes - 128.0) / 1024.0;
+}
 float3 visual_lab(Corner c, float3 color, float v) {
-    bool photo = v > 1.0;
-    float k = photo ? v - 1.0 : v;
-    float detail_mul = photo ? 0.9 : 1.25;
-    float tone_contrast = photo ? 0.3774132 : 0.5391201;
-    float tone_shadows = photo ? 0.1644946 : 0.2425394;
+    uint profile = min(uint(ceil(v)) - 1u, 3u);
+    float k = v - float(profile);
+    bool photo = profile == 1u || profile == 2u;
+    bool detail_only = profile == 3u;
+    float3 original = color;
+    float detail_mul = detail_only ? 1.0 : photo ? 0.9 : 1.25;
+    float tone_contrast = detail_only ? 0.0 : photo ? 0.3774132 : 0.5391201;
+    float tone_shadows = detail_only ? 0.0 : photo ? 0.1644946 : 0.2425394;
     float colour_gain = photo ? 0.24 : 0.18;
     uint w, h;
     plane.GetDimensions(w, h);
@@ -145,19 +170,27 @@ float3 visual_lab(Corner c, float3 color, float v) {
     float localHigh = max(y, max(max(left, right), max(above, below)));
     float localLow = min(y, min(min(left, right), min(above, below)));
     float localRange = localHigh - localLow;
-    detail *= smoothstep(0.0, 0.0187741, localRange) * lerp(1.0, 0.45, smoothstep(0.1086870, 0.3762416, localRange));
+    detail *= detail_only ? 1.0 : smoothstep(0.0, 0.0187741, localRange) * lerp(1.0, 0.45, smoothstep(0.1086870, 0.3762416, localRange));
     float delta = detail;
     delta += y * (1.0 - y) * (tone_contrast * k * (2.0 * y - 1.0) + tone_shadows * k * (1.0 - y));
     float high = max(color.r, max(color.g, color.b));
     float low = min(color.r, min(color.g, color.b));
     float highlight = smoothstep(0.7686275, 0.99, high);
     float chroma = colour_gain * k * (1.0 - smoothstep(0.0, 0.1803922, high - low)) * smoothstep(0.06, 0.25, y) * (1.0 - highlight);
-    color += (color - y.xxx) * chroma;
     float brightened = high + (high - y) * chroma;
     float darkened = low + (low - y) * chroma;
-    delta = min(delta, 0.0) + max(delta, 0.0) * (1.0 - highlight);
-    delta = clamp(clamp(delta, -0.16, 0.16), -darkened, 1.0 - brightened);
-    return saturate(color + delta.xxx);
+    if (detail_only) {
+        delta = clamp(delta, -0.16, 0.16);
+    } else {
+        color += (color - y.xxx) * chroma;
+        delta = min(delta, 0.0) + max(delta, 0.0) * (1.0 - highlight);
+        delta = clamp(clamp(delta, -0.16, 0.16), -darkened, 1.0 - brightened);
+    }
+    color += delta.xxx;
+    if (photo) {
+        color = saturate(color + visual_cube(profile, original) * k);
+    }
+    return saturate(color);
 }
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
@@ -188,7 +221,7 @@ float4 texel(Corner c) : SV_Target {
     }
     return col;
 }
-"#;
+"#);
 
 /// Live exposure offset in EV (`ROCKSTCHE_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
@@ -529,9 +562,9 @@ pub(crate) fn record_to(
             0
         };
         let [clarity, vibrance, contrast, deband, visual] = if blend { [0.0f32; 5] } else { std::array::from_fn(|k| filter(k as u8)) };
-        // Filter 5 picks the Visual Lab's profile (0 Iluminação, 1 Fotográfico): the
-        // shader reads a strength above 1 as the second one.
-        let visual = if visual > 0.0 && filter(5) > 0.5 { visual + 1.0 } else { visual };
+        // Filter 5 picks the Visual Lab's profile (0 Iluminação, 1 Fotográfico,
+        // 2 Retratos, 3 Somente detalhes): the shader reads the strength plus it.
+        let visual = if visual > 0.0 { visual.min(1.0) + filter(5).round().clamp(0.0, 3.0) } else { visual };
         let constants = [
             exposure_mul.to_bits(),
             paper_white.to_bits(),

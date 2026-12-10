@@ -166,12 +166,41 @@ fn keep_game_taa() -> bool {
     })
 }
 
+/// The menu's "ray tracing off" (`Target::RayTracingOff`).
+static RT_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The title's ray-tracing options and the value each takes while
+/// [`RT_OFF`]: shadows off, structures at their lowest.
+const RT_FIELDS: [(&str, f64); 5] = [
+    ("rt_directional_shadows", 0.0),
+    ("rt_local_shadows", 0.0),
+    ("rt_lod_light_shadows", 0.0),
+    ("rt_dynamic_shadows", 0.0),
+    ("bvh_quality", 0.0),
+];
+
+/// Puts the ray-tracing options in the queue again, for the title to take
+/// their values as [`RT_OFF`] now makes them.
+fn requeue_ray_tracing(s: &mut State) {
+    for o in &mut s.opts {
+        if RT_FIELDS.iter().any(|(k, _)| *k == o.def.key) && o.queued.is_none() {
+            o.queued = Some(o.running);
+            QUEUED.store(true, Ordering::Release);
+        }
+    }
+}
+
 fn effective_block_value(
     key: &str,
     explicit: Option<f64>,
     external_upscaler_active: bool,
     keep_taa: bool,
 ) -> Option<f64> {
+    if RT_OFF.load(Ordering::Relaxed)
+        && let Some((_, v)) = RT_FIELDS.iter().find(|(k, _)| *k == key)
+    {
+        return Some(*v);
+    }
     if explicit.is_some() {
         return explicit;
     }
@@ -272,7 +301,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
-        Target::TextureDetail | Target::FirstPerson | Target::MnkMouse | Target::MenuWindow => match text.trim() {
+        Target::TextureDetail | Target::FirstPerson | Target::MnkMouse | Target::MenuWindow | Target::RayTracingOff => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
@@ -325,6 +354,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => rockstche_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::MnkMouse => crate::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
+        Target::RayTracingOff => RT_OFF.store(value == Some(1.0), Ordering::Relaxed),
         Target::Language => {
             const LANG_TAGS: [&str; 8] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "pt-BR"];
             let tag = match value {
@@ -377,7 +407,7 @@ fn ours_status(target: Target) -> String {
         Target::Borderless => rockstche_gpu::borderless_status(),
         Target::FrameGenerator => rockstche_gpu::dlssfg::status(),
         Target::TextureDetail => rockstche_gpu::cardmem::texture_drop_status(),
-        Target::Language | Target::FirstPerson | Target::Filter(_) | Target::MenuWindow | Target::MnkMouse | Target::Field { .. } | Target::OutputSize { .. } => {
+        Target::Language | Target::FirstPerson | Target::Filter(_) | Target::MenuWindow | Target::MnkMouse | Target::RayTracingOff | Target::Field { .. } | Target::OutputSize { .. } => {
             String::new()
         }
     }
@@ -694,6 +724,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Filter(_)
             | Target::MenuWindow
             | Target::MnkMouse
+            | Target::RayTracingOff
             | Target::Language => None,
         }
     }
@@ -739,6 +770,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Filter(_)
             | Target::MenuWindow
             | Target::MnkMouse
+            | Target::RayTracingOff
             | Target::Language => {}
         }
     }

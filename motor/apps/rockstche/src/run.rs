@@ -139,28 +139,28 @@ pub fn run(
         rockstche_game::prompts::use_printed_letters(
             rockstche_hle::modules::gameinput::mnk::printed_letters(),
         );
-        let style = match env_lc.as_deref() {
+        // The pads' pictures: PlayStation symbols with such a pad (or asked
+        // for), the title's own otherwise. Key caps whenever mouse and
+        // keyboard is on and the keys were pressed after the pad: each load
+        // of the icon movie asks, so turning to the pad (or back) changes
+        // the pictures from the next screen that loads them.
+        fn keys_always() -> bool {
+            true
+        }
+        let ps = rockstche_game::prompts::Style::PlayStation;
+        let placed = match env_lc.as_deref() {
             Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(rockstche_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(rockstche_game::prompts::Style::KeyCaps),
+            Some("playstation" | "ps" | "dualsense") => Some((Some(ps), rockstche_hle::modules::gameinput::keyboard_in_hands as fn() -> bool, "PlayStation symbols, key caps with the keyboard")),
+            Some("keys" | "keycaps" | "keyboard" | "kb") => Some((None, keys_always as fn() -> bool, "Keyboard key caps")),
             _ if rockstche_hle::modules::gameinput::playstation_pad_present() => {
-                Some(rockstche_game::prompts::Style::PlayStation)
+                Some((Some(ps), rockstche_hle::modules::gameinput::keyboard_in_hands as fn() -> bool, "PlayStation symbols, key caps with the keyboard"))
             }
-            _ if rockstche_hle::modules::gameinput::mnk::enabled() => {
-                Some(rockstche_game::prompts::Style::KeyCaps)
-            }
-            _ => None,
+            _ => Some((None, rockstche_hle::modules::gameinput::keyboard_in_hands as fn() -> bool, "the pad's own, key caps with the keyboard")),
         };
-        if let Some(style) = style {
-            let label = match style {
-                rockstche_game::prompts::Style::PlayStation => "PlayStation symbols",
-                rockstche_game::prompts::Style::KeyCaps => "Keyboard key caps",
-            };
-            if let Some(b) = build {
-                match unsafe { rockstche_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
-                }
+        if let (Some((pad_style, keyboard_now, label)), Some(b)) = (placed, build) {
+            match unsafe { rockstche_game::prompts::hook::install(&image, b.key_prompts, pad_style, keyboard_now) } {
+                Ok(()) => println!("prompts        {label}: hook placed"),
+                Err(refused) => println!("prompts        {label}: {refused}"),
             }
         }
         rockstche_hle::modules::gameinput::install_dualsense_triggers();

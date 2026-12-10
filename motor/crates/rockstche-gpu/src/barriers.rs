@@ -1022,14 +1022,67 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
         }
         recorded(list, wait.site());
     }
+    counted(7, 1);
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// `ROCKSTCHE_CARD_TIMES`: the host `Barrier` calls since the last report
+/// ([`report`]): 0 the calls, 1 their global barriers, 2 of them with
+/// SyncBefore ALL, 3 with SyncAfter ALL, 4 both, 5 their texture barriers,
+/// 6 the title's waits for earlier work ([`sync_wait`]), 7 the layer's own
+/// waits ([`Wait`]).
+static COUNTED: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// `ROCKSTCHE_CARD_TIMES`: the global barriers since the last report, by
+/// their four values.
+static KINDS: std::sync::Mutex<Option<std::collections::HashMap<Global, u64>>> = std::sync::Mutex::new(None);
+
+fn counted(at: usize, n: u64) {
+    if crate::cardzones::times() {
+        COUNTED[at].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Behind the report of the card's time: the host barriers a frame since
+/// the last report, `frames` being the frames of that time.
+pub(crate) fn report(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    let c: [f64; 8] = std::array::from_fn(|i| COUNTED[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "the host's barriers (ROCKSTCHE_CARD_TIMES), per frame over {frames:.0} frames: {:.0} Barrier calls; {:.0} global barriers, {:.0} of them with SyncBefore ALL, {:.0} with SyncAfter ALL, {:.0} both (a drain of the card's work); {:.0} texture barriers; the title's waits for earlier work (0x420) {:.0}, the layer's own waits {:.0}",
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]
+    );
+    let kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let mut kinds: Vec<_> = kinds.into_iter().collect();
+    kinds.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    let top: Vec<String> = kinds
+        .iter()
+        .take(12)
+        .map(|(g, n)| format!("sync {:#x}->{:#x} access {:#x}->{:#x} {:.1}", g.sync[0], g.sync[1], g.access[0], g.access[1], *n as f64 / frames))
+        .collect();
+    tracing::info!("the host's global barriers by their values (ROCKSTCHE_CARD_TIMES), per frame over {frames:.0} frames, the most: {}", top.join("; "));
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    if crate::cardzones::times() {
+        counted(0, 1);
+        counted(1, globals.len() as u64);
+        counted(2, globals.iter().filter(|g| g.sync[0] & SYNC_ALL != 0).count() as u64);
+        counted(3, globals.iter().filter(|g| g.sync[1] & SYNC_ALL != 0).count() as u64);
+        counted(4, globals.iter().filter(|g| g.sync[0] & SYNC_ALL != 0 && g.sync[1] & SYNC_ALL != 0).count() as u64);
+        counted(5, textures.len() as u64);
+        let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+        let kinds = kinds.get_or_insert_with(Default::default);
+        for g in globals {
+            *kinds.entry(*g).or_default() += 1;
+        }
+    }
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1134,6 +1187,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    counted(6, 1);
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);

@@ -126,6 +126,16 @@ impl PadState {
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The keyboard and mouse pressed something after the last press of a host
+/// pad (true until a pad is pressed): which pictures the button prompts show
+/// ([`keyboard_in_hands`]).
+static KEYBOARD_LAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Mouse and keyboard is on and was used after the last press of a host pad:
+/// the button prompts show key caps; otherwise the pad's pictures.
+pub fn keyboard_in_hands() -> bool {
+    mnk::enabled() && KEYBOARD_LAST.load(Ordering::Relaxed)
+}
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
 static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
@@ -151,6 +161,9 @@ impl Packets {
     /// A read of `slot`: its packet number (a count of the host state's
     /// changes), what is down (in [`Packets::down`]'s layout), its state.
     fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
+        if pad.pressed() && KEYBOARD_LAST.swap(false, Ordering::Relaxed) {
+            tracing::debug!(slot, "input: a host pad pressed, the prompts follow the pad");
+        }
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
@@ -737,7 +750,11 @@ impl State {
         // With mouse and keyboard on (`mnk`) the keys and the mouse always
         // press the pad, a host pad or not.
         let typed = if mnk::enabled() {
-            mnk::pad(&keys)
+            let typed = mnk::pad(&keys);
+            if (!keys.is_empty() || typed.pressed()) && !KEYBOARD_LAST.swap(true, Ordering::Relaxed) {
+                tracing::debug!("input: the keyboard or mouse pressed, the prompts follow the keyboard");
+            }
+            typed
         } else if HOST_PAD_USED.load(Ordering::Relaxed) {
             PadState::default()
         } else {
