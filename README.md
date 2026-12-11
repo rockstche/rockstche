@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.17.1** (11/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.18.0** (11/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -181,6 +181,7 @@ Os controles de teclado e mouse estão em [extras/GUIA-TECLADO-E-MOUSE.txt](extr
 | `ROCKSTCHE-motor.exe` | O motor |
 | `fidelityfx-fsr4\` | Bibliotecas AMD FidelityFX (FSR), com a licença da AMD |
 | `dlss\` | NVIDIA DLSS (`nvngx_dlss.dll` e `nvngx_dlssg.dll`), da NVIDIA Corporation, com a licença da NVIDIA (`dlss\LEIA-ME-DLSS.txt`); não fazem parte do ROCKSTCHE nem da GPL |
+| `chimasgen.bin` | Pesos da Chimas Gen, a geração de quadros própria do ROCKSTCHE (IA treinada com imagens do jogo; roda pelo DirectML do Windows) |
 | `D3D12\` | Agility SDK da Microsoft (DirectX 12 atualizado, usado só pelo motor) |
 | `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` | Bibliotecas do Visual C++ da Microsoft |
 | `shader-replace\` | Shaders corrigidos que o motor usa no lugar de alguns do jogo |
@@ -230,6 +231,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.18.0** (11/12/2026): Chimas Gen (teste): geracao de quadros propria do ROCKSTCHE, uma IA treinada so com imagens do jogo que cria um quadro entre dois (2x) com menos fantasma nas partes que se mexem, gastando cerca de 3,5 ms por quadro gerado. Para ligar: Configuracoes > Geracao de quadros > Chimas Gen (teste, IA propria), com um upscaler ligado; no jogo, F10 > Gerador de quadros troca entre ela e o FSR, e o F3 mostra Chimas Gen 2x e o tempo dela. Usa o DirectML do proprio Windows (nada para instalar); os pesos vem no arquivo chimasgen.bin. Se falhar, o motor volta sozinho aos quadros normais.
 - **1.17.0** (10/12/2026): Launcher: nova opcao Comecar com (Mouse e teclado ou Controle) em Configuracoes > Controles; quem nunca escolheu responde ao clicar em Abrir jogo, entao quem nao tem controle nao fica mais sem teclado. O jogo agora sempre comeca do zero (perfil Principal); o save de 70% ficou so como perfil de teste perfil70, e Principal aparece sempre na lista para voltar. Sensibilidade do mouse de 0.1 a 6.0 no F10 (aba TELA, grupo MOUSE E TECLADO): camera, vertical, mirando, roleta de armas e inverter Y, valendo na hora; o launcher mostra o mesmo valor. Correcao: a sensibilidade antiga do launcher deixava o mouse no maximo.
 - **1.16.0** (10/12/2026): Laboratorio Visual com 4 perfis (Iluminacao, Fotografico, Retratos e Somente detalhes, com cubos de cor treinados em fotos). Icones de botao agora seguem o ultimo aparelho usado: voltam para os do controle depois do teclado. Nova chave no F10 para desligar todo o ray tracing em PCs mais fracos. Launcher: em placas NVIDIA confere a memoria de shaders do driver (512 MB derruba o jogo com erro 0x887A0005) e corrige para 2048 MB com um clique em Verificar e corrigir. ABRIR-SEM-LAUNCHER agora usa a mesma pasta de dados e o FSR do launcher.
 - **1.15.0** (09/12/2026): Partidas longas: o jogo reserva 8 GB de RAM para o Windows nao tirar memoria dele depois de 1 hora (travava e caia para 10 FPS). F10 > MELHORIAS: novo Perfil do Laboratorio Visual (Iluminacao ou Fotografico). Launcher: em Configuracoes > Jogo e cache da para escolher em qual disco ficam os shaders (e mover os que ja existem); o Verificar e corrigir agora baixa o pacote completo sozinho quando o download veio incompleto. RTX 20/30: escolher DLSS FG usa a geracao de quadros do FSR. O log agora diz por que o upscaler nao entrou.

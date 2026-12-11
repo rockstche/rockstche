@@ -133,10 +133,12 @@ pub enum Generator {
     Dlss,
     /// AMD's, through its FidelityFX runtime ([`crate::fsrfg`]).
     Fsr,
+    /// ROCKSTCHE's own network, through Windows' DirectML ([`crate::chimasfg`]).
+    Chimas,
 }
 
 impl Generator {
-    const BOTH: [Generator; 2] = [Generator::Dlss, Generator::Fsr];
+    const BOTH: [Generator; 3] = [Generator::Dlss, Generator::Fsr, Generator::Chimas];
 
     fn index(self) -> usize {
         self as usize
@@ -146,6 +148,7 @@ impl Generator {
         match self {
             Generator::Dlss => "DLSS",
             Generator::Fsr => "FSR",
+            Generator::Chimas => "Chimas Gen",
         }
     }
 }
@@ -159,7 +162,7 @@ static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
 /// of the title's, or why it is not there.
-static OFFERED: [OnceLock<Result<u32, String>>; 2] = [OnceLock::new(), OnceLock::new()];
+static OFFERED: [OnceLock<Result<u32, String>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -167,7 +170,7 @@ static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
 static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why a generator was given up for the run, once it was.
-static GAVE_UP: [OnceLock<String>; 2] = [OnceLock::new(), OnceLock::new()];
+static GAVE_UP: [OnceLock<String>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 
 /// Frame generation does without [`prepare`] only where the layer does not
 /// answer the title's upscaler.
@@ -198,6 +201,7 @@ fn chosen() -> Generator {
         1 if can(Generator::Dlss) || !can(Generator::Fsr) => Generator::Dlss,
         1 => Generator::Fsr,
         2 => Generator::Fsr,
+        3 => Generator::Chimas,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
@@ -234,7 +238,7 @@ pub fn ask(count: u32) -> u32 {
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1 | 2)) => n,
+            Some(n @ (1..=3)) => n,
             _ => 0,
         },
         Relaxed,
@@ -274,6 +278,7 @@ pub fn status() -> String {
         match generator {
             Generator::Dlss => rockstche_core::i18n::format("status.fg_dlss_active", &[&count, &(count + 1)]),
             Generator::Fsr => rockstche_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
+            Generator::Chimas => format!("Chimas Gen (teste) gera {count} quadro entre cada quadro do jogo ({}x).", count + 1),
         }
     };
     if asked > most {
@@ -290,6 +295,18 @@ fn fsr_version() -> String {
     held(&FSR_RUNS).clone().unwrap_or_else(|| {
         FSR_VERSIONS.get().and_then(|v| v.first()).map_or_else(|| "?".to_owned(), |v| format!("{v} (offered)"))
     })
+}
+
+/// The generating lists' mean time on the card over the last line's
+/// stretch, in microseconds (0: none measured).
+static GENERATING_US: AtomicU64 = AtomicU64::new(0);
+
+/// For the performance panel: the generating lists' mean on the card, in ms.
+pub(crate) fn generating_ms() -> Option<f64> {
+    match GENERATING_US.load(Relaxed) {
+        0 => None,
+        us => Some(us as f64 / 1000.0),
+    }
 }
 
 /// For the performance panel: the version AMD's runtime named for the last
@@ -365,6 +382,7 @@ pub fn prepare() -> Vec<String> {
             .get_or_init(|| match generator {
                 Generator::Dlss => available_dlss(),
                 Generator::Fsr => available_fsr(),
+                Generator::Chimas => available_chimas(),
             })
             .clone();
         let name = generator.name();
@@ -373,7 +391,7 @@ pub fn prepare() -> Vec<String> {
                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
                 most + 1,
                 match generator {
-                    Generator::Dlss => String::new(),
+                    Generator::Dlss | Generator::Chimas => String::new(),
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
                 }
             ),
@@ -442,6 +460,16 @@ fn available_fsr() -> Result<u32, String> {
     Ok(FSR_MOST)
 }
 
+/// Chimas Gen generates one frame between two of the title's, where its weights
+/// are beside the engine and Windows has DirectML.
+fn available_chimas() -> Result<u32, String> {
+    crate::chimasfg::disponivel()?;
+    if CAMERA_SOURCE.get().is_none() {
+        return Err(NO_CAMERA_HOOK.to_owned());
+    }
+    Ok(1)
+}
+
 /// What the layer's answer to the title's upscaler dispatch (DLSS's or
 /// FSR's) knows of the frame.
 pub(crate) struct Dispatched {
@@ -501,11 +529,11 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
-static GENERATED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static GENERATED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// By generator.
-static FAILED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static FAILED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
@@ -526,7 +554,7 @@ fn note_wait(at: usize, took: Duration) {
     WAITS_US[at + 1].fetch_max(us, Relaxed);
 }
 /// Since the start; by generator.
-static FEATURES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static FEATURES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
@@ -921,6 +949,7 @@ struct Feature {
 enum Of {
     Ngx(NgxFeature),
     Fsr(crate::fsrfg::Context),
+    Chimas(crate::chimasfg::Context),
 }
 
 /// NGX's feature and the map it is evaluated with.
@@ -1323,6 +1352,16 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
                 None
             }
         },
+        Generator::Chimas => match crate::chimasfg::Context::make(list, [picture.0, picture.1], DXGI_FORMAT(picture.2)) {
+            Ok(context) => Some(Of::Chimas(context)),
+            Err(why) => {
+                tracing::error!(
+                    picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
+                    "Chimas Gen frame generation: {why}; the title's frames are presented as they are"
+                );
+                None
+            }
+        },
     };
     memory("right after the frame generation feature is made");
     let of = of?;
@@ -1345,6 +1384,10 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
                 "FSR frame generation: context made"
             );
         }
+        Of::Chimas(_) => tracing::info!(
+            picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
+            "Chimas Gen frame generation: made"
+        ),
     }
     Some(Feature { of, made_for: made })
 }
@@ -1721,7 +1764,7 @@ fn queue_shown(
         picture,
         render: inputs.render,
         flags: match generator {
-            Generator::Dlss => 0,
+            Generator::Dlss | Generator::Chimas => 0,
             Generator::Fsr => {
                 crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
             }
@@ -1866,6 +1909,12 @@ fn queue_shown(
                         };
                         failure = context.generate(list, &frame).err();
                     }
+                    Of::Chimas(context) => {
+                        failure = match pictures.generated.first() {
+                            Some(out) => context.generate(list, &pictures.kept, out, reset).err(),
+                            None => Some("no picture to generate into".to_owned()),
+                        };
+                    }
                 }
                 let to_show: Vec<_> = pictures
                     .generated
@@ -1904,7 +1953,7 @@ fn queue_shown(
     }
     if feature.is_none() || failure.is_some() {
         if let Some(why) = failure {
-            static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+            static SAID: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
                     "{} frame generation: {why}; the frame is presented as it is (said once; counted)",
@@ -2143,6 +2192,8 @@ pub(crate) fn line() {
             mean_ms(waits[2], title),
             waits[3] as f64 / 1000.0,
         );
+        // For the performance panel (F9): the generating lists' mean on the card.
+        GENERATING_US.store(if stamped[0][0] == 0 { 0 } else { stamped[0][1] / stamped[0][0] }, Relaxed);
         tracing::info!(
             "frame generation on the card: our generating lists {:.2} ms mean, {:.1} ms longest ({} measured); our lists putting a picture into the swap chain's buffer {:.2} ms mean, {:.1} ms longest ({} measured)",
             mean_ms(stamped[0][1], stamped[0][0]),

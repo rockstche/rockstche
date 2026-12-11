@@ -1,4 +1,4 @@
-#define UNICODE
+﻿#define UNICODE
 #define _UNICODE
 #include <windows.h>
 #include <shlobj.h>
@@ -127,7 +127,7 @@ constexpr GraphicSetting Settings[] = {
     {L"Memória da placa", L"Padrão: automático. Placas de 6 GB e de 8 a 10 GB usam o modo econômico (como Series S, menos memória de texturas); 12 GB ou mais, normal.",
      "RTCHE_MEMORIA", 1, {{L"Normal (12 GB ou mais)", "normal"}, {L"Econômica 8 GB", "8gb"}, {L"Econômica 6 GB", "6gb"}}},
     {L"Geração de quadros", L"Cria quadros entre os reais: mais FPS na tela, um pouco mais de atraso. FSR 4 FG só nas RX 9000. XeSS FG (a do Xbox) funciona em qualquer placa e usa o XeLL para reduzir o atraso.",
-     "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"DLSS FG (RTX 40/50, teste)", "dlss"}, {L"XeSS FG 2× (com XeLL)", "xess2"}, {L"XeSS FG 3× (com XeLL)", "xess3"}, {L"XeSS FG 4× (com XeLL)", "xess4"}, {L"Desligada", "0"}}},
+     "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"DLSS FG (RTX 40/50, teste)", "dlss"}, {L"XeSS FG 2× (com XeLL)", "xess2"}, {L"XeSS FG 3× (com XeLL)", "xess3"}, {L"XeSS FG 4× (com XeLL)", "xess4"}, {L"Chimas Gen (teste, IA própria)", "chimas"}, {L"Desligada", "0"}}},
     // The same line the engine's F10 switch keeps (RTCHE_JOGO_ROCKSTCHE_MNK): the
     // engine reads it at start. "Padrão" (no line) starts with the controller.
     {L"Começar com", L"Como o jogo abre: com mouse e teclado ligados ou com controle. Sem controle, escolha Mouse e teclado. No jogo dá para trocar pelo F10.",

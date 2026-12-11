@@ -680,6 +680,14 @@ mod sampler {
                 Some(crate::dlssfg::Generator::Fsr) if each > 0 => {
                     (format!("{} {}x", fsr(crate::dlssfg::fsr_version_made()), each + 1), Tone::Rgb(GENERATED))
                 }
+                // Chimas Gen (`crate::chimasfg`): the count and its mean time on the card.
+                Some(crate::dlssfg::Generator::Chimas) if each > 0 => (
+                    match crate::dlssfg::generating_ms() {
+                        Some(ms) => format!("Chimas Gen {}x ({ms:.1} ms)", each + 1),
+                        None => format!("Chimas Gen {}x", each + 1),
+                    },
+                    Tone::Rgb(GENERATED),
+                ),
                 _ => (rockstche_core::i18n::text("menu.choice.off").to_owned(), Tone::Dim),
             };
             rows.push(line(rockstche_core::i18n::text("perf.frame_gen"), fg, fg_tone));

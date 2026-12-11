@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.17.1 para Windows (11/12/2026)
+﻿ROCKSTCHE 1.18.0 para Windows (11/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -32,6 +32,17 @@ O mod menu não vem no pacote: ele precisa estar instalado por você na pasta do
 Com ele ligado, as setas do teclado ficam só para o menu (1, 2, 3 e 4 fazem o direcional).
 Ainda em teste: às vezes um aperto anda duas linhas.
 
+CHIMAS GEN (GERAÇÃO DE QUADROS PRÓPRIA, EM TESTE)
+A Chimas Gen é a geração de quadros feita pelo ROCKSTCHE: uma IA treinada só com
+imagens do jogo, que cria um quadro entre dois e deixa menos fantasma nas partes que se
+mexem. Ela dobra os quadros (2x) e gasta cerca de 3,5 ms por quadro gerado.
+- Para ligar: na aba Configurações, em Geração de quadros, escolha "Chimas Gen (teste, IA
+  própria)". Dentro do jogo dá para trocar no F10 (Gerador de quadros) e comparar com o FSR.
+- Precisa de um upscaler ligado (FSR, por exemplo), como as outras gerações de quadros.
+- O F3 mostra "Chimas Gen 2x" e o tempo dela quando estiver ligada.
+- Usa o DirectML que já vem no Windows (nada para instalar). Os pesos da IA são o arquivo
+  chimasgen.bin, nesta pasta. Se algo falhar, o motor volta sozinho aos quadros normais.
+
 SAVE DE 70% PARA TESTAR
 O pacote traz um save com 70% do jogo (pasta save-70).
 - O jogo sempre começa com o seu save (perfil "Principal"; sem save, começa do zero).
@@ -61,6 +72,7 @@ O QUE VEM NO PACOTE
   licença da NVIDIA (veja dlss\LEIA-ME-DLSS.txt). Não fazem parte do ROCKSTCHE nem da GPL.
   Este programa usa a tecnologia NVIDIA DLSS. NVIDIA e DLSS são marcas da NVIDIA Corporation.
 - save-70\: o save de 70% para testar.
+- chimasgen.bin: os pesos da IA Chimas Gen (geração de quadros própria do ROCKSTCHE).
 - fontes\: código-fonte do motor (fontes\motor) e do launcher (fontes\scarlett-launcher.cpp).
 
 Os arquivos do jogo não vêm no pacote: ficam na sua própria instalação.

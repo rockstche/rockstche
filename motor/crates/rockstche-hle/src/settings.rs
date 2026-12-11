@@ -257,6 +257,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
+            "3" if s.target == Target::FrameGenerator => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -387,6 +388,9 @@ fn ours(target: Target, value: Option<f64>) {
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return rockstche_core::i18n::language_name(text).unwrap_or(text).to_owned();
+    }
+    if text == "chimasnet" {
+        return "Chimas Gen (teste)".to_owned();
     }
     let key = match text {
         "off" => Some("menu.choice.off"),

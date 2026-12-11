@@ -120,6 +120,11 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
             set("ROCKSTCHE_FRAME_GENERATION", "2x");
             set("ROCKSTCHE_FRAME_GENERATOR", "dlss");
         }
+        // Chimas Gen: o gerador próprio do ROCKSTCHE (em teste), pelo DirectML do Windows.
+        Some("chimas") if upscaler != "off" => {
+            set("ROCKSTCHE_FRAME_GENERATION", "2x");
+            set("ROCKSTCHE_FRAME_GENERATOR", "chimasnet");
+        }
         _ => set("ROCKSTCHE_FRAME_GENERATION", "off"),
     }
     let fps = get("RTCHE_FPS").filter(|v| matches!(v.as_str(), "30" | "40" | "50" | "60"));
