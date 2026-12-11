@@ -120,12 +120,17 @@ fn upscaler_of(taken: u64) -> u32 {
 }
 
 /// The upscaler asked for, as it can answer: the default is DLSS where it
-/// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why).
+/// is ready, else FSR where it is, else the title's own. DLSS or FSR asked
+/// and not ready gives way to the other where that one is ready ([`status`]
+/// says why the one asked is not): an NVIDIA card whose driver offers no
+/// DLSS gets FSR, not the title's own upscaler, whose dithered surfaces
+/// show unresolved and which gives frame generation no inputs. Only the
+/// title's own asked, or neither ready, leaves the title's own.
 fn asked_upscaler() -> u32 {
     match ASKED_UPSCALER.load(Relaxed) {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
+        DLSS | FSR => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         _ => OWN,
     }
 }

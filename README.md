@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.17.0** (10/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.17.1** (11/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -180,6 +180,7 @@ Os controles de teclado e mouse estão em [extras/GUIA-TECLADO-E-MOUSE.txt](extr
 | `ROCKSTCHE.exe` | O launcher |
 | `ROCKSTCHE-motor.exe` | O motor |
 | `fidelityfx-fsr4\` | Bibliotecas AMD FidelityFX (FSR), com a licença da AMD |
+| `dlss\` | NVIDIA DLSS (`nvngx_dlss.dll` e `nvngx_dlssg.dll`), da NVIDIA Corporation, com a licença da NVIDIA (`dlss\LEIA-ME-DLSS.txt`); não fazem parte do ROCKSTCHE nem da GPL |
 | `D3D12\` | Agility SDK da Microsoft (DirectX 12 atualizado, usado só pelo motor) |
 | `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` | Bibliotecas do Visual C++ da Microsoft |
 | `shader-replace\` | Shaders corrigidos que o motor usa no lugar de alguns do jogo |
@@ -276,3 +277,4 @@ Placas AMD: funcionando. Placas NVIDIA: em ajustes e teste (se o jogo cair, mand
 - Motor e launcher: **GPL-3.0-or-later** ([LICENSE](LICENSE)). Quem distribuir uma versão modificada precisa distribuir também o código-fonte.
 - O motor é baseado no VIctory e segue a mesma licença.
 - AMD FidelityFX: licença da AMD, incluída no zip.
+- NVIDIA DLSS (pasta `dlss`): arquivos da NVIDIA Corporation, sem modificação, sob a [licença do NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt), não sob a GPL. Este programa usa a tecnologia NVIDIA DLSS. NVIDIA, RTX e DLSS são marcas registradas da NVIDIA Corporation.
