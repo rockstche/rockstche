@@ -33,7 +33,7 @@
 //! the pad when a host pad is in use as well.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 
 use rockstche_core::pad::{PadControl, letter_in_layout};
@@ -441,28 +441,51 @@ fn parse(file: &str) -> Result<Bindings, String> {
     Ok(b)
 }
 
-static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
-    let (from, text) = match std::env::var_os("ROCKSTCHE_MNK_BINDINGS") {
+/// The bindings in force, the file they came from (where the F10
+/// CONTROLES tab writes them), and its text. The menu changes them while
+/// the game runs ([`rebind`]).
+struct Loaded {
+    bindings: Bindings,
+    file: Option<std::path::PathBuf>,
+    text: String,
+}
+
+/// Where `bindings.ini` is looked for when `ROCKSTCHE_MNK_BINDINGS` names
+/// none: the package's folder (beside `series-x.cmd`), `bin\`, then the
+/// profile folder (`VICTORY_HOME`), where the menu writes a new one.
+fn bindings_places() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bin) = exe.parent()
+    {
+        out.extend(bin.parent().map(|r| r.join("bindings.ini")));
+        out.push(bin.join("bindings.ini"));
+    }
+    out.extend(profile_bindings());
+    out
+}
+
+fn profile_bindings() -> Option<std::path::PathBuf> {
+    std::env::var_os("VICTORY_HOME").filter(|h| !h.is_empty()).map(|h| std::path::PathBuf::from(h).join("bindings.ini"))
+}
+
+static BINDINGS: LazyLock<RwLock<Loaded>> = LazyLock::new(|| {
+    let (file, text) = match std::env::var_os("ROCKSTCHE_MNK_BINDINGS") {
         Some(path) => match std::fs::read_to_string(&path) {
-            Ok(text) => (path.to_string_lossy().into_owned(), text),
+            Ok(text) => (Some(std::path::PathBuf::from(&path)), text),
             Err(e) => {
                 tracing::warn!(path = %path.to_string_lossy(), error = %e, "mouse and keyboard: bindings file not read, the original defaults used");
-                ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned())
+                (Some(std::path::PathBuf::from(&path)), DEFAULT_BINDINGS.to_owned())
             }
         },
-        // Unset: `bindings.ini` in the package's folder (beside `series-x.cmd`), then in
-        // `bin\`, if there is one; else the original defaults.
-        None => std::env::current_exe()
-            .ok()
-            .and_then(|exe| {
-                let bin = exe.parent()?.to_path_buf();
-                let root = bin.parent().map(std::path::Path::to_path_buf);
-                root.into_iter().chain(Some(bin)).map(|dir| dir.join("bindings.ini")).find(|f| f.is_file())
-            })
-            .and_then(|file| std::fs::read_to_string(&file).ok().map(|text| (file.display().to_string(), text)))
-            .unwrap_or_else(|| ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned())),
+        None => bindings_places()
+            .into_iter()
+            .find(|f| f.is_file())
+            .and_then(|file| std::fs::read_to_string(&file).ok().map(|text| (Some(file), text)))
+            .unwrap_or_else(|| (profile_bindings(), DEFAULT_BINDINGS.to_owned())),
     };
-    match parse(&text) {
+    let from = file.as_ref().filter(|f| f.is_file()).map_or("the defaults".to_owned(), |f| f.display().to_string());
+    let bindings = match parse(&text) {
         Ok(b) => {
             tracing::info!(
                 from,
@@ -483,15 +506,165 @@ static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
                 axes: Default::default(),
             })
         }
-    }
+    };
+    RwLock::new(Loaded { bindings, file, text })
 });
+
+fn bindings() -> std::sync::RwLockReadGuard<'static, Loaded> {
+    BINDINGS.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The rows of the F10 CONTROLES tab: the file's name for each control and
+/// the menu's label for it, in the menu's order.
+pub const CONTROLS: [(&str, &str); 24] = [
+    ("MoveUp", "Andar para frente"),
+    ("MoveDown", "Andar para trás"),
+    ("MoveLeft", "Andar para a esquerda"),
+    ("MoveRight", "Andar para a direita"),
+    ("RT", "Atirar / acelerar (RT)"),
+    ("LT", "Mirar / frear (LT)"),
+    ("A", "Correr / confirmar (A)"),
+    ("B", "Recarregar / voltar (B)"),
+    ("X", "Pular / corpo a corpo (X)"),
+    ("Y", "Entrar no veículo (Y)"),
+    ("LB", "Roda de armas (LB)"),
+    ("RB", "Cobertura (RB)"),
+    ("LS", "Agachar / buzina (LS)"),
+    ("RS", "Olhar para trás (RS)"),
+    ("Menu", "Pausa / menu (Start)"),
+    ("View", "Câmera / mapa (Back)"),
+    ("DpadUp", "Celular (D-pad cima)"),
+    ("DpadDown", "D-pad baixo"),
+    ("DpadLeft", "D-pad esquerda"),
+    ("DpadRight", "Interagir (D-pad direita)"),
+    ("LookUp", "Olhar para cima (teclado)"),
+    ("LookDown", "Olhar para baixo (teclado)"),
+    ("LookLeft", "Olhar para a esquerda (teclado)"),
+    ("LookRight", "Olhar para a direita (teclado)"),
+];
+
+/// The name `bindings.ini` uses for key `vk` (the inverse of [`key`]).
+pub fn key_name(vk: u8) -> String {
+    match vk {
+        b'A'..=b'Z' | b'0'..=b'9' => (vk as char).to_string(),
+        1 => "Mouse1".into(),
+        2 => "Mouse2".into(),
+        4 => "Mouse3".into(),
+        5 => "Mouse4".into(),
+        6 => "Mouse5".into(),
+        0x0E => "WheelUp".into(),
+        0x0F => "WheelDown".into(),
+        8 => "Backspace".into(),
+        9 => "Tab".into(),
+        13 => "Enter".into(),
+        16 | 0xA0 | 0xA1 => "Shift".into(),
+        17 | 0xA2 | 0xA3 => "Ctrl".into(),
+        18 | 0xA4 | 0xA5 => "Alt".into(),
+        27 => "Esc".into(),
+        32 => "Space".into(),
+        37 => "Left".into(),
+        38 => "Up".into(),
+        39 => "Right".into(),
+        40 => "Down".into(),
+        _ => format!("0x{vk:02X}"),
+    }
+}
+
+/// The value of control `name` in the file (its keys), `None` if unbound.
+fn file_value(text: &str, name: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let line = line.split('#').next().unwrap_or("");
+        let (k, v) = line.split_once('=')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_owned()).filter(|v| !v.is_empty())
+    })
+}
+
+/// The keys of control `name` as the menu shows them ("W", "Shift, Enter").
+pub fn binding_text(name: &str) -> Option<String> {
+    let b = bindings();
+    let value = file_value(&b.text, name)?;
+    Some(value.split(',').map(|k| key(k).map_or_else(|| k.trim().to_owned(), key_name)).collect::<Vec<_>>().join(", "))
+}
+
+/// `text` with control `name` set to `value` (`None`: the line dropped).
+fn with_value(text: &str, name: &str, value: Option<&str>) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut done = false;
+    for line in text.lines() {
+        let body = line.split('#').next().unwrap_or("");
+        if let Some((k, _)) = body.split_once('=')
+            && k.trim().eq_ignore_ascii_case(name)
+        {
+            if !done && let Some(v) = value {
+                out.push(format!("{name} = {v}"));
+            }
+            done = true;
+            continue;
+        }
+        out.push(line.to_owned());
+    }
+    if !done && let Some(v) = value {
+        out.push(format!("{name} = {v}"));
+    }
+    let mut s = out.join("\r\n");
+    s.push_str("\r\n");
+    s
+}
+
+/// Puts `text` in force and in its file. A wrong text changes nothing.
+fn put_in_force(text: String) -> Result<(), String> {
+    let parsed = parse(&text)?;
+    let mut b = BINDINGS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let saved = match &b.file {
+        Some(f) => {
+            if let Some(dir) = f.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            std::fs::write(f, &text).map(|()| f.display().to_string()).map_err(|e| e.to_string())
+        }
+        None => Err("no file to keep them in (the profile folder is not known)".to_owned()),
+    };
+    match &saved {
+        Ok(f) => tracing::info!(file = f, "mouse and keyboard: bindings changed in the menu, written"),
+        Err(e) => tracing::warn!(error = e, "mouse and keyboard: bindings changed in the menu for this run only"),
+    }
+    b.bindings = parsed;
+    b.text = text;
+    saved.map(|_| ())
+}
+
+/// Control `name` driven by key `vk` alone, or by `vk` too (`add`); at once and in the file.
+pub fn rebind(name: &str, vk: u8, add: bool) -> Result<(), String> {
+    let text = bindings().text.clone();
+    let mut keys: Vec<String> = if add {
+        file_value(&text, name).map(|v| v.split(',').map(|k| k.trim().to_owned()).collect()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let new = key_name(vk);
+    if !keys.iter().any(|k| key(k) == Some(vk) || k.eq_ignore_ascii_case(&new)) {
+        keys.push(new);
+    }
+    put_in_force(with_value(&text, name, Some(&keys.join(", "))))
+}
+
+/// Control `name` with no key.
+pub fn unbind(name: &str) -> Result<(), String> {
+    let text = bindings().text.clone();
+    put_in_force(with_value(&text, name, None))
+}
+
+/// Every control back to the original keys.
+pub fn reset_bindings() -> Result<(), String> {
+    put_in_force(DEFAULT_BINDINGS.replace('\n', "\r\n"))
+}
 
 /// The keys bound to each gamepad control, first choice first, for the keyboard
 /// prompts (`rockstche_game::prompts::use_bound_keys`); `None` while mouse and keyboard
 /// is off. The right stick is the mouse, so a look way without a key has none.
 /// Ported from the original port (`mnk::prompt_keys`).
 pub fn prompt_keys() -> Option<Vec<(PadControl, Vec<u8>)>> {
-    enabled().then(|| bound_controls(&BINDINGS))
+    enabled().then(|| bound_controls(&bindings().bindings))
 }
 
 /// [`prompt_keys`] for one set of bindings.
@@ -596,7 +769,8 @@ fn bound_only_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
 /// driving only that. Driving: W and S are the triggers, Shift and Ctrl
 /// pitch (the table's stick clicks on them are off).
 fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
-    let b = &*BINDINGS;
+    let loaded = bindings();
+    let b = &loaded.bindings;
     let driving = seat == VehicleSeat::Driver;
     if *BINDINGS_ONLY {
         return bound_only_pad(keys, b, driving);

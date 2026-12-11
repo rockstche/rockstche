@@ -30,6 +30,7 @@ use rockstche_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESTORE, RIGHT, TOGGLE, UP, input, is_open,
+    key_for_binding, waiting_key,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the

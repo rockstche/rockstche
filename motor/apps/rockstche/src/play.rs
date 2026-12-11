@@ -175,7 +175,13 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
     let data = home.join("data");
     let folders = [
         ("ROCKSTCHE_GAME_DIR", game_dir),
-        ("ROCKSTCHE_CACHE_DIR", home.join("cache-rtche")),
+        // A test package (`cache-separado.txt` beside the engine) keeps a
+        // shader cache of its own: a changed translator rebuilds it, and the
+        // official package's stays as it is.
+        (
+            "ROCKSTCHE_CACHE_DIR",
+            home.join(if exe_dir.join("cache-separado.txt").is_file() { "cache-rtche-teste" } else { "cache-rtche" }),
+        ),
         ("ROCKSTCHE_DATA_DIR", data.clone()),
         ("ROCKSTCHE_FSR_PATH", exe_dir.join("fidelityfx-fsr4")),
         ("ROCKSTCHE_LOG_FILE", logs.join(format!("rockstche-{stamp}.log"))),

@@ -44,7 +44,7 @@ struct Tab {
     sections: &'static [(&'static str, &'static [&'static str])],
 }
 
-const TABS: [Tab; 5] = [
+const TABS: [Tab; 6] = [
     Tab {
         name: "IMAGEM",
         sections: &[
@@ -76,8 +76,18 @@ const TABS: [Tab; 5] = [
             &["filter_visual_lab", "filter_visual_lab_profile", "filter_clarity", "filter_vibrance", "filter_contrast", "filter_deband"],
         )],
     },
+    Tab { name: "CONTROLES", sections: &[] },
     Tab { name: "AVANÇADO", sections: &[] },
 ];
+
+/// The tab of the keys (`crate::modules::gameinput::mnk::CONTROLS`): a row
+/// per pad control, Enter waits for the key that drives it.
+const CONTROLS_TAB: usize = 4;
+/// Its headings: the first row of each.
+const CONTROL_SECTIONS: [(&str, usize); 4] =
+    [("ANDAR", 0), ("BOTÕES DO CONTROLE", 4), ("D-PAD", 16), ("OLHAR PELO TECLADO (SEM MOUSE)", 20)];
+
+use crate::modules::gameinput::mnk;
 
 const UNTESTED: &str = "NÃO TESTADAS (O EFEITO PODE VARIAR)";
 const OTHERS: &str = "OUTRAS";
@@ -88,8 +98,8 @@ pub(super) struct Menu {
     tab: usize,
     /// Per tab: the option the cursor is on (among the tab's options) and
     /// the first row shown (among its rows).
-    cursor: [usize; 5],
-    top: [usize; 5],
+    cursor: [usize; 6],
+    top: [usize; 6],
     /// What was held at the last poll.
     held: u32,
     /// The direction repeating and when it repeats next.
@@ -100,6 +110,9 @@ pub(super) struct Menu {
     note: Option<String>,
     /// The restore's question is shown.
     confirm: bool,
+    /// The CONTROLES tab waits for a key for this row: to drive it alone,
+    /// or as one more (`true`).
+    waiting: Option<(usize, bool)>,
 }
 
 /// A row of a tab: a heading, or an option by index into the state's.
@@ -107,6 +120,8 @@ pub(super) struct Menu {
 enum Entry {
     Section(&'static str),
     Opt(usize),
+    /// A row of the CONTROLES tab (`mnk::CONTROLS`).
+    Bind(usize),
 }
 
 fn find(s: &State, key: &str) -> Option<usize> {
@@ -116,6 +131,15 @@ fn find(s: &State, key: &str) -> Option<usize> {
 /// The rows of tab `tab`.
 fn entries(s: &State, tab: usize) -> Vec<Entry> {
     let mut out = Vec::new();
+    if tab == CONTROLS_TAB {
+        for i in 0..mnk::CONTROLS.len() {
+            if let Some((heading, _)) = CONTROL_SECTIONS.iter().find(|(_, at)| *at == i) {
+                out.push(Entry::Section(heading));
+            }
+            out.push(Entry::Bind(i));
+        }
+        return out;
+    }
     for (heading, keys) in TABS[tab].sections {
         let opts: Vec<usize> = keys.iter().filter_map(|k| find(s, k)).collect();
         if !opts.is_empty() {
@@ -145,7 +169,7 @@ fn options(rows: &[Entry]) -> Vec<(usize, usize)> {
     rows.iter()
         .enumerate()
         .filter_map(|(at, e)| match e {
-            Entry::Opt(o) => Some((at, *o)),
+            Entry::Opt(o) | Entry::Bind(o) => Some((at, *o)),
             Entry::Section(_) => None,
         })
         .collect()
@@ -158,7 +182,7 @@ fn fits(rows: &[Entry], from: usize, to: usize) -> bool {
         h += match e {
             Entry::Section(_) if n > 0 => overlay::SECTION_GAP + overlay::SECTION_HEIGHT,
             Entry::Section(_) => overlay::SECTION_HEIGHT,
-            Entry::Opt(_) => overlay::ROW_HEIGHT,
+            Entry::Opt(_) | Entry::Bind(_) => overlay::ROW_HEIGHT,
         };
     }
     h <= overlay::LIST_HEIGHT
@@ -252,8 +276,17 @@ pub fn input(held: u32, anything: bool) -> bool {
             s.menu.open = true;
             s.menu.swallow = false;
             s.menu.confirm = false;
+            s.menu.waiting = None;
             s.menu.note = None;
             show(s);
+        }
+        return true;
+    }
+    if s.menu.open && s.menu.waiting.is_some() {
+        // The keys go to `key_for_binding`; F10 still closes.
+        if pressed & TOGGLE != 0 {
+            s.menu.waiting = None;
+            close(s);
         }
         return true;
     }
@@ -287,8 +320,39 @@ pub fn input(held: u32, anything: bool) -> bool {
     true
 }
 
+/// Whether the CONTROLES tab waits for a key (`crate::modules::gameinput`
+/// then gives it the keys pressed, [`key_for_binding`]).
+pub fn waiting_key() -> bool {
+    state().as_ref().is_some_and(|s| s.menu.open && s.menu.waiting.is_some())
+}
+
+/// The key pressed while the CONTROLES tab waits: Esc gives up, any other
+/// key (or mouse button) drives the row's control, at once and in
+/// `bindings.ini`.
+pub fn key_for_binding(vk: u8) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    let Some((row, add)) = s.menu.waiting.take() else {
+        return;
+    };
+    let (name, label) = mnk::CONTROLS[row];
+    s.menu.note = Some(if vk == 0x1B {
+        "Troca cancelada.".to_owned()
+    } else {
+        match mnk::rebind(name, vk, add) {
+            Ok(()) => format!("{label}: {}.", mnk::key_name(vk)),
+            Err(e) => format!("{label}: {} só nesta partida ({e}).", mnk::key_name(vk)),
+        }
+    });
+    println!("settings       menu: key {} -> {name} ({})", mnk::key_name(vk), if add { "added" } else { "alone" });
+    show(s);
+}
+
 fn close(s: &mut State) {
     s.menu.open = false;
+    s.menu.waiting = None;
     s.menu.repeat = None;
     s.menu.note = None;
     s.menu.confirm = false;
@@ -300,7 +364,14 @@ fn act_on(s: &mut State, act: u32) {
     if s.menu.confirm {
         if act & CONFIRM != 0 {
             s.menu.confirm = false;
-            restore_all(s);
+            if s.menu.tab == CONTROLS_TAB {
+                s.menu.note = Some(match mnk::reset_bindings() {
+                    Ok(()) => "Pronto: as teclas voltaram ao padrão.".to_owned(),
+                    Err(e) => format!("As teclas voltaram ao padrão só nesta partida ({e})."),
+                });
+            } else {
+                restore_all(s);
+            }
         } else if act & (BACK | RESTORE) != 0 {
             s.menu.confirm = false;
         }
@@ -333,6 +404,17 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[tab] = (at + 1) % opts.len();
         s.menu.note = None;
+    } else if tab == CONTROLS_TAB && act & (LEFT | RIGHT | CONFIRM) != 0 {
+        let name = mnk::CONTROLS[o].0;
+        if act & LEFT != 0 {
+            s.menu.note = Some(match mnk::unbind(name) {
+                Ok(()) => format!("{}: sem tecla.", mnk::CONTROLS[o].1),
+                Err(e) => format!("Não deu para tirar a tecla ({e})."),
+            });
+        } else {
+            s.menu.waiting = Some((o, act & RIGHT != 0));
+            s.menu.note = None;
+        }
     } else if act & (LEFT | RIGHT | CONFIRM) != 0 {
         let opt = &s.opts[o];
         if is_switch(opt) {
@@ -488,6 +570,23 @@ fn line(s: &State, o: usize, selected: bool) -> Line {
     }
 }
 
+/// A row of the CONTROLES tab: the control and its keys.
+fn bind_line(s: &State, b: usize, selected: bool) -> Line {
+    let (name, label) = mnk::CONTROLS[b];
+    let value = match s.menu.waiting {
+        Some((row, add)) if row == b => if add { "aperte mais uma tecla..." } else { "aperte a nova tecla..." }.to_owned(),
+        _ => mnk::binding_text(name).unwrap_or_else(|| "(nenhuma)".to_owned()),
+    };
+    Line {
+        label: short(label.to_owned(), 40),
+        value: short(value, if selected { 26 } else { 34 }),
+        step: None,
+        control: Control::Arrows,
+        tag: selected.then(|| ("MUDA JÁ".to_owned(), Tag::Now)),
+        selected,
+    }
+}
+
 /// The page for the menu as it stands, shown from the next present.
 fn show(s: &State) {
     let tab = s.menu.tab;
@@ -505,10 +604,24 @@ fn show(s: &State) {
         items.push(match e {
             Entry::Section(name) => Item::Section((*name).to_owned()),
             Entry::Opt(o) => Item::Line(line(s, *o, Some(row) == selected_row)),
+            Entry::Bind(b) => Item::Line(bind_line(s, *b, Some(row) == selected_row)),
         });
     }
     let (mut about_title, mut about, mut about_dim) = (String::new(), Vec::new(), Vec::new());
-    if let Some(&(_, o)) = opts.get(at) {
+    if tab == CONTROLS_TAB {
+        if let Some(&(_, b)) = opts.get(at) {
+            about_title = mnk::CONTROLS[b].1.to_uppercase();
+        }
+        about.push(
+            "Enter troca a tecla (aperte a nova; vale também botão do mouse). Seta para a direita acrescenta \
+             mais uma tecla; seta para a esquerda tira a tecla. Esc cancela a espera."
+                .to_owned(),
+        );
+        about_dim.push("Muda na hora e fica salvo em bindings.ini. Os ícones de tecla do jogo mudam na próxima abertura.".to_owned());
+        if !mnk::enabled() {
+            about_dim.push("Mouse e teclado está desligado: ligue na aba TELA para as teclas valerem.".to_owned());
+        }
+    } else if let Some(&(_, o)) = opts.get(at) {
         let opt = &s.opts[o];
         about_title = setting_label(opt.def).to_uppercase();
         about.push(setting_about(opt.def).to_owned());
@@ -531,13 +644,19 @@ fn show(s: &State) {
             about_dim.push(rockstche_core::i18n::text("menu.status.no_hooks").to_owned());
         }
     }
-    let dialog = s.menu.confirm.then(|| Dialog {
+    let dialog = s.menu.confirm.then(|| if tab == CONTROLS_TAB {
+        Dialog {
+            title: "TECLAS DE VOLTA AO PADRÃO?".to_owned(),
+            text: "Todas as teclas desta aba voltam às originais (W A S D, Espaço, Shift...).".to_owned(),
+            buttons: vec![("CONFIRMAR".to_owned(), "A".to_owned()), ("CANCELAR".to_owned(), "B".to_owned())],
+        }
+    } else { Dialog {
         title: "RESTAURAR TUDO PARA O PADRÃO?".to_owned(),
         text: "Todas as configurações deste menu voltam ao padrão. O que foi escolhido no launcher volta a valer \
                na próxima abertura. Use se algo ficou ruim e você não sabe como voltar."
             .to_owned(),
         buttons: vec![("CONFIRMAR".to_owned(), "A".to_owned()), ("CANCELAR".to_owned(), "B".to_owned())],
-    });
+    }});
     overlay::show_screen(Screen {
         title: "CONFIGURAÇÕES".to_owned(),
         brand: "ROCKSTCHE".to_owned(),
