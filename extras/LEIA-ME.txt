@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.19.0 para Windows (11/12/2026)
+﻿ROCKSTCHE 1.20.0 para Windows (12/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).

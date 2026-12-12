@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.19.0** (11/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.20.0** (12/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -231,6 +231,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.20.0** (12/12/2026): Motor com 8 melhorias de desempenho: culling primeiro (menos texturas piscando), conversao de 16 bits mais leve nos shaders, contagem exata dos mesh shaders, menos copias de memoria sem mudanca, espera do processador mais leve, cache de shaders da NVIDIA mais leve, copias da placa em heaps compartilhados (menos travadas ao entrar no mundo) e quantidade de pedestres e carros ajustavel (ROCKSTCHE_CROWD e ROCKSTCHE_TRAFFIC em %, para PCs com processador fraco). Corrigido: com o Intel XeSS escolhido no launcher, o menu F10 agora mostra o XeSS em vez do Chimas Gen. Baseado no VIctory.
 - **1.19.0** (11/12/2026): Melhorias de desempenho do motor: menos trabalho de CPU por quadro, leitura de arquivos mais rapida, traducao de shaders mais rapida e melhor uso da memoria em placas AMD com menos de 10 GB. Nova aba CONTROLES no F10: troque a tecla de cada botao com o jogo aberto (Enter troca, seta direita acrescenta, seta esquerda tira, R volta ao padrao). Na primeira abertura o cache de shaders e montado de novo uma vez: a tela inicial pode demorar alguns minutos.
 - **1.18.0** (11/12/2026): Chimas Gen (teste): geracao de quadros propria do ROCKSTCHE, uma IA treinada so com imagens do jogo que cria um quadro entre dois (2x) com menos fantasma nas partes que se mexem, gastando cerca de 3,5 ms por quadro gerado. Para ligar: Configuracoes > Geracao de quadros > Chimas Gen (teste, IA propria), com um upscaler ligado; no jogo, F10 > Gerador de quadros troca entre ela e o FSR, e o F3 mostra Chimas Gen 2x e o tempo dela. Usa o DirectML do proprio Windows (nada para instalar); os pesos vem no arquivo chimasgen.bin. Se falhar, o motor volta sozinho aos quadros normais.
 - **1.17.0** (10/12/2026): Launcher: nova opcao Comecar com (Mouse e teclado ou Controle) em Configuracoes > Controles; quem nunca escolheu responde ao clicar em Abrir jogo, entao quem nao tem controle nao fica mais sem teclado. O jogo agora sempre comeca do zero (perfil Principal); o save de 70% ficou so como perfil de teste perfil70, e Principal aparece sempre na lista para voltar. Sensibilidade do mouse de 0.1 a 6.0 no F10 (aba TELA, grupo MOUSE E TECLADO): camera, vertical, mirando, roleta de armas e inverter Y, valendo na hora; o launcher mostra o mesmo valor. Correcao: a sensibilidade antiga do launcher deixava o mouse no maximo.
