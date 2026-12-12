@@ -95,6 +95,12 @@ impl Opt {
 
     /// Display text for the F10 overlay menu (localised, unlike [`Self::text`]).
     fn display_text(&self, pick: Pick) -> String {
+        // Intel's generator runs (launcher): the entry names it, not the file's.
+        if self.def.target == Target::FrameGenerator
+            && let Some(xess) = rockstche_gpu::dlssfg::xess_label()
+        {
+            return xess;
+        }
         match pick {
             Some(i) => display_choice(self.def.target, self.def.choices[i].text),
             None if let Some(ours) = self.def.target.layer_default() => {

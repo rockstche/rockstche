@@ -19,6 +19,9 @@ mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
+mod cullfirst;
+mod drivercache;
+mod ownedslab;
 mod allocators;
 mod amdgen;
 mod askwhy;

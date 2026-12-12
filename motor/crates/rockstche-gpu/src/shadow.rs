@@ -66,6 +66,11 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    /// Per 2 MiB chunk of title memory the copy covers (`crate::watch::CHUNK_PAGES`,
+    /// from the chunk of its first page): 1 + the chunk's write mark when a walk
+    /// found every page of it fresh (0: not known), for [`Shadow::copy_stale`] to
+    /// skip it while the mark stands (`ROCKSTCHE_COLD_SKIP`).
+    fresh_chunks: Mutex<Vec<u64>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -108,6 +113,8 @@ pub(crate) struct Shadow {
     /// ([`Shadow::owned`]). `buffer` is in the card's memory and the only
     /// holder of the bytes; `data` is null and nothing is copied either way.
     owned: bool,
+    /// Its place in a heap shared with other copies (`crate::ownedslab`).
+    slab: Option<crate::ownedslab::Placed>,
     /// Of such a copy: a buffer of the write-combined heap the GPU owns from
     /// its creation to its release (`crate::wcheap`), not the alias pool.
     taken: bool,
@@ -1957,6 +1964,10 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            fresh_chunks: Mutex::new(vec![0; {
+                let first = start as usize / PAGE;
+                (first + pages as usize).div_ceil(crate::watch::CHUNK_PAGES) - first / crate::watch::CHUNK_PAGES
+            }]),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
@@ -1973,6 +1984,7 @@ impl Shadow {
             window: false,
             mapped: false,
             owned: false,
+            slab: None,
             taken: false,
             pieces: false,
             fed: false,
@@ -2025,6 +2037,15 @@ impl Shadow {
             }
             buffer
         });
+        // Else placed with other copies (`crate::ownedslab`), zeroed as a
+        // committed buffer is.
+        let mut slab = None;
+        let pooled = pooled.or_else(|| {
+            let (heap, offset, placed) = crate::ownedslab::place(size)?;
+            let buffer = host()?.uav_buffer_from(&heap, offset, size).filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+            slab = Some(placed);
+            Some(buffer)
+        });
         let buffer = match pooled {
             Some(buffer) => buffer,
             None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
@@ -2036,6 +2057,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -2990,6 +3012,8 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
+            // Read before the writes: a note after it moves a chunk's mark.
+            let marks = crate::watch::cold_skip().then(|| crate::watch::chunk_marks(from / PAGE, to.div_ceil(PAGE)));
             if let Some((now, written)) = crate::watch::writes(from, to) {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -2999,7 +3023,11 @@ impl Shadow {
                     crate::regions::asked(from, us);
                     crate::askwhy::asked(from, to, us);
                 }
-                let copied = self.copy_stale(from, to, now, &written);
+                // And after: the asking itself may have noted pages; a chunk
+                // is skipped only on this one, and noted fresh with the other.
+                let after = marks.as_ref().map(|_| crate::watch::chunk_marks(from / PAGE, to.div_ceil(PAGE)));
+                let both = marks.as_deref().zip(after.as_deref());
+                let copied = self.copy_stale(from, to, now, &written, both);
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -3027,13 +3055,58 @@ impl Shadow {
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
-    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], marks: Option<(&[(usize, u64)], &[(usize, u64)])>) -> usize {
+        use crate::watch::CHUNK_PAGES;
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
-        let (mut bytes, mut run) = (0, None);
+        let (mut bytes, mut run): (usize, Option<usize>) = (0, None);
         let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
+        // Cold skip: the copy's whole pages, the chunks wholly inside the range
+        // and the copy, and whether every page walked of the current chunk was
+        // fresh before the walk.
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (own_first, own_last) = (start.div_ceil(PAGE), end / PAGE); // whole pages [own_first, own_last)
+        let mut fresh = marks.map(|_| self.fresh_chunks.lock().unwrap_or_else(|e| e.into_inner()));
+        // Read before the asking (noted fresh with) and after it (skipped on).
+        let (before, after) = marks.unwrap_or((&[], &[]));
+        let (mut marks, mut after) = (before.iter().peekable(), after.iter().peekable());
+        let mut chunk_all_fresh = false;
+        let mut page = from / PAGE;
+        while page <= last {
+            if let Some(fresh) = fresh.as_deref_mut()
+                && page % CHUNK_PAGES == 0
+            {
+                let chunk = page / CHUNK_PAGES;
+                let (lo, hi) = (page, page + CHUNK_PAGES);
+                let whole = lo * PAGE >= from && hi * PAGE <= to && lo >= own_first && hi <= own_last;
+                while marks.peek().is_some_and(|&&(c, _)| c < chunk) {
+                    marks.next();
+                }
+                while after.peek().is_some_and(|&&(c, _)| c < chunk) {
+                    after.next();
+                }
+                let mark = match after.peek() {
+                    Some(&&(c, m)) if c == chunk => m,
+                    _ => 0,
+                };
+                chunk_all_fresh = whole;
+                let slot = fresh.get_mut(chunk - base / CHUNK_PAGES);
+                if whole && slot.as_deref().is_some_and(|&s| s != 0 && s == mark + 1) {
+                    // Nothing noted in it since every page was found fresh.
+                    if let Some(first) = run.take() {
+                        bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                    }
+                    while writes.peek().is_some_and(|&&(p, _)| p < hi) {
+                        writes.next();
+                    }
+                    page = hi;
+                    continue;
+                }
+                if !whole && let Some(s) = slot {
+                    *s = 0;
+                }
+            }
             let write = match writes.peek() {
                 Some(&&(p, w)) if p == page => {
                     writes.next();
@@ -3043,6 +3116,7 @@ impl Shadow {
             };
             let at = &mut copied[page - base];
             if *at == 0 || write > *at {
+                chunk_all_fresh = false;
                 #[cfg(feature = "diagnostics")]
                 {
                     let (x, y) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
@@ -3059,6 +3133,20 @@ impl Shadow {
             } else if let Some(first) = run.take() {
                 bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
             }
+            // The chunk's last page: every page was fresh before the walk.
+            if let Some(fresh) = fresh.as_deref_mut()
+                && (page + 1) % CHUNK_PAGES == 0
+            {
+                let chunk = page / CHUNK_PAGES;
+                if let Some(s) = fresh.get_mut(chunk - base / CHUNK_PAGES) {
+                    let mark = match marks.peek() {
+                        Some(&&(c, m)) if c == chunk => m,
+                        _ => 0,
+                    };
+                    *s = if chunk_all_fresh { mark + 1 } else { 0 };
+                }
+            }
+            page += 1;
         }
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some(first) = run {

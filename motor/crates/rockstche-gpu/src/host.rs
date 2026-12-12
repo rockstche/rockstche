@@ -777,6 +777,7 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    crate::drivercache::start();
     crate::shadow::let_go_idle();
 }
 
@@ -1868,8 +1869,9 @@ fn vkd3d_reports_faults() -> Option<String> {
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
+static HOST: OnceLock<Option<Host>> = OnceLock::new();
+
 pub(crate) fn host() -> Option<&'static Host> {
-    static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
         Err(e) => {
@@ -5745,7 +5747,9 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    let Some(host) = host() else {
+    // Until the device is made no caller can have submitted anything: a CPU
+    // fence wait must not start (or block on) the device's creation.
+    let Some(host) = HOST.get().and_then(Option::as_ref) else {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);

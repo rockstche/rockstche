@@ -2513,3 +2513,95 @@ pub fn speech(blake3_hex: &str, base: usize) {
         }
     }
 }
+
+// Crowd and traffic density (taken from another port of the same code,
+// GPL-3): the title's density getters return an `f32` in `xmm0`, multiplied
+// here on return. `ROCKSTCHE_CROWD` and `ROCKSTCHE_TRAFFIC` in percent
+// (0 to 150); unset or 100 places no hook at all.
+static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+
+static HOOK_CROWD_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+static HOOK_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+macro_rules! pop_density_hook {
+    ($name:ident, $orig:ident, $scale:ident) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfq",
+                "sub rsp, 0x20",
+                "call qword ptr [rip + {orig}]",
+                "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
+                "add rsp, 0x20",
+                "popfq",
+                "ret",
+                orig = sym $orig,
+                scale = sym $scale,
+            )
+        }
+    };
+}
+
+pop_density_hook!(ped_desired_scale_hook, ORIG_PED_DESIRED_SCALE, HOOK_CROWD_CAP);
+pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD);
+pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CROWD);
+pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
+pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
+
+fn density_percent(name: &str) -> Option<f32> {
+    let v = std::env::var(name).ok()?;
+    let p: f32 = v.trim().trim_end_matches('%').parse().ok()?;
+    let p = p.clamp(0.0, 150.0);
+    (p.is_finite() && (p - 100.0).abs() > 0.5).then_some(p / 100.0)
+}
+
+/// Places the density hooks when `ROCKSTCHE_CROWD` or `ROCKSTCHE_TRAFFIC`
+/// asks for a change. Call before the title runs.
+pub fn population(blake3_hex: &str, base: usize) {
+    let crowd = density_percent("ROCKSTCHE_CROWD");
+    let traffic = density_percent("ROCKSTCHE_TRAFFIC");
+    if crowd.is_none() && traffic.is_none() {
+        return;
+    }
+    let Some(p) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
+        tracing::warn!("hook: none for this build (population): crowd and traffic stay as they are");
+        return;
+    };
+    let place = |name: &str, f: &rockstche_game::hooks::Function, hook: usize, slot: &AtomicUsize| -> bool {
+        // SAFETY: exact verified prologues in the image mapped at `base`,
+        // before the title runs.
+        match unsafe { rockstche_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, slot) } {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
+                false
+            }
+        }
+    };
+    if let Some(scale) = crowd {
+        // The active ped fraction is a share of at most 1.0: never raise it.
+        HOOK_CROWD_CAP.store(scale.min(1.0).to_bits(), Ordering::Relaxed);
+        HOOK_CROWD.store(scale.to_bits(), Ordering::Relaxed);
+        let specs = [
+            ("ped desired scale", &p.ped_desired_scale, ped_desired_scale_hook as *const () as usize, &ORIG_PED_DESIRED_SCALE),
+            ("ped density", &p.ped_density, ped_density_hook as *const () as usize, &ORIG_PED_DENSITY),
+            ("ped scenario density", &p.ped_scenario_density, ped_scenario_density_hook as *const () as usize, &ORIG_PED_SCENARIO_DENSITY),
+        ];
+        let placed = specs.iter().take_while(|&&(n, f, h, s)| place(n, f, h, s)).count();
+        tracing::info!("population: crowd {:.0}% ({placed} of 3 hooks)", scale * 100.0);
+    }
+    if let Some(scale) = traffic {
+        HOOK_TRAFFIC.store(scale.to_bits(), Ordering::Relaxed);
+        let specs = [
+            ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
+            ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
+        ];
+        let placed = specs.iter().take_while(|&&(n, f, h, s)| place(n, f, h, s)).count();
+        tracing::info!("population: traffic {:.0}% ({placed} of 2 hooks)", scale * 100.0);
+    }
+}

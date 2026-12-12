@@ -245,6 +245,16 @@ pub fn ask_generator(which: Option<u32>) {
     );
 }
 
+/// For the F10 menu's frame generator entry: Intel's generator when it generates in this run
+/// (chosen in the launcher at the start, `crate::xefg`), so the entry does not name the
+/// settings file's generator, which waits for a run without it.
+pub fn xess_label() -> Option<String> {
+    crate::xefg::presents().then(|| match crate::xefg::status() {
+        Some((version, shown)) => format!("Intel XeSS {version} {shown}x (launcher)"),
+        None => "Intel XeSS (launcher)".to_owned(),
+    })
+}
+
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {

@@ -54,9 +54,18 @@ pub const SOURCE_FILES: &str = env!("ROCKSTCHE_SHADER_SOURCE_FILES");
 
 /// The switches the translation of a shader reads (`ROCKSTCHE_...`): part of
 /// what a kept translation was made with.
+/// `ROCKSTCHE_F16_NATIVE` (on by default; `0`/`off` off): the console's 16-bit float
+/// results narrowed by a shorter sequence that gives the same bits as the emulation
+/// (taken from another port of the same code, GPL-3). In [`SWITCHES`], so the cache keys on it.
+pub fn f16_native() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("ROCKSTCHE_F16_NATIVE").as_deref(), Ok("0" | "off" | "false")))
+}
+
 pub const SWITCHES: &[&str] = &[
     "ROCKSTCHE_BVH_FENCES",
     "ROCKSTCHE_DEFER_DISCARDS",
+    "ROCKSTCHE_F16_NATIVE",
     "ROCKSTCHE_HEAP_FIRST_LANE",
     "ROCKSTCHE_HEAP_NONUNIFORM",
     "ROCKSTCHE_HOST_WAVE",

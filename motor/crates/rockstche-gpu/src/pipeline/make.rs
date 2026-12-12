@@ -591,7 +591,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         raise_maker(p);
-        if !p.lasting()
+        if p.shaders.iter().any(|shader| shader.cull) {
+            // A culling program dropped leaves the indirect draws with another
+            // frame's counts: trees and objects flicker ([`crate::cullfirst`]).
+            wait_for(p, frame);
+        } else if !p.lasting()
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
@@ -2053,6 +2057,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             container: Vec::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),

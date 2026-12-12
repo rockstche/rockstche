@@ -32,6 +32,12 @@ struct Journal {
     asked: u64,
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// Per 2 MiB chunk ([`CHUNK_PAGES`]): the [`Journal::notes`] count at its last
+    /// write note, for refreshes to skip chunks nothing was noted in
+    /// (`ROCKSTCHE_COLD_SKIP`, [`chunk_marks`]).
+    marks: BTreeMap<usize, u64>,
+    /// Write notes made, counted (only ever grows).
+    notes: u64,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
@@ -45,9 +51,45 @@ struct Journal {
     kept: bool,
 }
 
+/// Pages of a cold-skip chunk: 2 MiB of [`PAGE`]s.
+pub(crate) const CHUNK_PAGES: usize = 32;
+
+/// `ROCKSTCHE_COLD_SKIP` (on by default; `0`/`off` off): refreshes pass over
+/// 2 MiB chunks of a copy nothing was written in since a walk found them all
+/// fresh (the idea taken from another port of the same code, GPL-3).
+pub(crate) fn cold_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("ROCKSTCHE_COLD_SKIP").map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Ok("0" | "off" | "false" | "no")
+        );
+        tracing::info!(on, "copies: refreshes skip 2 MiB chunks nothing was written in (ROCKSTCHE_COLD_SKIP)");
+        on
+    })
+}
+
+/// Notes `page` found written at asking `now`, and moves its chunk's mark.
+fn note_write(written: &mut BTreeMap<usize, u64>, marks: &mut BTreeMap<usize, u64>, notes: &mut u64, page: usize, now: u64) {
+    written.insert(page, now);
+    *notes += 1;
+    marks.insert(page / CHUNK_PAGES, *notes);
+}
+
+/// The marks of the chunks of pages `[first, last)` (chunk, mark), in order;
+/// a chunk nothing was ever noted in is left out (its mark is 0). Read
+/// before [`writes`]: a note after it moves the mark, so a chunk is only
+/// skipped while nothing was noted in it since.
+pub(crate) fn chunk_marks(first: usize, last: usize) -> Vec<(usize, u64)> {
+    let j = journal_read();
+    j.marks.range(first / CHUNK_PAGES..last.div_ceil(CHUNK_PAGES)).map(|(&c, &m)| (c, m)).collect()
+}
+
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
+    marks: BTreeMap::new(),
+    notes: 0,
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -247,7 +289,8 @@ pub(crate) fn wrote(at: usize, len: usize) {
     let now = j.asked;
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.written.insert(page, now);
+        let jm = &mut *j;
+        note_write(&mut jm.written, &mut jm.marks, &mut jm.notes, page, now);
     }
 }
 
@@ -308,13 +351,13 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         slow(started.elapsed().as_micros() as u64);
     }
     let now = j.ahead_asked;
-    let Journal { found, written, .. } = j;
+    let Journal { found, written, marks, notes, .. } = j;
     let mut last_page = usize::MAX;
     for &at in &found[..count] {
         let page = at / PAGE;
         if page != last_page {
             last_page = page;
-            written.insert(page, now);
+            note_write(written, marks, notes, page, now);
         }
     }
     true
@@ -419,17 +462,17 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     j.asked += 1;
     let now = j.asked;
-    let Journal { found, written, .. } = j;
+    let Journal { found, written, marks, notes, .. } = j;
     let mut last_page = usize::MAX;
     for &at in &found[..count] {
         let page = at / PAGE;
         if page != last_page {
             last_page = page;
-            written.insert(page, now);
+            note_write(written, marks, notes, page, now);
         }
     }
     for page in guarded {
-        written.insert(page, now);
+        note_write(written, marks, notes, page, now);
     }
     Some((
         now,

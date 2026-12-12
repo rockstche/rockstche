@@ -206,150 +206,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
-name = "rockstche"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "rockstche-core",
- "rockstche-game",
- "rockstche-hle",
- "rockstche-loader",
- "rockstche-pe",
- "rockstche-shader",
- "rockstche-tracy",
- "memchr",
- "tracing",
- "walkdir",
- "windows-sys",
-]
-
-[[package]]
-name = "rockstche-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "thiserror",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "rockstche-formats"
-version = "0.1.0"
-
-[[package]]
-name = "rockstche-game"
-version = "0.1.0"
-dependencies = [
- "rockstche-core",
- "rockstche-formats",
- "rockstche-loader",
- "memchr",
- "thiserror",
- "tracing",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "rockstche-gpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "cc",
- "rockstche-core",
- "rockstche-formats",
- "rockstche-pipeline",
- "rockstche-shader",
- "rockstche-tracy",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "tracing",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "rockstche-hle"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "rockstche-core",
- "rockstche-formats",
- "rockstche-game",
- "rockstche-gpu",
- "rockstche-loader",
- "rockstche-pe",
- "rockstche-tracy",
- "opus-pure",
- "tracing",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "rockstche-loader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "iced-x86",
- "rockstche-core",
- "rockstche-pe",
- "rockstche-tracy",
- "thiserror",
- "tracing",
- "windows-sys",
-]
-
-[[package]]
-name = "rockstche-pe"
-version = "0.1.0"
-dependencies = [
- "object",
- "thiserror",
-]
-
-[[package]]
-name = "rockstche-pipeline"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "rockstche-core",
- "rockstche-tracy",
- "tracing",
-]
-
-[[package]]
-name = "rockstche-shader"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "rockstche-tracy",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "thiserror",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "rockstche-tracy"
-version = "0.1.0"
-dependencies = [
- "tracy-client",
- "tracy-client-sys",
- "windows-sys",
-]
-
-[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -489,6 +345,152 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "rockstche"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "memchr",
+ "mimalloc",
+ "rockstche-core",
+ "rockstche-game",
+ "rockstche-gpu",
+ "rockstche-hle",
+ "rockstche-loader",
+ "rockstche-pe",
+ "rockstche-shader",
+ "rockstche-tracy",
+ "tracing",
+ "walkdir",
+ "windows-sys",
+]
+
+[[package]]
+name = "rockstche-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "thiserror",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "rockstche-formats"
+version = "0.1.0"
+
+[[package]]
+name = "rockstche-game"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "rockstche-core",
+ "rockstche-formats",
+ "rockstche-loader",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "rockstche-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "cc",
+ "proc-macro2",
+ "quote",
+ "rockstche-core",
+ "rockstche-formats",
+ "rockstche-pipeline",
+ "rockstche-shader",
+ "rockstche-tracy",
+ "syn 2.0.119",
+ "tracing",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "rockstche-hle"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "opus-pure",
+ "rockstche-core",
+ "rockstche-formats",
+ "rockstche-game",
+ "rockstche-gpu",
+ "rockstche-loader",
+ "rockstche-pe",
+ "rockstche-tracy",
+ "tracing",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "rockstche-loader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "iced-x86",
+ "rockstche-core",
+ "rockstche-pe",
+ "rockstche-tracy",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
+name = "rockstche-pe"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "thiserror",
+]
+
+[[package]]
+name = "rockstche-pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "rockstche-core",
+ "rockstche-tracy",
+ "tracing",
+]
+
+[[package]]
+name = "rockstche-shader"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "proc-macro2",
+ "quote",
+ "rockstche-tracy",
+ "syn 2.0.119",
+ "thiserror",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "rockstche-tracy"
+version = "0.1.0"
+dependencies = [
+ "tracy-client",
+ "tracy-client-sys",
+ "windows-sys",
+]
 
 [[package]]
 name = "rustversion"
