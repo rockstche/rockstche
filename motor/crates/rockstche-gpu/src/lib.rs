@@ -22,6 +22,8 @@ mod aftermath;
 mod cullfirst;
 mod drivercache;
 mod ownedslab;
+mod mip_bias;
+mod submitahead;
 mod allocators;
 mod amdgen;
 mod askwhy;

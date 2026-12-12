@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.20.0** (12/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.21.0** (12/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -231,6 +231,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.21.0** (12/12/2026): 11 melhorias novas no motor: envio dividido para a placa, listas adiadas, interpolação de 16 bits correta, vigia da placa (fecha com diagnóstico em vez de congelar), números minúsculos tratados como no console (menos peso no processador), perfil da NVIDIA automático, e no F10 ao vivo: densidade de pedestres, densidade de trânsito e distância de desenho (padrão 100%). Opcionais: texturas mais nítidas com upscaler e retirar vinheta/bordas escuras/profundidade de campo/ondulação de calor. O launcher não trava mais enquanto baixa uma atualização (mostra a porcentagem). Baseado no VIctory.
 - **1.20.0** (12/12/2026): Motor com 8 melhorias de desempenho: culling primeiro (menos texturas piscando), conversao de 16 bits mais leve nos shaders, contagem exata dos mesh shaders, menos copias de memoria sem mudanca, espera do processador mais leve, cache de shaders da NVIDIA mais leve, copias da placa em heaps compartilhados (menos travadas ao entrar no mundo) e quantidade de pedestres e carros ajustavel (ROCKSTCHE_CROWD e ROCKSTCHE_TRAFFIC em %, para PCs com processador fraco). Corrigido: com o Intel XeSS escolhido no launcher, o menu F10 agora mostra o XeSS em vez do Chimas Gen. Baseado no VIctory.
 - **1.19.0** (11/12/2026): Melhorias de desempenho do motor: menos trabalho de CPU por quadro, leitura de arquivos mais rapida, traducao de shaders mais rapida e melhor uso da memoria em placas AMD com menos de 10 GB. Nova aba CONTROLES no F10: troque a tecla de cada botao com o jogo aberto (Enter troca, seta direita acrescenta, seta esquerda tira, R volta ao padrao). Na primeira abertura o cache de shaders e montado de novo uma vez: a tela inicial pode demorar alguns minutos.
 - **1.18.0** (11/12/2026): Chimas Gen (teste): geracao de quadros propria do ROCKSTCHE, uma IA treinada so com imagens do jogo que cria um quadro entre dois (2x) com menos fantasma nas partes que se mexem, gastando cerca de 3,5 ms por quadro gerado. Para ligar: Configuracoes > Geracao de quadros > Chimas Gen (teste, IA propria), com um upscaler ligado; no jogo, F10 > Gerador de quadros troca entre ela e o FSR, e o F3 mostra Chimas Gen 2x e o tempo dela. Usa o DirectML do proprio Windows (nada para instalar); os pesos vem no arquivo chimasgen.bin. Se falhar, o motor volta sozinho aos quadros normais.

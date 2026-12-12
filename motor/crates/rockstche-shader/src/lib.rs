@@ -63,6 +63,7 @@ pub fn f16_native() -> bool {
 }
 
 pub const SWITCHES: &[&str] = &[
+    "ROCKSTCHE_INTERP_HIGH_HALF",
     "ROCKSTCHE_BVH_FENCES",
     "ROCKSTCHE_DEFER_DISCARDS",
     "ROCKSTCHE_F16_NATIVE",

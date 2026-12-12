@@ -246,6 +246,15 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
+        Target::CrowdDensity | Target::TrafficDensity | Target::DrawScale => {
+            let t = text.trim();
+            let v = match t.strip_suffix('%') {
+                Some(pct) => pct.trim().parse::<f64>().ok().map(|p| p / 100.0),
+                None => t.parse::<f64>().ok(),
+            };
+            let min = if s.target == Target::DrawScale { 0.20 } else { 0.0 };
+            v.filter(|v| v.is_finite() && (min..=1.5).contains(v))
+        }
         Target::UpscalerScale => text
             .trim()
             .parse::<f64>()
@@ -388,7 +397,9 @@ fn ours(target: Target, value: Option<f64>) {
             };
             rockstche_core::i18n::set_language(tag);
         }
-        Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
+        Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
 
@@ -435,7 +446,9 @@ fn ours_status(target: Target) -> String {
         Target::Borderless => rockstche_gpu::borderless_status(),
         Target::FrameGenerator => rockstche_gpu::dlssfg::status(),
         Target::TextureDetail => rockstche_gpu::cardmem::texture_drop_status(),
-        Target::Language | Target::FirstPerson | Target::Filter(_) | Target::MenuWindow | Target::MnkMouse | Target::Mouse(_) | Target::RayTracingOff | Target::Field { .. } | Target::OutputSize { .. } => {
+        Target::CrowdDensity => crate::population::crowd_status(),
+        Target::TrafficDensity => crate::population::traffic_status(),
+        Target::DrawScale | Target::Language | Target::FirstPerson | Target::Filter(_) | Target::MenuWindow | Target::MnkMouse | Target::Mouse(_) | Target::RayTracingOff | Target::Field { .. } | Target::OutputSize { .. } => {
             String::new()
         }
     }
@@ -749,6 +762,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::Filter(_)
             | Target::MenuWindow
             | Target::Mouse(_)
@@ -796,6 +812,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::Filter(_)
             | Target::MenuWindow
             | Target::Mouse(_)
@@ -813,6 +832,44 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// # Safety
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
+fn is_draw_scale_controlled(key: &str) -> bool {
+    matches!(key, "lod_scale" | "grass_lod" | "small_cull_threshold")
+}
+
+fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
+    opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::written)
+}
+
+/// Scales the draw distance fields not set by hand (`lod_scale`, `grass_lod`, and
+/// inverse `small_cull_threshold` below 1.0) from the title's own values, or puts
+/// those back when `scale` is `None`.
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
+    for o in opts {
+        if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
+            continue;
+        }
+        let Some(base) = o.title else {
+            continue;
+        };
+        let val = match scale {
+            None => base,
+            Some(s) => match o.def.key {
+                "lod_scale" if base > 0.0 => (base * s).clamp(0.15, 4.0),
+                "grass_lod" if base > 0.0 => (base * s).clamp(0.10, 4.0),
+                "small_cull_threshold" if s < 1.0 => {
+                    if base > 0.0 { (base / s).min(4.0) } else { ((1.0 - s) * 2.5).clamp(0.0, 4.0) }
+                }
+                _ => base,
+            },
+        };
+        // SAFETY: a field of the table, inside the caller's block.
+        unsafe { put(block, o.def.target, val) };
+    }
+}
+
 pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
@@ -820,6 +877,7 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let external_upscaler = rockstche_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
+    let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
@@ -827,7 +885,12 @@ pub unsafe fn applying(block: *mut u8) {
             continue;
         };
         match effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa) {
-            None => o.title = Some(was),
+            // (a field the draw scale changed holds our value, not the title's)
+            None => {
+                if first || o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
+                    o.title = Some(was);
+                }
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
@@ -848,6 +911,13 @@ pub unsafe fn applying(block: *mut u8) {
                     );
                 }
             }
+        }
+    }
+    if let Some(scale) = draw_scale {
+        // SAFETY: the caller's block, writable.
+        unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
+        if first {
+            ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
     if first {
@@ -924,11 +994,20 @@ pub unsafe fn asking(manager: usize) {
     let mut given = Vec::new();
     let external_upscaler = rockstche_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
+    let mut recalc_draw_scale = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
+        if o.def.target == Target::DrawScale {
+            recalc_draw_scale = true;
+            given.push(format!("draw_scale={}", pick.map_or("default", |i| o.def.choices[i].text)));
+            continue;
+        }
+        if is_draw_scale_controlled(o.def.key) && pick.is_none() {
+            recalc_draw_scale = true;
+        }
         if o.def.target.in_block()
             && let Some(v) = effective_block_value(
                 o.def.key,
@@ -942,6 +1021,11 @@ pub unsafe fn asking(manager: usize) {
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
         }
+    }
+    if recalc_draw_scale {
+        let scale = draw_scale_value(&s.opts);
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);

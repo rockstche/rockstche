@@ -1103,9 +1103,13 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    // With list calls written down (`ROCKSTCHE_DEFER_LISTS`), what was handed
+    // over before the rewrite is translated first.
+    let drained = rockstche_hle::thin_drain();
     GLOBAL_TABLE_INSIDE.set(true);
     let result = original(context, block);
     GLOBAL_TABLE_INSIDE.set(false);
+    drop(drained);
     drop(held);
     result
 }
@@ -2553,23 +2557,12 @@ pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CRO
 pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
 pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
 
-fn density_percent(name: &str) -> Option<f32> {
-    let v = std::env::var(name).ok()?;
-    let p: f32 = v.trim().trim_end_matches('%').parse().ok()?;
-    let p = p.clamp(0.0, 150.0);
-    (p.is_finite() && (p - 100.0).abs() > 0.5).then_some(p / 100.0)
-}
-
-/// Places the density hooks when `ROCKSTCHE_CROWD` or `ROCKSTCHE_TRAFFIC`
-/// asks for a change. Call before the title runs.
+/// Places the density hooks the F10 crowd and traffic density options
+/// scale live. Call before the title runs.
 pub fn population(blake3_hex: &str, base: usize) {
-    let crowd = density_percent("ROCKSTCHE_CROWD");
-    let traffic = density_percent("ROCKSTCHE_TRAFFIC");
-    if crowd.is_none() && traffic.is_none() {
-        return;
-    }
     let Some(p) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
         tracing::warn!("hook: none for this build (population): crowd and traffic stay as they are");
+        rockstche_hle::population::mark_hooked(false, false);
         return;
     };
     let place = |name: &str, f: &rockstche_game::hooks::Function, hook: usize, slot: &AtomicUsize| -> bool {
@@ -2583,25 +2576,19 @@ pub fn population(blake3_hex: &str, base: usize) {
             }
         }
     };
-    if let Some(scale) = crowd {
-        // The active ped fraction is a share of at most 1.0: never raise it.
-        HOOK_CROWD_CAP.store(scale.min(1.0).to_bits(), Ordering::Relaxed);
-        HOOK_CROWD.store(scale.to_bits(), Ordering::Relaxed);
-        let specs = [
-            ("ped desired scale", &p.ped_desired_scale, ped_desired_scale_hook as *const () as usize, &ORIG_PED_DESIRED_SCALE),
-            ("ped density", &p.ped_density, ped_density_hook as *const () as usize, &ORIG_PED_DENSITY),
-            ("ped scenario density", &p.ped_scenario_density, ped_scenario_density_hook as *const () as usize, &ORIG_PED_SCENARIO_DENSITY),
-        ];
-        let placed = specs.iter().take_while(|&&(n, f, h, s)| place(n, f, h, s)).count();
-        tracing::info!("population: crowd {:.0}% ({placed} of 3 hooks)", scale * 100.0);
-    }
-    if let Some(scale) = traffic {
-        HOOK_TRAFFIC.store(scale.to_bits(), Ordering::Relaxed);
-        let specs = [
-            ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
-            ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
-        ];
-        let placed = specs.iter().take_while(|&&(n, f, h, s)| place(n, f, h, s)).count();
-        tracing::info!("population: traffic {:.0}% ({placed} of 2 hooks)", scale * 100.0);
-    }
+    let crowd_specs = [
+        ("ped desired scale", &p.ped_desired_scale, ped_desired_scale_hook as *const () as usize, &ORIG_PED_DESIRED_SCALE),
+        ("ped density", &p.ped_density, ped_density_hook as *const () as usize, &ORIG_PED_DENSITY),
+        ("ped scenario density", &p.ped_scenario_density, ped_scenario_density_hook as *const () as usize, &ORIG_PED_SCENARIO_DENSITY),
+    ];
+    let traffic_specs = [
+        ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
+        ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
+    ];
+    let crowd_placed = crowd_specs.iter().take_while(|&&(n, f, h, s)| place(n, f, h, s)).count();
+    let traffic_placed = traffic_specs.iter().take_while(|&&(n, f, h, s)| place(n, f, h, s)).count();
+    let (crowd_ok, traffic_ok) = (crowd_placed == crowd_specs.len(), traffic_placed == traffic_specs.len());
+    tracing::info!("population: crowd hooks {crowd_placed} of 3, traffic hooks {traffic_placed} of 2 (F10 crowd/traffic density)");
+    rockstche_hle::population::mark_hooked(crowd_ok, traffic_ok);
+    rockstche_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
 }

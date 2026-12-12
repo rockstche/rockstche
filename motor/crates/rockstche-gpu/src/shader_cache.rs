@@ -389,6 +389,10 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    // The screen effects left out of this program ([`postfx_strips`]): set around the
+    // translation itself, and part of the key of this program's entry alone ([`postfx_key`]).
+    let strips = postfx_strips(container);
+    let translate = |c: &[u8]| rockstche_shader::emit::with_postfx_strips(strips, || translate(c));
     match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -396,12 +400,70 @@ fn translation(
             build(),
             rockstche_shader::emit::host_uses_wave32(),
             rockstche_shader::emit::differs_by_diagnostics(container),
-            &rockstche_shader::emit::rules_for(container),
+            &postfx_key(rockstche_shader::emit::rules_for(container), strips),
             container,
             translate,
         ),
         None => translate(container),
     }
+}
+
+/// Whether the screen effect `var` is kept (unset, or anything but `0`/`off`).
+fn effect_kept(var: &str) -> bool {
+    !matches!(std::env::var(var).as_deref().map(str::trim), Ok("0" | "off" | "false"))
+}
+
+/// The screen effects left out (`ROCKSTCHE_DEPTH_OF_FIELD`, `ROCKSTCHE_VIGNETTE`,
+/// `ROCKSTCHE_DARK_EDGES`, `ROCKSTCHE_HEAT_HAZE` = 0; all kept by default), read once and
+/// said when any is. Only the programs they change get keys of their own ([`postfx_key`]).
+fn postfx_asked() -> rockstche_shader::emit::Strips {
+    static ASKED: std::sync::OnceLock<rockstche_shader::emit::Strips> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = rockstche_shader::emit::Strips {
+            vignette: !effect_kept("ROCKSTCHE_VIGNETTE"),
+            gradient: !effect_kept("ROCKSTCHE_DARK_EDGES"),
+            dof: !effect_kept("ROCKSTCHE_DEPTH_OF_FIELD"),
+            heat_haze: !effect_kept("ROCKSTCHE_HEAT_HAZE"),
+        };
+        if asked.any() {
+            tracing::info!(
+                depth_of_field = !asked.dof,
+                vignette = !asked.vignette,
+                dark_edges = !asked.gradient,
+                heat_haze = !asked.heat_haze,
+                "screen effects left out: the programs they change are translated without them"
+            );
+        }
+        asked
+    })
+}
+
+/// Which of the screen effects asked to be left out change the program of `container`;
+/// none when none is asked, without a look at the container.
+pub(crate) fn postfx_strips(container: &[u8]) -> rockstche_shader::emit::Strips {
+    let asked = postfx_asked();
+    if !asked.any() {
+        return rockstche_shader::emit::Strips::default();
+    }
+    rockstche_shader::emit::postfx_strips_for(container, asked)
+}
+
+/// The key part of a program's rules, with the screen effects left out of it: `rules`
+/// unchanged when none is, else a digest of its own for each set of them.
+fn postfx_key(rules: [u8; 32], strips: rockstche_shader::emit::Strips) -> [u8; 32] {
+    if !strips.any() {
+        return rules;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&rules);
+    hasher.update(b"postfx strips");
+    hasher.update(&[
+        u8::from(strips.vignette),
+        u8::from(strips.gradient),
+        u8::from(strips.dof),
+        u8::from(strips.heat_haze),
+    ]);
+    *hasher.finalize().as_bytes()
 }
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,

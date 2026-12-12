@@ -20,8 +20,21 @@ pub fn check() {
         .unwrap_or_else(|| "rockstche.exe".to_owned());
     if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
         if heap_mb.is_none_or(|mb| mb < 1024) {
-            eprintln!("{}", rockstche_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", rockstche_core::i18n::text("advisor.nv_heap_fix"));
+            // Set by the engine itself once (`ROCKSTCHE_NV_PROFILE_AUTO=0`: not), as
+            // `rockstche nv-profile --mb 1024` would: needs administrator rights on most
+            // drivers; refused, the old advice stays. The next start has it.
+            let auto = !std::env::var("ROCKSTCHE_NV_PROFILE_AUTO").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+            let names = crate::nvprofile::exe_names(Some(&own), &[]);
+            match auto.then(|| crate::nvprofile::install(1024, &names)) {
+                Some(Ok(())) => tracing::info!("NVIDIA driver profile: shader heap set to 1024 MiB for this program; the next start has it"),
+                other => {
+                    if let Some(Err(e)) = other {
+                        tracing::warn!("NVIDIA driver profile: shader heap not set ({e}); set it once as administrator");
+                    }
+                    eprintln!("{}", rockstche_core::i18n::text("advisor.nv_heap_warn"));
+                    eprintln!("{}", rockstche_core::i18n::text("advisor.nv_heap_fix"));
+                }
+            }
         }
     }
 

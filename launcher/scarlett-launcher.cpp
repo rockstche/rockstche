@@ -532,10 +532,66 @@ std::string Utf8(const std::wstring& text)
 bool VictoryIsRunning();
 void SetStatus(HWND window, const std::wstring& text, const std::wstring& title);
 
-// Asked, downloads the update and hands it to a script that unpacks it once
-// the launcher has closed (a running program's files cannot be replaced).
+// Asked, downloads the update on a thread of its own (the window keeps
+// answering and shows the percent) and hands it to a script that unpacks it
+// once the launcher has closed (a running program's files cannot be replaced).
+constexpr UINT UpdateProgress = WM_APP + 7;
+constexpr UINT UpdateDownloaded = WM_APP + 8;
+struct UpdateJob { HWND window; UpdateInfo info; std::filesystem::path zip; };
+
+// Reports the download's percent to the window, once per whole percent.
+class DownloadProgress final : public IBindStatusCallback {
+public:
+    explicit DownloadProgress(HWND window) : window_(window) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override
+    {
+        if (id == IID_IUnknown || id == IID_IBindStatusCallback) {
+            *out = static_cast<IBindStatusCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE OnStartBinding(DWORD, IBinding*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetPriority(LONG*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE OnLowResource(DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnProgress(ULONG done, ULONG total, ULONG, LPCWSTR) override
+    {
+        if (total > 0) {
+            const int percent = static_cast<int>((static_cast<unsigned long long>(done) * 100) / total);
+            if (percent != last_) {
+                last_ = percent;
+                PostMessageW(window_, UpdateProgress, static_cast<WPARAM>(percent), 0);
+            }
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnStopBinding(HRESULT, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetBindInfo(DWORD*, BINDINFO*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE OnDataAvailable(DWORD, DWORD, FORMATETC*, STGMEDIUM*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnObjectAvailable(REFIID, IUnknown*) override { return S_OK; }
+private:
+    HWND window_;
+    int last_ = -1;
+};
+
+DWORD WINAPI DownloadUpdate(LPVOID parameter)
+{
+    auto* job = static_cast<UpdateJob*>(parameter);
+    DownloadProgress progress(job->window);
+    const bool ok = SUCCEEDED(URLDownloadToFileW(nullptr, job->info.url.c_str(), job->zip.c_str(), 0, &progress));
+    PostMessageW(job->window, UpdateDownloaded, ok ? 1 : 0, reinterpret_cast<LPARAM>(job));
+    return 0;
+}
+
+bool UpdateDownloading = false;
+
 void ApplyUpdate(HWND window, const UpdateInfo& info)
 {
+    if (UpdateDownloading) return;
     const std::wstring ask = L"Há uma versão nova do ROCKSTCHE: " + info.version +
         L".\n\nAtualizar agora? Baixa só o que mudou e o launcher abre de novo sozinho.\n"
         L"Saves, perfis e configurações ficam como estão.";
@@ -547,18 +603,42 @@ void ApplyUpdate(HWND window, const UpdateInfo& info)
         MessageBoxW(window, L"Feche o jogo antes de atualizar.", L"ROCKSTCHE", MB_OK | MB_ICONINFORMATION);
         return;
     }
-    SetStatus(window, L"Baixando a atualização " + info.version + L"...", {});
-    UpdateWindow(window);
+    SetStatus(window, L"Baixando a atualização " + info.version + L"... (o launcher continua respondendo)", {});
     wchar_t temp[MAX_PATH]{};
     GetTempPathW(MAX_PATH, temp);
-    const auto zip = std::filesystem::path(temp) / L"rockstche-atualizacao.zip";
-    DeleteFileW(zip.c_str());
-    if (FAILED(URLDownloadToFileW(nullptr, info.url.c_str(), zip.c_str(), 0, nullptr))) {
+    auto* job = new UpdateJob{window, info, std::filesystem::path(temp) / L"rockstche-atualizacao.zip"};
+    DeleteFileW(job->zip.c_str());
+    UpdateDownloading = true;
+    if (HANDLE thread = CreateThread(nullptr, 0, DownloadUpdate, job, 0, nullptr)) {
+        CloseHandle(thread);
+    } else {
+        UpdateDownloading = false;
+        delete job;
+        SetStatus(window, L"A atualização não foi baixada.", {});
+    }
+}
+
+// The download's end, on the window's thread: the script that unpacks it.
+void FinishUpdate(HWND window, bool downloaded, std::unique_ptr<UpdateJob> job)
+{
+    UpdateDownloading = false;
+    if (!downloaded) {
         MessageBoxW(window, L"Não consegui baixar a atualização. Confira a internet e abra o launcher de novo.",
                     L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
         SetStatus(window, L"A atualização não foi baixada.", {});
         return;
     }
+    while (VictoryIsRunning()) {
+        if (MessageBoxW(window, L"A atualização foi baixada. Feche o jogo e clique em OK para instalar.",
+                        L"ROCKSTCHE", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK) {
+            SetStatus(window, L"Atualização baixada: abra o launcher de novo com o jogo fechado.", {});
+            return;
+        }
+    }
+    SetStatus(window, L"Instalando a atualização " + job->info.version + L"...", {});
+    wchar_t temp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temp);
+    const auto& zip = job->zip;
     const auto folder = LauncherFolder();
     const auto script = std::filesystem::path(temp) / L"rockstche-atualizar.cmd";
     const std::wstring pid = std::to_wstring(GetCurrentProcessId());
@@ -2810,6 +2890,14 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         ApplyUpdate(window, *info);
         return 0;
     }
+    case UpdateProgress:
+        if (UpdateDownloading) {
+            SetStatus(window, L"Baixando a atualização... " + std::to_wstring(static_cast<int>(wParam)) + L"%", {});
+        }
+        return 0;
+    case UpdateDownloaded:
+        FinishUpdate(window, wParam != 0, std::unique_ptr<UpdateJob>(reinterpret_cast<UpdateJob*>(lParam)));
+        return 0;
     case WM_SETCURSOR:
         if (IsButton(GetDlgCtrlID(reinterpret_cast<HWND>(wParam))) && IsWindowEnabled(reinterpret_cast<HWND>(wParam))) {
             SetCursor(LoadCursorW(nullptr, IDC_HAND));

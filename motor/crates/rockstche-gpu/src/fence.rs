@@ -67,6 +67,26 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
         out,
     )
 }
+/// A fence held for a call queued for later (`crate::submitahead`).
+pub(crate) struct FenceRef(usize);
+
+impl FenceRef {
+    pub(crate) fn retain(this: This) -> Self {
+        object::add_ref(this);
+        Self(this as usize)
+    }
+
+    pub(crate) fn as_this(&self) -> This {
+        self.0 as This
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        release(self.as_this());
+    }
+}
+
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
@@ -95,6 +115,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         // settled, which sets it.
         if crate::host::late() {
             drop(waiters);
+            crate::submitahead::drain(crate::submitahead::Drain::Fence);
             crate::host::settle_for_fence();
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;

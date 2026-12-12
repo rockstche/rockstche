@@ -109,6 +109,9 @@ mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 pub mod key;
+mod interphigh;
+mod postfx;
+pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod lower;
 mod made;
 mod own_bits;
@@ -348,7 +351,10 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = rockstche_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
-    let native = translated_program(&c)?;
+    let mut native = translated_program(&c)?;
+    // The screen effects [`with_postfx_strips`] leaves out, in the console code before
+    // anything reads it: every form and retry below starts from this program.
+    postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
@@ -696,6 +702,10 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = rockstche_tracy::zone!("shader: emit");
+    // `ROCKSTCHE_INTERP_HIGH_HALF` (report or on): the program's f16 interpolations counted once.
+    if interphigh::interp_high_half() != interphigh::InterpHigh::Off {
+        interphigh::scan(by_hash::hash(c), native.stage, p);
+    }
     ir::with_gone(by_hash::stripped_gone(c), || {
         match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D

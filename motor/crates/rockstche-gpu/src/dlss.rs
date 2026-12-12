@@ -1291,6 +1291,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }
+    if upscale[0] > 0 && render[0] > 0 {
+        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
+    }
     LAST_KIND.store(if ctx.fsr.is_some() { FSR } else { DLSS }, Relaxed);
     DISPATCHES.fetch_add(1, Relaxed);
     {

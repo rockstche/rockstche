@@ -32,6 +32,7 @@ pub mod firstperson;
 mod host;
 pub mod modules;
 pub mod mousehook;
+pub mod population;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
@@ -67,6 +68,7 @@ pub use rockstche_gpu::pager;
 pub use rockstche_gpu::pieces;
 pub use rockstche_gpu::streamed;
 pub use rockstche_gpu::tablefill;
+pub use rockstche_gpu::list::thin_drain;
 pub use rockstche_gpu::texevents;
 pub use rockstche_gpu::wcheap;
 
