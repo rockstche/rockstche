@@ -218,7 +218,24 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    // An 8 GB card (7 GiB or more of its own): half. A third there (some
+    // 2400 MB) left the textures coarse, as players of 8 GB cards saw:
+    // the title held them at low levels with its pool full. Smaller cards
+    // keep the third.
+    let part = if physical >= (7 << 30) { 2 } else { 3 };
+    (process_budget.min(physical) / part) & !0xFFFF
+}
+
+/// `ROCKSTCHE_STREAM_BUDGET` (the launcher's "Memória de texturas"): a
+/// budget in MB (1024 or more), `auto` or nothing for [`auto_stream_budget`],
+/// `off` (also `jogo`, `0`) for the title's own. `Some(u64::MAX)`: the title's.
+fn env_stream_budget() -> Option<u64> {
+    let value = std::env::var("ROCKSTCHE_STREAM_BUDGET").ok()?;
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => None,
+        "off" | "jogo" | "0" => Some(u64::MAX),
+        mb => mb.parse::<u64>().ok().filter(|&mb| mb >= 1024).map(|mb| mb << 20),
+    }
 }
 
 /// The budget the launch asked for (`rockstche run --stream-budget`) takes
@@ -245,8 +262,21 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    let mut asked = ASKED.load(Relaxed) & !0xFFFF;
+    let mut source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    if asked == 0 {
+        match env_stream_budget() {
+            Some(u64::MAX) => {
+                tracing::info!("streamed memory: the title's own pool budget kept (ROCKSTCHE_STREAM_BUDGET=off)");
+                return;
+            }
+            Some(mb) => {
+                asked = mb;
+                source = "ROCKSTCHE_STREAM_BUDGET";
+            }
+            None => {}
+        }
+    }
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
     let asked = auto_stream_budget(asked, process, physical);
@@ -1187,8 +1217,9 @@ mod tests {
         assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
         // No ask: a third of the smaller of process budget and the adapter's
         // physical memory, gated on the physical size being under 10 GiB.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
+        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 2) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, 6 << 30, 6 << 30), ((6 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 3 << 30);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);

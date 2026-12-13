@@ -124,8 +124,10 @@ constexpr GraphicSetting Settings[] = {
      "RTCHE_FSR", 1, {{L"2560 × 1440 nativo", "nativo"}, {L"2560 × 1440 Qualidade (1080p)", "qualidade"}, {L"2560 × 1440 Equilíbrio (960p)", "equilibrio"}, {L"2560 × 1440 Desempenho (720p)", "desempenho"}, {L"1920 × 1080 nativo", "1080nativo"}, {L"1920 × 1080 FSR (720p)", "720p1080"}, {L"3840 × 2160 Qualidade (1440p)", "4kqualidade"}, {L"3840 × 2160 Desempenho (1080p)", "4kdesempenho"}, {L"3440 × 1440 nativo (ultrawide)", "uw1440"}, {L"3440 × 1440 Qualidade (960p, ultrawide)", "uw1440qualidade"}}},
     {L"Upscaler", L"Padrão: DLSS nas placas NVIDIA RTX, FSR nas AMD. O DLSS é o do próprio driver da NVIDIA (em teste).",
      "RTCHE_UPSCALER", 1, {{L"FSR (AMD e outras)", "fsr"}, {L"DLSS (NVIDIA RTX, teste)", "dlss"}}},
-    {L"Memória da placa", L"Padrão: automático. Placas de 6 GB e de 8 a 10 GB usam o modo econômico (como Series S, menos memória de texturas); 12 GB ou mais, normal.",
-     "RTCHE_MEMORIA", 1, {{L"Normal (12 GB ou mais)", "normal"}, {L"Econômica 8 GB", "8gb"}, {L"Econômica 6 GB", "6gb"}}},
+    // The engine's ROCKSTCHE_STREAM_BUDGET ("play" reads RTCHE_TEXTURAS). "Padrão" is
+    // automatic by the card's memory, in the engine; its list item says how much.
+    {L"Memória de texturas", L"Automático pela sua placa: 12 GB ou mais usa o do jogo; 8 GB, metade da memória. Texturas borradas ou sem carregar: suba. Se o jogo cair: desça.",
+     "RTCHE_TEXTURAS", 1, {{L"2500 MB (mais leve)", "2500"}, {L"3000 MB", "3000"}, {L"3500 MB", "3500"}, {L"4000 MB", "4000"}, {L"4500 MB", "4500"}, {L"5000 MB", "5000"}, {L"Do jogo (6 GB, placas de 12 GB ou mais)", "jogo"}}},
     {L"Geração de quadros", L"Cria quadros entre os reais: mais FPS na tela, um pouco mais de atraso. FSR 4 FG só nas RX 9000. XeSS FG (a do Xbox) funciona em qualquer placa e usa o XeLL para reduzir o atraso.",
      "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"DLSS FG (RTX 40/50, teste)", "dlss"}, {L"XeSS FG 2× (com XeLL)", "xess2"}, {L"XeSS FG 3× (com XeLL)", "xess3"}, {L"XeSS FG 4× (com XeLL)", "xess4"}, {L"Chimas Gen (teste, IA própria)", "chimas"}, {L"Desligada", "0"}}},
     // The same line the engine's F10 switch keeps (RTCHE_JOGO_ROCKSTCHE_MNK): the
@@ -2110,11 +2112,25 @@ void Accent(Gdiplus::Graphics& g, float x, float y, float w, float h)
     g.FillRectangle(&brush, x, y, w, h);
 }
 
+// "Padrão" of a setting's list. For "Memória de texturas", what the engine's
+// automatic picks for this PC's card (rockstche-gpu pager, auto_stream_budget:
+// 10 GB or more the game's own, 7 GB or more half, else a third).
+std::wstring DefaultLabel(const char* key)
+{
+    if (strcmp(key, "RTCHE_TEXTURAS") != 0) return L"Padrão";
+    static const unsigned long long vram = CardMemoryMB();
+    if (vram == 0) return L"Automático";
+    const auto gb = std::to_wstring((vram + 512) / 1024);
+    if (vram >= 10240) return L"Automático (do jogo, placa de " + gb + L" GB)";
+    const unsigned long long mb = vram >= 7168 ? vram / 2 : vram / 3;
+    return L"Automático (cerca de " + std::to_wstring(mb / 100 * 100) + L" MB, placa de " + gb + L" GB)";
+}
+
 // What setting `i` is set to now, as its list shows it.
 std::wstring Chosen(HWND window, int i)
 {
     const auto selected = SendDlgItemMessageW(window, GraphicsFirst + i, CB_GETCURSEL, 0, 0);
-    return selected > 0 ? Settings[i].options[selected - 1].label : L"Padrão";
+    return selected > 0 ? std::wstring(Settings[i].options[selected - 1].label) : DefaultLabel(Settings[i].key);
 }
 
 int SettingIndex(const char* key)
@@ -2816,7 +2832,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                                    controlX, y, 330, 300, GraphicsFirst + i);
             DarkControl(list);
             SendMessageW(list, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 24);
-            SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Padrão"));
+            SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(DefaultLabel(setting.key).c_str()));
             int selected = 0;
             for (int option = 0; setting.options[option].label; ++option) {
                 SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(setting.options[option].label));

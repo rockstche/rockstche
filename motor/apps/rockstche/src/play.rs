@@ -148,6 +148,12 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
     set("ROCKSTCHE_MOUSE_INVERT_Y", if get("RTCHE_INVERT").as_deref() == Some("1") { "1" } else { "0" });
     // Never coarser textures than the game asks for.
     set("ROCKSTCHE_TEXTURE_DETAIL", "0");
+    // The launcher's "Memória de texturas": the title's budget for streamed
+    // textures in MB, or "jogo" for its own; "Padrão" (no line): automatic
+    // by the card's memory (rockstche-gpu's pager).
+    if let Some(mb) = get("RTCHE_TEXTURAS").filter(|v| v == "jogo" || v.parse::<u64>().is_ok_and(|mb| mb >= 1024)) {
+        set("ROCKSTCHE_STREAM_BUDGET", if mb == "jogo" { "off" } else { &mb });
+    }
     // Every logical core: shader making and storage reads.
     set("ROCKSTCHE_PRELOAD_THREADS", "max");
     set("ROCKSTCHE_LANGUAGE", "pt-BR");
