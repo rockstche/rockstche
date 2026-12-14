@@ -5295,6 +5295,9 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if self.fast_lower() {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5306,6 +5309,12 @@ impl<'a> Lower<'a> {
         let sign = self.s.m.bin(c, op, ia, ib);
         let signed = self.as_float(sign);
         self.s.m.select(c, zeros, signed, r)
+    }
+
+    /// The short forms of [`super::FAST_LOWER`].
+    #[inline]
+    fn fast_lower(&self) -> bool {
+        super::shader_opt() & super::FAST_LOWER != 0
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
@@ -5406,6 +5415,10 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if self.fast_lower() {
+            let c = self.cur;
+            return self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+        }
         if crate::f16_native() {
             // Same bits by fewer operations (`ROCKSTCHE_F16_NATIVE`, on by default).
             return self.f16_short(f, rtz, false);
@@ -5531,6 +5544,30 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
+        if self.fast_lower() {
+            let fa = self.s.m.f32_value(a).filter(|x| x.is_finite());
+            let fb = self.s.m.f32_value(b).filter(|x| x.is_finite());
+            let fc = self.s.m.f32_value(third).filter(|x| x.is_finite());
+            let clamp_pair = match (fa, fb, fc) {
+                (Some(x), Some(y), _) => Some((third, (a, x), (b, y))),
+                (Some(x), _, Some(y)) => Some((b, (a, x), (third, y))),
+                (_, Some(x), Some(y)) => Some((a, (b, x), (third, y))),
+                _ => None,
+            };
+            if let Some((x, (v0, f0), (v1, f1))) = clamp_pair {
+                let ((lo_v, lo_f), (hi_v, hi_f)) =
+                    if f0 <= f1 { ((v0, f0), (v1, f1)) } else { ((v1, f1), (v0, f0)) };
+                if lo_f == 0.0 && hi_f == 1.0 {
+                    return self.unary(7, x);
+                }
+                let t = self.binary(35, x, lo_v);
+                return self.binary(36, t, hi_v);
+            }
+            let lo = self.binary(36, a, b);
+            let hi = self.binary(35, a, b);
+            let t = self.binary(36, hi, third);
+            return self.binary(35, lo, t);
+        }
         let c = self.cur;
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
@@ -5574,6 +5611,11 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
+        if self.fast_lower() {
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin(c, Bin::Mul, part, k);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
         let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
         let part = self.s.m.select(c, is_zero, x, part);
         let k = self.s.m.f32(TWO_PI.to_bits());
@@ -6876,6 +6918,20 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         if pick.iter().all(|&q| q == pick[0]) {
+            // A block whose lanes run in whole quads: the clean-up may fold
+            // quad derivatives there (`bitcode::opt`).
+            if self.s.pixel
+                && self.fast_lower()
+                && self.block[self.cur_ir] == Some(c)
+                && super::shader_opt() & super::bitcode::opt::IDIOMS != 0
+                && self
+                    .quad_whole
+                    .get_or_insert_with(|| quad_blocks(self.x.st))
+                    .as_ref()
+                    .is_some_and(|blocks| blocks[self.cur_ir])
+            {
+                self.s.m.mark_whole_quad(c);
+            }
             let k = self.s.m.i32(pick[0]);
             return self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, k]);
         }

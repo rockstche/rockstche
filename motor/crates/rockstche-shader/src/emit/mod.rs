@@ -206,13 +206,32 @@ pub fn loop_report() -> bool {
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let passes = *PASSES.get_or_init(|| parse_shader_opt(std::env::var("ROCKSTCHE_SHADER_OPT").ok().as_deref()));
+    let lower = if fast_fp() && fast_lower() { FAST_LOWER } else { 0 };
     if !fast_fp() {
         passes
     } else if amd_strict_fp() {
-        passes | FAST_FP | FAST_FP_AMD_SAFE
+        passes | FAST_FP | FAST_FP_AMD_SAFE | lower
     } else {
-        passes | FAST_FP
+        passes | FAST_FP | lower
     }
+}
+
+/// [`shader_opt`]'s bit: the short forms of a few operations in the
+/// translation (`lower::fast_lower`): max/min without the signed-zero
+/// order, med3 as a clamp, sine/cosine without the exact half turn,
+/// f32 to f16 in one instruction.
+pub(crate) const FAST_LOWER: u32 = 1 << 22;
+
+/// `ROCKSTCHE_FAST_LOWER`: [`FAST_LOWER`] while [`fast_fp`] is on. On by
+/// default; `0` keeps the exact forms.
+pub fn fast_lower() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("ROCKSTCHE_FAST_LOWER").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
 }
 
 /// [`shader_opt`]'s bit: LLVM fast-math flags on f32 add, sub, mul and
