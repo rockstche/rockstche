@@ -820,6 +820,17 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
+        // Fast float arithmetic (`super::fast_fp`), the position, clip, cull
+        // and depth outputs (signature kinds 3, 4, 5, 17, 18, 19) kept exact.
+        self.m.set_fast_fp(super::fast_fp());
+        let strict_outputs: Vec<u32> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, el)| matches!(el.kind, 3 | 4 | 5 | 17 | 18 | 19))
+            .map(|(id, _)| id as u32)
+            .collect();
+        self.m.set_strict_outputs(strict_outputs);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);

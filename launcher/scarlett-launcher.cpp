@@ -538,6 +538,9 @@ void SetStatus(HWND window, const std::wstring& text, const std::wstring& title)
 // answering and shows the percent) and hands it to a script that unpacks it
 // once the launcher has closed (a running program's files cannot be replaced).
 constexpr UINT UpdateProgress = WM_APP + 7;
+// The update's notice (aviso-atualizacao.txt beside the launcher), once per version.
+constexpr UINT ShowUpdateNotice = WM_APP + 20;
+constexpr const char* NoticeSeenKey = "RTCHE_AVISO_VISTO";
 constexpr UINT UpdateDownloaded = WM_APP + 8;
 struct UpdateJob { HWND window; UpdateInfo info; std::filesystem::path zip; };
 
@@ -2884,8 +2887,27 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
             appVersion.assign(line.begin(), line.end());
         }
+        PostMessageW(window, ShowUpdateNotice, 0, 0);
         if (HANDLE check = CreateThread(nullptr, 0, CheckForUpdate, window, 0, nullptr)) CloseHandle(check);
         if (HANDLE diagnosis = CreateThread(nullptr, 0, DiagnoseAtStart, window, 0, nullptr)) CloseHandle(diagnosis);
+        return 0;
+    }
+    case ShowUpdateNotice: {
+        // What this version asks of the player (aviso-atualizacao.txt, UTF-8), shown
+        // once: the profile keeps the version it was shown for.
+        try {
+            std::ifstream file(LauncherFolder() / L"aviso-atualizacao.txt", std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            const std::string version(appVersion.begin(), appVersion.end());
+            if (!text.empty() && !version.empty() && ProfileValue(NoticeSeenKey) != version) {
+                const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+                std::wstring wide(static_cast<size_t>(size), L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), size);
+                if (!wide.empty() && wide[0] == 0xFEFF) wide.erase(0, 1);
+                MessageBoxW(window, wide.c_str(), (L"ROCKSTCHE " + appVersion + L": novidades").c_str(), MB_OK | MB_ICONINFORMATION);
+                SetProfileValue(NoticeSeenKey, version);
+            }
+        } catch (const std::exception&) {}
         return 0;
     }
     case StarsFound:

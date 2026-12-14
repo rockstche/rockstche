@@ -198,9 +198,52 @@ pub fn loop_report() -> bool {
 ///
 /// Part of the translation: the shader cache keys on it (`rockstche-gpu`'s
 /// does).
+///
+/// Two bits above the passes say how float arithmetic is written
+/// ([`FAST_FP`], [`FAST_FP_AMD_SAFE`]): they change the translation, so
+/// they are part of the key too. Read at each call: the AMD form follows
+/// the host device's vendor, known once the device is made.
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("ROCKSTCHE_SHADER_OPT").ok().as_deref()))
+    let passes = *PASSES.get_or_init(|| parse_shader_opt(std::env::var("ROCKSTCHE_SHADER_OPT").ok().as_deref()));
+    if !fast_fp() {
+        passes
+    } else if amd_strict_fp() {
+        passes | FAST_FP | FAST_FP_AMD_SAFE
+    } else {
+        passes | FAST_FP
+    }
+}
+
+/// [`shader_opt`]'s bit: LLVM fast-math flags on f32 add, sub, mul and
+/// div outside the exact cones (`bitcode::Module::strict_fp_insts`).
+pub(crate) const FAST_FP: u32 = 1 << 20;
+/// [`shader_opt`]'s bit: the AMD form of [`FAST_FP`] (no `nnan`/`ninf`).
+pub(crate) const FAST_FP_AMD_SAFE: u32 = 1 << 21;
+
+/// `ROCKSTCHE_FAST_FP`: fast float arithmetic in translated programs, so
+/// the driver may use its one-instruction forms (reciprocal, fused
+/// multiply-add, no signed-zero care). On by default; `0` turns it off.
+/// The position, depth, clip and cull outputs, NaN/Inf checks and
+/// divisions keep exact arithmetic either way.
+pub fn fast_fp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("ROCKSTCHE_FAST_FP").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// On an AMD host the fast-math flags leave out `nnan` and `ninf` (0x19):
+/// with them the driver dropped its NaN/Inf guards and indirect light came
+/// out as black patches on RX 6000 and 7000 cards. `ROCKSTCHE_AMD_FAST_FP=1`
+/// gives AMD the full form (0x1f) too.
+pub fn amd_strict_fp() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let full = *FULL.get_or_init(|| std::env::var("ROCKSTCHE_AMD_FAST_FP").ok().as_deref().map(str::trim) == Some("1"));
+    lower::host_is_amd() && !full
 }
 
 /// `ROCKSTCHE_SHADER_OPT`'s value; every pass when it is unset or
