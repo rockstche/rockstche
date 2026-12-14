@@ -295,6 +295,11 @@ pub(crate) struct Module {
     /// Output signature ids whose arithmetic stays IEEE-exact (position,
     /// clip, cull, depth): the depth prepass and later passes must match.
     strict_outputs: Vec<u32>,
+    /// `fmul + fadd` into `FMad` outside the exact cones (`opt`).
+    allow_fmad_contract: bool,
+    /// Blocks where every lane of each quad runs (quad derivatives fold
+    /// there). Nothing marks any yet: the fold stays off.
+    whole_quad: std::collections::HashSet<usize>,
 }
 
 impl Module {
@@ -393,6 +398,39 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    /// The value of an f32 constant, through a `bitcast` from `i32`.
+    pub fn float_k(&self, mut v: V) -> Option<f32> {
+        loop {
+            match v {
+                V::Const(i) => {
+                    return match self.consts[i as usize].1 {
+                        Const::Float(bits) => Some(f32::from_bits(bits)),
+                        Const::Int(bits) if matches!(self.types[self.consts[i as usize].0.0 as usize], TypeDef::Int(32)) => {
+                            Some(f32::from_bits(bits as u32))
+                        }
+                        _ => None,
+                    };
+                }
+                V::Inst(i) => match self.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, inner) => v = inner,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+
+    /// A block where every lane of each quad runs.
+    #[allow(dead_code)]
+    pub fn mark_whole_quad(&mut self, block: usize) {
+        self.whole_quad.insert(block);
+    }
+
+    /// `FMad` contraction of non-exact `fmul + fadd` in the clean-up.
+    pub fn set_allow_fmad_contract(&mut self, on: bool) {
+        self.allow_fmad_contract = on;
     }
 
     /// Fast-math flags on f32 add, sub, mul and div when written.
