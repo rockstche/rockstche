@@ -384,3 +384,75 @@ fn readback_write_ranges_on_hardware() {
     );
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
+
+/// Title compute lists through the whole submission path on the card's
+/// compute queue, the debug layer watching: the list's barriers with
+/// graphics stages in them, a copy of constants, its prelude, its list
+/// behind, and host lists used again.
+#[test]
+#[ignore = "requires hardware D3D12 with the debug layer, ROCKSTCHE_ASYNC_COMPUTE=1 and ROCKSTCHE_D3D12_DEBUG=1; run alone"]
+fn compute_lists_run_on_the_compute_queue() {
+    assert!(!crate::queues::async_compute(), "no card yet");
+    let host = crate::host::host().expect("D3D12 host");
+    assert!(crate::queues::async_compute(), "run with ROCKSTCHE_ASYNC_COMPUTE=1 on cards it is off for");
+    adapter_and_queue(host);
+    let guest = Guest::new();
+    let shadow = guest.create();
+    let (start, _) = shadow.span();
+    let texture = {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain object creation, in the common state.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+        }
+        .unwrap();
+        made.unwrap()
+    };
+    let chunk = host.uav_buffer(Pool::Bind, 4096).unwrap();
+    assert_eq!(host.landed_for_test(), None, "before the lists");
+    for round in 0..4 {
+        for kind in [2, 0] {
+            let title = crate::list::list_for_test(kind);
+            let list = crate::list::host_list(title).expect("host side");
+            // SAFETY: a live list.
+            let made = unsafe { list.list.GetType() };
+            let want = if kind == 2 { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
+            assert_eq!(made, want, "round {round}, kind {kind}");
+            if kind == 2 {
+                // PIXEL_SHADING / COMPUTE_SHADING; SHADER_RESOURCE and
+                // DEPTH_STENCIL_READ / UNORDERED_ACCESS.
+                let to_write = barriers::Texture::for_test(&texture, [0x10, 0x80], [0x80 | 0x40, 0x10], [0, 3]);
+                let back = barriers::Texture::for_test(&texture, [0x80, 0x10 | 0x80], [0x10, 0x80], [3, 0]);
+                barriers::record_textures(&list.list, &[to_write]);
+                barriers::record_textures(&list.list, &[back]);
+                list.fill_for_test(&chunk, &shadow, 256);
+                for _ in 0..2 {
+                    list.card_constants_at(&shadow, start, 256).expect("constants on the card");
+                }
+            }
+            barriers::wait(list, barriers::Wait::CopyAfter);
+            list.record_behind(|behind| {
+                // SAFETY: an open list and live buffers.
+                unsafe { behind.CopyBufferRegion(&shadow.buffer, 1024, &chunk, 0, 256) };
+            })
+            .expect("a list behind");
+            list.close();
+            let (taken, order) = crate::list::detach(&[title]);
+            host.execute_late(taken, order, crate::queues::for_kind(kind), [0; 2]);
+            assert_eq!(host.landed_for_test(), None, "round {round}, kind {kind}");
+        }
+    }
+}

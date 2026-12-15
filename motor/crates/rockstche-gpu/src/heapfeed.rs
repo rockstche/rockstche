@@ -60,6 +60,62 @@ use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+/// `ROCKSTCHE_HEAP_DIRECT`: announcements written in place.
+mod direct;
+
+/// `ROCKSTCHE_HEAP_DIRECT`: whether the fed heap is asked for in card memory
+/// the CPU maps ([`direct`]).
+pub(crate) fn direct_wanted() -> bool {
+    direct::wanted()
+}
+
+/// Whether the fed heap may be made in card memory the CPU maps, on a host
+/// that has such heaps or not ([`direct::mapped_heap_allowed`]).
+pub(crate) fn mapped_heap_allowed(upload_heaps: bool) -> bool {
+    direct::mapped_heap_allowed(upload_heaps)
+}
+
+/// `Host::submit`, under the submission lock, right after its last take of
+/// the queued copies ([`send`], [`take_for_send`]): host submission `number`
+/// is cut, and a write in place decided from here on is first seen by the
+/// next one; waits for the bytes of those decided before ([`direct`]).
+/// Nothing while the heap is not written in place (one load).
+#[must_use]
+pub(crate) fn cut(number: u64) -> Option<CutExecuted> {
+    if !direct::in_use() {
+        return None;
+    }
+    let epoch = {
+        let _feed = feed();
+        direct::cut_locked(number)
+    };
+    direct::wait_written(epoch);
+    Some(CutExecuted { number, fired: false })
+}
+
+/// Tells [`direct`] that a cut submission's lists were handed to the card,
+/// on every path past [`cut`]: without it writes in place would fall back to
+/// queued copies for good. Fired after the execute; the drop is a backstop.
+pub(crate) struct CutExecuted {
+    number: u64,
+    fired: bool,
+}
+
+impl CutExecuted {
+    pub(crate) fn fire(&mut self) {
+        if !self.fired {
+            self.fired = true;
+            direct::executed(self.number);
+        }
+    }
+}
+
+impl Drop for CutExecuted {
+    fn drop(&mut self) {
+        self.fire();
+    }
+}
+
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -222,6 +278,8 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// Where the CPU maps the card buffer ([`direct`]); 0 when it does not.
+    direct: usize,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -240,6 +298,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
+    direct: 0,
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -353,6 +412,10 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+        // (Before the merge below: a merged copy marks its stripes as well.)
+        if self.direct != 0 && len != 0 {
+            direct::queued(at as usize, (at + len) as usize);
+        }
         if let Some(prev) = self.queued.last_mut()
             && prev.buffer == buffer
             && let Some(merged_len) =
@@ -393,6 +456,33 @@ impl Feed {
         take(from, data, to - from);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
+    }
+
+    /// Title bytes `[from, to)` of the heap to be written in place into the
+    /// card buffer, where [`direct::may`] allows it. The decision and the
+    /// stripes' marks are made in this section of the feed's lock, so in
+    /// order with the copies queued around it; the bytes themselves are
+    /// written by the caller once the lock is let go (`later`, counted in
+    /// [`direct::writing`] so a cut waits for them). With the check they are
+    /// written here, through the model. False: not taken (always, with the
+    /// switch off); the caller queues the range.
+    fn put_direct(&mut self, start: usize, from: usize, to: usize, later: &mut Vec<(usize, *mut u8, usize)>) -> bool {
+        if self.direct == 0 || from >= to || !direct::may(from - start, to - start) {
+            return false;
+        }
+        let dst = (self.direct + (from - start)) as *mut u8;
+        direct::wrote(from - start, to - start);
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[from - start..to - start];
+            take(from, beside.as_mut_ptr(), to - from);
+            // SAFETY: `dst` maps `to - from` bytes of the card buffer (the
+            // heap's range lies in it), apart from the model.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
+            return true;
+        }
+        later.push((from, dst, to - from));
+        true
     }
 }
 
@@ -452,6 +542,15 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             );
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        // Announcements written in place once this fill's copy has run.
+        if let Some(mapped) = shadow.fed_mapping() {
+            feed.direct = mapped as usize;
+            direct::start(end - start);
+            tracing::info!(
+                "the fed graphics heap in card memory the CPU maps (ROCKSTCHE_HEAP_DIRECT=0 turns it off): announcements \
+                 written in place, no copy queue, once the first fill has run"
+            );
+        }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -637,6 +736,8 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    // Ranges to be written in place, once the lock is let go ([`direct`]).
+    let mut in_place: Vec<(usize, *mut u8, usize)> = Vec::new();
     loop {
         let mut feed = feed();
         let held = std::time::Instant::now();
@@ -654,7 +755,12 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+                let put = if feed.put_direct(start, a, b, &mut in_place) {
+                    Ok(())
+                } else {
+                    feed.queue(start, a, b, &mut made)
+                };
+                match put {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
@@ -681,8 +787,20 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        // The order of the bytes is taken while the feed's lock is held, so
+        // they land in the order decided, and the epoch is entered under it,
+        // so a cut waits for them.
+        let direct = (!in_place.is_empty()).then(|| (direct::write_order(), direct::writing(in_place.len())));
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some((order, epoch)) = direct {
+            for &(from, dst, len) in &in_place {
+                take(from, dst, len);
+            }
+            direct::written(epoch, in_place.len());
+            drop(order);
+            in_place.clear();
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1666,6 +1784,7 @@ pub(crate) fn line(frames: f64) {
         n(c[HELD_US]),
         n(c[FAULTED]),
     );
+    direct::line(frames);
     lie_line(frames);
 }
 
@@ -1768,6 +1887,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         }
         let queued = std::mem::take(&mut feed.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
@@ -1790,6 +1910,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         }
         let queued = std::mem::take(&mut feed.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
     };

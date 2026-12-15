@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.25.0 para Windows (15/12/2026)
+﻿ROCKSTCHE 1.26.0 para Windows (15/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -24,6 +24,10 @@ ABA COMPONENTES
 Mostra o que o ROCKSTCHE usa e o que falta no seu PC (motor, DirectX 12, FSR, DLSS, XeSS,
 Visual C++, DirectX antigo e o driver da placa). Clique em Baixar e depois em Instalar.
 O Visual C++ e o DirectX antigo são opcionais: o motor não precisa deles.
+
+SE O JOGO CAIR OU PISCAR DEPOIS DE ATUALIZAR
+Feche tudo e abra pelo ABRIR-MODO-SEGURO.cmd (nesta pasta). Ele desliga a escrita direta na
+memória da placa e a segunda fila da placa, as novidades da 1.26.0. Se melhorar, mande o log.
 
 DENTRO DO JOGO
 - F10: configurações do motor.

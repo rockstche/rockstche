@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.25.0** (15/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.26.0** (15/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -241,6 +241,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.26.0** (15/12/2026): Duas melhorias no motor. 1) Escrita direta na memória da placa, sem a cópia do meio do caminho: liga sozinha com Windows 11 24H2 e Resizable BAR ligado. 2) Segunda fila de cálculo da placa: liga sozinha nas RX 7000, a família em que foi testada. As duas podem aliviar o processador nas cenas cheias; no nosso teste o ganho de FPS foi pequeno, e ele varia de PC para PC. Se o jogo passar a cair ou piscar, abra pelo novo ABRIR-MODO-SEGURO.cmd, que desliga as duas, e mande o log. Quem já está na 1.24.0 ou 1.25.0 não precisa recarregar os shaders. AMD funcionando, NVIDIA em ajustes e teste.
 - **1.25.0** (15/12/2026): Nova aba COMPONENTES no launcher: mostra o que falta no seu PC (motor, DirectX 12, FSR, DLSS, XeSS, Visual C++, DirectX antigo e driver da placa), baixa e instala. O launcher e o F10 do jogo agora guardam a mesma escolha. Se o jogo fechar com erro, o launcher tenta dizer o motivo e o que fazer. A atualização tenta de novo se algum arquivo estiver preso e avisa se ficar pela metade. A rodinha do mouse não troca mais uma opção sem querer. Quem já está na 1.24.0 não precisa recarregar os shaders. Se a instalação de algum componente falhar, ou se o jogo não abrir depois de atualizar, mande o print da mensagem e o log. AMD funcionando, NVIDIA em ajustes e teste.
 - **1.24.0** (14/12/2026): Mais uma melhora de desempenho: formas mais curtas de algumas contas nos shaders (máximo e mínimo, limites, seno e cosseno, meia precisão). É preciso recarregar os shaders.
 - **1.23.0** (14/12/2026): Otimizador de shaders bem maior: no teste deu de 2 a 4 FPS a mais nas mesmas cenas. É preciso recarregar os shaders.

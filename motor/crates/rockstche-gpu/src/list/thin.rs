@@ -654,8 +654,20 @@ impl Drop for Recording {
 }
 
 /// A list of ours, closed (opened by its stream's first call, a reset).
+/// One kept is taken only if its host list is of the type `kind`'s queue
+/// takes ([`super::compute_for`]).
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    let compute = super::compute_for(kind);
+    let kept = {
+        let mut backs = held(&BACKS);
+        let at = backs.iter().rposition(|&back| {
+            // SAFETY: a list of ours nobody uses.
+            let host = unsafe { &(*(back as *const List)).host };
+            host.as_ref().is_some_and(|host| host.compute == compute)
+        });
+        at.map(|at| backs.swap_remove(at))
+    };
+    if let Some(back) = kept {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;

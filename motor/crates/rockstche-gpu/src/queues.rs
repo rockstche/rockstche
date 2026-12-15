@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +74,66 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// Whether the card is of a generation [`async_compute`] is on for unasked
+/// ([`card`]); empty until the host device is being made.
+static TRIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// The card's generation, told while the host device is made, before its
+/// queues: the compute queue has been played on RDNA 3 alone. Other cards and
+/// Wine take it only when asked.
+pub(crate) fn card(generation: Option<crate::amdgen::AmdGen>, wine: bool) {
+    let _ = TRIED.set(played_on(generation, wine));
+}
+
+fn played_on(generation: Option<crate::amdgen::AmdGen>, wine: bool) -> bool {
+    generation == Some(crate::amdgen::AmdGen::Rdna3) && !wine
+}
+
+/// `ROCKSTCHE_ASYNC_COMPUTE` (on by default on the cards [`card`] names, 1
+/// and 0 choose): the title's compute queues run on a compute
+/// queue of the card (`D3D12_COMMAND_LIST_TYPE_COMPUTE`), so that their work
+/// may overlap the graphics queue's. Every list that queue is given (title
+/// lists, preludes, lists behind, the compare list, waits recorded anew) is
+/// then made of that type (`crate::host::HostList::compute`), and no barrier
+/// on them names a graphics stage (`crate::barriers`). Without it, the
+/// second host queue is a direct one, as before. Off with
+/// `ROCKSTCHE_ONE_QUEUE=1`, and where submissions are waited for
+/// (`crate::host::late`): those run on the graphics queue.
+pub(crate) fn async_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Before the card is known nothing of a queue is made, and the answer is not kept.
+    let Some(&tried) = TRIED.get() else { return false };
+    *ON.get_or_init(|| {
+        let asked = asked_for(std::env::var("ROCKSTCHE_ASYNC_COMPUTE").ok().as_deref(), tried);
+        let on = asked && !one() && crate::host::late();
+        if on {
+            tracing::info!("host queues: the title's compute queues run on a compute queue of the card (ROCKSTCHE_ASYNC_COMPUTE=0 turns it off)");
+        } else if asked {
+            tracing::info!("host queues: the compute queue of the card has no effect with one host queue or submissions that are waited for");
+        }
+        on
+    })
+}
+
+fn asked_for(value: Option<&str>, tried: bool) -> bool {
+    match value.map(str::trim) {
+        Some("1" | "on" | "true" | "yes") => true,
+        None | Some("") => tried,
+        Some(_) => false,
+    }
+}
+
+/// The type of host queue [`COMPUTE`].
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if async_compute() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
+
+/// The kind of allocator (`crate::allocators`) for lists given to the host
+/// queue of the title's compute queues (`compute_queue`) or to the graphics
+/// one.
+pub(crate) fn allocator_kind(compute_queue: bool) -> usize {
+    if compute_queue && async_compute() { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -449,4 +503,25 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{asked_for, played_on};
+    use crate::amdgen::AmdGen;
+
+    #[test]
+    fn the_compute_queue_is_on_unasked_only_where_it_was_played() {
+        assert!(played_on(Some(AmdGen::Rdna3), false));
+        assert!(!played_on(Some(AmdGen::Rdna3), true));
+        for other in [Some(AmdGen::Rdna1), Some(AmdGen::Rdna2), Some(AmdGen::Rdna4), None] {
+            assert!(!played_on(other, false));
+        }
+        for tried in [false, true] {
+            assert_eq!(asked_for(None, tried), tried);
+            assert_eq!(asked_for(Some(""), tried), tried);
+            assert!(asked_for(Some("1"), tried));
+            assert!(!asked_for(Some("0"), tried));
+        }
+    }
 }
