@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.24.0** (14/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.25.0** (15/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -70,7 +70,7 @@ Se testar numa RTX, envie o modelo da GPU, a versão do driver e o log da sessã
 
 Na primeira abertura, o launcher cria o atalho **ROCKSTCHE** na Área de Trabalho se ainda não houver um atalho com esse nome.
 
-O launcher tem três abas no alto: **JOGAR**, **CONFIGURAÇÕES** e **PERFIS**. O botão **ABRIR JOGO** fica sempre embaixo, à direita, e a barra de baixo mostra o que aconteceu por último.
+O launcher tem quatro abas no alto: **JOGAR**, **CONFIGURAÇÕES**, **PERFIS** e **COMPONENTES**. O botão **ABRIR JOGO** fica sempre embaixo, à direita, e a barra de baixo mostra o que aconteceu por último.
 
 <p align="center"><img src="extras/launcher.png" alt="Aba Jogar do launcher ROCKSTCHE" width="720"></p>
 
@@ -121,6 +121,16 @@ Dá para ter vários saves (por exemplo, um para cada pessoa da casa) e trocar e
 4. **Abrir pasta dos saves** abre no Explorer a pasta do save em uso.
 
 O zip traz um **save com 70% do jogo** só para testar, no perfil **perfil70**. O jogo sempre começa com o seu save (perfil **Principal**; sem save, do zero). Para testar o 70%, escolha o perfil70 na aba Jogar ou na aba Perfis, com o jogo fechado; para voltar, escolha Principal. O primeiro perfil, **Principal**, é o save que você já tinha. O save do perfil escolhido fica em `data\7952987A\saves`. Os outros ficam guardados em `data\7952987A\perfis\<nome>\saves` e voltam para o lugar quando você os escolhe.
+
+### Aba Componentes
+
+Mostra o que o ROCKSTCHE usa e o que falta no seu PC, com um botão para cada item. **Escanear de novo** confere tudo outra vez e **Baixar tudo que falta** baixa de uma vez.
+
+| Item | O que é |
+|---|---|
+| **Motor ROCKSTCHE**, **DirectX 12 (Agility SDK)**, **AMD FidelityFX**, **NVIDIA DLSS** e **Intel XeSS** | Os arquivos do pacote. Se algum faltar ou for de outra versão, **Baixar** e depois **Instalar** repõem só ele. |
+| **Visual C++ 2015-2022** e **DirectX Runtime (junho de 2010)** | Opcionais: o motor não precisa deles, mas alguns mods e programas usam. O instalador é baixado da Microsoft e o Windows pede a sua confirmação. |
+| **Driver da placa de vídeo** | Mostra a placa, a versão e a data do driver. **Abrir site** leva à página do fabricante. |
 
 ### Aba Configurações
 
@@ -231,6 +241,9 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.25.0** (15/12/2026): Nova aba COMPONENTES no launcher: mostra o que falta no seu PC (motor, DirectX 12, FSR, DLSS, XeSS, Visual C++, DirectX antigo e driver da placa), baixa e instala. O launcher e o F10 do jogo agora guardam a mesma escolha. Se o jogo fechar com erro, o launcher tenta dizer o motivo e o que fazer. A atualização tenta de novo se algum arquivo estiver preso e avisa se ficar pela metade. A rodinha do mouse não troca mais uma opção sem querer. Quem já está na 1.24.0 não precisa recarregar os shaders. Se a instalação de algum componente falhar, ou se o jogo não abrir depois de atualizar, mande o print da mensagem e o log. AMD funcionando, NVIDIA em ajustes e teste.
+- **1.24.0** (14/12/2026): Mais uma melhora de desempenho: formas mais curtas de algumas contas nos shaders (máximo e mínimo, limites, seno e cosseno, meia precisão). É preciso recarregar os shaders.
+- **1.23.0** (14/12/2026): Otimizador de shaders bem maior: no teste deu de 2 a 4 FPS a mais nas mesmas cenas. É preciso recarregar os shaders.
 - **1.22.0** (14/12/2026): Melhora de desempenho e de FPS: os shaders agora usam matemática rápida (forma segura para AMD) e 163 shaders otimizados à mão. No teste deu de 1 a 3 FPS a mais nas mesmas cenas, com FPS mais estável. IMPORTANTE: é preciso recarregar os shaders. Em Configurações > Jogo e cache, use Preparar shaders antes de jogar (demora alguns minutos). O launcher mostra esse aviso uma vez ao atualizar. AMD funcionando, NVIDIA em ajustes e teste.
 - **1.21.1** (12/12/2026): Correção para placas de 8 GB (RTX 3070, RX 7600 e parecidas): as texturas ficavam borradas ou sem carregar porque o motor separava só um terço da memória da placa para elas. Agora o automático usa metade da memória nessas placas (cerca de 3,6 GB). Nova opção no launcher, em Configurações: Memória de texturas. O padrão é Automático e mostra quanto a sua placa vai usar. Se as texturas ainda ficarem borradas, suba; se o jogo cair, desça. Placas de 12 GB ou mais continuam sem corte. AMD funcionando, NVIDIA em ajustes e teste.
 - **1.21.0** (12/12/2026): 11 melhorias novas no motor: envio dividido para a placa, listas adiadas, interpolação de 16 bits correta, vigia da placa (fecha com diagnóstico em vez de congelar), números minúsculos tratados como no console (menos peso no processador), perfil da NVIDIA automático, e no F10 ao vivo: densidade de pedestres, densidade de trânsito e distância de desenho (padrão 100%). Opcionais: texturas mais nítidas com upscaler e retirar vinheta/bordas escuras/profundidade de campo/ondulação de calor. O launcher não trava mais enquanto baixa uma atualização (mostra a porcentagem). Baseado no VIctory.

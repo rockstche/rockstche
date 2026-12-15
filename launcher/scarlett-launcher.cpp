@@ -1,5 +1,6 @@
 ﻿#define UNICODE
 #define _UNICODE
+#include <cmath>
 #include <windows.h>
 #include <shlobj.h>
 #include <shellapi.h>
@@ -14,6 +15,11 @@
 #pragma comment(lib, "uxtheme.lib")
 #include <windowsx.h>
 #include <urlmon.h>
+#include <wincrypt.h>
+#include <softpub.h>
+#include <wintrust.h>
+#pragma comment(lib, "wintrust.lib")
+#pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "urlmon.lib")
 #pragma comment(lib, "advapi32.lib")
 #include <dxgi.h>
@@ -43,10 +49,15 @@ constexpr int ProfilesCombo = 118;
 constexpr int ErrorLogsButton = 119;
 constexpr int VerifyButton = 120;
 constexpr int ShaderDiskCombo = 121;
-// Tabs (Jogar, Configurações, Perfis), the settings' sections, and the
+constexpr int ScanButton = 122;
+constexpr int FetchAllButton = 123;
+// The Componentes page's rows: one button each.
+constexpr int PartFirst = 431;
+constexpr int PartCount = 8;
+// Tabs (Jogar, Configurações, Perfis, Componentes), the settings' sections, and the
 // links of the play page's cards.
 constexpr int TabFirst = 401;
-constexpr int TabCount = 3;
+constexpr int TabCount = 4;
 constexpr int SideFirst = 411;
 constexpr int SideCount = 4;
 constexpr int LinkProfiles = 421;
@@ -91,7 +102,7 @@ HFONT controlFont = nullptr;
 std::unique_ptr<Gdiplus::Image> banner;
 // The button under the mouse (0: none), looked at by `HoverTimer`.
 int hoveredButton = 0;
-// The page shown (0 Jogar, 1 Configurações, 2 Perfis) and the settings' section.
+// The page shown (0 Jogar, 1 Configurações, 2 Perfis, 3 Componentes) and the settings' section.
 int currentPage = 0;
 int currentSection = 0;
 // The line at the bottom: what happened last.
@@ -190,7 +201,10 @@ void SaveGraphics(HWND window, const std::filesystem::path& folder)
             continue;
         }
         const auto selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
-        if (selected >= 0) {
+        int entries = 0;
+        while (Settings[i].options[entries].label) ++entries;
+        // (The entry after the last is F10's own choice, whose lines stay.)
+        if (selected >= 0 && selected <= entries) {
             changes.emplace(Settings[i].key, selected > 0 ? Settings[i].options[selected - 1].value : "");
         }
     }
@@ -214,6 +228,7 @@ void SaveGraphics(HWND window, const std::filesystem::path& folder)
                     {"RTCHE_UPSCALER", {"ROCKSTCHE_UPSCALER"}},
                     {"RTCHE_FG", {"ROCKSTCHE_FRAME_GENERATION", "ROCKSTCHE_FRAME_GENERATOR", "ROCKSTCHE_XESS_FG"}},
                     {"RTCHE_FPS", {"ROCKSTCHE_FRAME_RATE"}},
+                    {"RTCHE_WINDOW", {"ROCKSTCHE_BORDERLESS"}},
                 };
                 const auto game = fromGame.find(change.first);
                 if (game != fromGame.end()) {
@@ -344,6 +359,146 @@ void SetProfileValue(const std::string& key, const std::string& value)
         DeleteFileW(temporary);
         throw std::runtime_error("profile save failed");
     }
+}
+
+// What F10 changed in the game (RTCHE_JOGO_<engine variable>, written by the
+// engine's menu) and the launcher's own lines are one choice: each opening of
+// the launcher turns the game's lines into the launcher's, so both show and
+// use the same. A choice the launcher's lists do not have (a size and a mode
+// of F10's alone) keeps its lines, and its list shows it as F10's.
+std::map<std::string, std::wstring> FromF10;
+
+void TakeGameChoices()
+{
+    FromF10.clear();
+    const auto profile = ProfileFolder() / L"scarlett-pc-settings.txt";
+    std::vector<std::string> lines;
+    std::map<std::string, std::string> saved;
+    {
+        std::ifstream input(profile, std::ios::binary);
+        for (std::string line; std::getline(input, line);) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const auto equals = line.find('=');
+            if (equals != std::string::npos) saved[line.substr(0, equals)] = line.substr(equals + 1);
+            lines.push_back(line);
+        }
+    }
+    const auto own = [&](const char* key) {
+        const auto at = saved.find(key);
+        return at == saved.end() ? std::string() : at->second;
+    };
+    const auto game = [&](const char* variable) { return own((std::string("RTCHE_JOGO_") + variable).c_str()); };
+    std::vector<std::string> drop;
+    std::map<std::string, std::string> set;
+    const auto taken = [&](const char* variable) { drop.push_back(std::string("RTCHE_JOGO_") + variable); };
+    // An empty line (written by 1.24.0 and before) took the launcher's choice away,
+    // and the game ran at its own: a 3840x2160 output, half of it drawn. That is what
+    // the player has been playing at, so that is what the list says from now on.
+    const bool ownSize = saved.count("RTCHE_JOGO_ROCKSTCHE_RESOLUTION") && game("ROCKSTCHE_RESOLUTION").empty();
+    const bool ownScale = saved.count("RTCHE_JOGO_ROCKSTCHE_UPSCALER_SCALE") && game("ROCKSTCHE_UPSCALER_SCALE").empty();
+    for (const char* variable : {"ROCKSTCHE_RESOLUTION", "ROCKSTCHE_UPSCALER", "ROCKSTCHE_UPSCALER_SCALE",
+                                 "ROCKSTCHE_FRAME_GENERATION", "ROCKSTCHE_FRAME_GENERATOR", "ROCKSTCHE_FRAME_RATE",
+                                 "ROCKSTCHE_BORDERLESS"}) {
+        if (saved.count(std::string("RTCHE_JOGO_") + variable) && game(variable).empty()) taken(variable);
+    }
+    // The window: F10's switch is the launcher's "Janela" by another name.
+    if (const auto whole = game("ROCKSTCHE_BORDERLESS"); whole == "on" || whole == "off") {
+        set["RTCHE_WINDOW"] = whole == "on" ? "borderless" : "windowed";
+        taken("ROCKSTCHE_BORDERLESS");
+    }
+    // The frame cap.
+    if (const auto fps = game("ROCKSTCHE_FRAME_RATE"); fps == "30" || fps == "40" || fps == "50" || fps == "60") {
+        set["RTCHE_FPS"] = fps;
+        taken("ROCKSTCHE_FRAME_RATE");
+    }
+    // The scene's size: what each of the launcher's entries asks of the engine (`play`).
+    struct Preset { const char* value; const char* output; bool upscaled; double scale; };
+    static constexpr Preset presets[] = {
+        {"nativo", "2560x1440", true, 1.0}, {"qualidade", "2560x1440", true, 0.667}, {"equilibrio", "2560x1440", true, 0.58},
+        {"desempenho", "2560x1440", true, 0.5}, {"1080nativo", "1920x1080", false, 1.0}, {"720p1080", "1920x1080", true, 0.667},
+        {"4kqualidade", "3840x2160", true, 0.667}, {"4kdesempenho", "3840x2160", true, 0.5},
+        {"uw1440", "3440x1440", true, 1.0}, {"uw1440qualidade", "3440x1440", true, 0.667},
+    };
+    const auto upscaler = game("ROCKSTCHE_UPSCALER");
+    const auto output = ownSize ? std::string("3840x2160") : game("ROCKSTCHE_RESOLUTION");
+    const auto scale = ownScale ? std::string("0.5") : game("ROCKSTCHE_UPSCALER_SCALE");
+    if (upscaler == "fsr" || upscaler == "dlss") set["RTCHE_UPSCALER"] = upscaler;
+    if (!output.empty() || !upscaler.empty() || !scale.empty()) {
+        const Preset* base = &presets[0];
+        for (const auto& preset : presets) {
+            if (own("RTCHE_FSR") == preset.value) base = &preset;
+        }
+        const std::string size = output.empty() ? base->output : output;
+        const bool upscaled = upscaler.empty() ? base->upscaled : upscaler != "off";
+        double part = base->scale;
+        if (!scale.empty()) part = std::atof(scale.c_str());
+        const Preset* same = nullptr;
+        for (const auto& preset : presets) {
+            if (size == preset.output && upscaled == preset.upscaled && (!upscaled || std::fabs(part - preset.scale) < 0.01)) same = &preset;
+        }
+        if (same) {
+            set["RTCHE_FSR"] = same->value;
+            taken("ROCKSTCHE_RESOLUTION");
+            taken("ROCKSTCHE_UPSCALER");
+            taken("ROCKSTCHE_UPSCALER_SCALE");
+        } else {
+            std::wstring shown(size.begin(), size.end());
+            if (const auto by = shown.find(L'x'); by != std::wstring::npos) shown.replace(by, 1, L" × ");
+            const wchar_t* mode = !upscaled ? L"sem upscaler" : part > 0.9 ? L"nativo" : part > 0.62 ? L"Qualidade"
+                                : part > 0.54 ? L"Equilíbrio" : part > 0.42 ? L"Desempenho" : L"Ultra desempenho";
+            FromF10["RTCHE_FSR"] = shown + L" " + mode + L" (F10)";
+            if (upscaler == "off") FromF10["RTCHE_UPSCALER"] = L"Desligado (F10)";
+            else if (!upscaler.empty() && base->upscaled) taken("ROCKSTCHE_UPSCALER");
+            // (An empty line is nothing to the engine from now on: the values in full.)
+            if (ownSize) set["RTCHE_JOGO_ROCKSTCHE_RESOLUTION"] = output;
+            if (ownScale) set["RTCHE_JOGO_ROCKSTCHE_UPSCALER_SCALE"] = scale;
+        }
+    }
+    // Frame generation and what makes it. XeSS's is the launcher's alone: F10
+    // turns it off and on, and picking another generator there replaces it.
+    const auto each = game("ROCKSTCHE_FRAME_GENERATION"), maker = game("ROCKSTCHE_FRAME_GENERATOR");
+    const std::string before = own("RTCHE_FG");
+    if (each == "off") {
+        set["RTCHE_FG"] = "0";
+        taken("ROCKSTCHE_FRAME_GENERATION");
+        taken("ROCKSTCHE_FRAME_GENERATOR");
+    } else if (!maker.empty() || !each.empty()) {
+        const bool was = !before.empty() && before != "0";
+        if (each.empty() && !was) {
+            // A maker picked with generation off: still off.
+            taken("ROCKSTCHE_FRAME_GENERATOR");
+        } else {
+            const std::string now = maker == "dlss" ? "dlss" : maker == "chimasnet" ? "chimas"
+                                  : maker == "fsr" ? (before == "fsr4" ? "fsr4" : "fsr3") : was ? before : "fsr3";
+            set["RTCHE_FG"] = now;
+            taken("ROCKSTCHE_FRAME_GENERATOR");
+            if (each.empty() || each == "2x" || now.rfind("xess", 0) == 0) {
+                taken("ROCKSTCHE_FRAME_GENERATION");
+            } else {
+                FromF10["RTCHE_FG"] = std::wstring(now == "dlss" ? L"DLSS FG " : now == "chimas" ? L"Chimas Gen " : L"FSR FG ") +
+                                      std::wstring(1, static_cast<wchar_t>(each[0])) + L"× (F10)";
+            }
+        }
+    }
+    std::string contents;
+    bool changed = false;
+    for (const auto& line : lines) {
+        const bool gone = std::any_of(drop.begin(), drop.end(), [&](const auto& key) { return IsSettingLine(line, key); }) ||
+                          std::any_of(set.begin(), set.end(), [&](const auto& kept) { return IsSettingLine(line, kept.first); });
+        if (gone) changed = true;
+        else contents += line + "\r\n";
+    }
+    for (const auto& [key, value] : set) {
+        contents += key + "=" + value + "\r\n";
+        changed = true;
+    }
+    if (!changed) return;
+    wchar_t temporary[MAX_PATH]{};
+    if (!GetTempFileNameW(ProfileFolder().c_str(), L"f10", 0, temporary)) return;
+    std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+    out << contents;
+    out.close();
+    if (!out || !MoveFileExW(temporary, profile.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) DeleteFileW(temporary);
 }
 
 // Where the engine keeps the shaders it made (with the pipelines and the
@@ -547,7 +702,7 @@ struct UpdateJob { HWND window; UpdateInfo info; std::filesystem::path zip; };
 // Reports the download's percent to the window, once per whole percent.
 class DownloadProgress final : public IBindStatusCallback {
 public:
-    explicit DownloadProgress(HWND window) : window_(window) {}
+    explicit DownloadProgress(HWND window, UINT message = UpdateProgress) : window_(window), message_(message) {}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override
     {
         if (id == IID_IUnknown || id == IID_IBindStatusCallback) {
@@ -569,7 +724,7 @@ public:
             const int percent = static_cast<int>((static_cast<unsigned long long>(done) * 100) / total);
             if (percent != last_) {
                 last_ = percent;
-                PostMessageW(window_, UpdateProgress, static_cast<WPARAM>(percent), 0);
+                PostMessageW(window_, message_, static_cast<WPARAM>(percent), 0);
             }
         }
         return S_OK;
@@ -580,6 +735,7 @@ public:
     HRESULT STDMETHODCALLTYPE OnObjectAvailable(REFIID, IUnknown*) override { return S_OK; }
 private:
     HWND window_;
+    UINT message_;
     int last_ = -1;
 };
 
@@ -650,9 +806,17 @@ void FinishUpdate(HWND window, bool downloaded, std::unique_ptr<UpdateJob> job)
     const std::wstring body =
         L"@echo off\r\nchcp 65001 >nul\r\n"
         L":espera\r\ntasklist /FI \"PID eq " + pid + L"\" | find \"" + pid + L"\" >nul && (timeout /t 1 /nobreak >nul & goto espera)\r\n"
-        L"tar -xf \"" + zip.wstring() + L"\" -C \"" + folder.wstring() + L"\"\r\n"
-        L"if errorlevel 1 echo A atualizacao falhou: baixe o pacote completo no GitHub. > \"" +
-        (folder / L"atualizacao-falhou.txt").wstring() + L"\"\r\n"
+        // Windows' own tar by its path: another one before it in PATH (Git's) takes
+        // "C:" for a computer's name and unpacks nothing.
+        // Up to five times: a file just closed, or looked at by an antivirus, is
+        // free a few seconds later. Failing all the same, the launcher says so as
+        // it opens and puts the package right (atualizacao-falhou.txt).
+        L"set vez=0\r\n:instala\r\nset /a vez+=1\r\n"
+        L"\"%SystemRoot%\\System32\\tar.exe\" -xf \"" + zip.wstring() + L"\" -C \"" + folder.wstring() + L"\"\r\n"
+        L"if not errorlevel 1 goto pronto\r\n"
+        L"if %vez% LSS 5 (ping -n 4 127.0.0.1 >nul & goto instala)\r\n"
+        L"echo A atualizacao falhou: baixe o pacote completo no GitHub. > \"" +
+        (folder / L"atualizacao-falhou.txt").wstring() + L"\"\r\n:pronto\r\n"
         L"start \"\" \"" + (folder / L"ROCKSTCHE.exe").wstring() + L"\"\r\n";
     {
         std::ofstream out(script, std::ios::binary | std::ios::trunc);
@@ -677,7 +841,14 @@ void FinishUpdate(HWND window, bool downloaded, std::unique_ptr<UpdateJob> job)
 // version's full zip on GitHub; nothing else is touched.
 constexpr UINT VerifyDone = WM_APP + 5;
 struct PackageFile { std::wstring path; unsigned long long size; };
-struct VerifyJob { HWND window; std::wstring version; std::vector<std::wstring> missing; };
+// `step`: both at once, or (Componentes) the download and then the files put in
+// place, each at its own click.
+enum class RepairStep { Both, Download, Install };
+struct VerifyJob { HWND window; std::wstring version; std::vector<std::wstring> missing; RepairStep step = RepairStep::Both; };
+// What is being downloaded now, for the line at the bottom.
+std::wstring partDownloading;
+constexpr UINT PackageDownloaded = WM_APP + 22;
+constexpr UINT PartProgress = WM_APP + 23;
 
 std::vector<PackageFile> PackageList()
 {
@@ -725,13 +896,14 @@ DWORD WINAPI RepairFiles(LPVOID parameter)
     std::unique_ptr<VerifyJob> job(static_cast<VerifyJob*>(parameter));
     wchar_t temp[MAX_PATH]{};
     GetTempPathW(MAX_PATH, temp);
-    const auto zip = std::filesystem::path(temp) / L"rockstche-verificar.zip";
+    const auto zip = std::filesystem::path(temp) / (job->step == RepairStep::Both ? L"rockstche-verificar.zip" : L"rockstche-componentes.zip");
     const auto unpacked = std::filesystem::path(temp) / L"rockstche-verificar";
     std::error_code error;
     std::filesystem::remove_all(unpacked, error);
     std::filesystem::create_directories(unpacked, error);
-    DeleteFileW(zip.c_str());
+    if (job->step != RepairStep::Install) DeleteFileW(zip.c_str());
     auto* result = new std::wstring;
+    DownloadProgress progress(job->window, PartProgress);
     // No versao.txt (a download of only part of the package): the newest
     // version on GitHub.
     if (job->version.empty()) {
@@ -750,11 +922,16 @@ DWORD WINAPI RepairFiles(LPVOID parameter)
     }
     const std::wstring url = L"https://github.com/rockstche/rockstche/releases/download/v" + job->version +
                              L"/rockstche-v" + job->version + L".zip";
-    if (job->version.empty()) {
+    const bool fetch = job->step != RepairStep::Install;
+    if (fetch && job->version.empty()) {
         *result = L"Não consegui saber a versão mais recente no GitHub. Confira a internet e tente de novo.";
-    } else if (FAILED(URLDownloadToFileW(nullptr, url.c_str(), zip.c_str(), 0, nullptr))) {
+    } else if (fetch && FAILED(URLDownloadToFileW(nullptr, url.c_str(), zip.c_str(), 0, &progress))) {
         *result = L"Não consegui baixar o pacote da versão " + job->version +
                   L". Confira a internet e tente de novo.";
+    } else if (job->step == RepairStep::Download) {
+        delete result;
+        PostMessageW(job->window, PackageDownloaded, 0, 0);
+        return 0;
     } else {
         std::wstring command = L"tar.exe -xf \"" + zip.wstring() + L"\" -C \"" + unpacked.wstring() + L"\"";
         STARTUPINFOW startup{sizeof(startup)};
@@ -906,8 +1083,8 @@ std::filesystem::path FindGameFolder()
     return {};
 }
 
-// The newest game log's text ("" if there is none).
-std::string NewestLog()
+// The newest game log's text ("" if there is none, or none written since `since`).
+std::string NewestLog(std::filesystem::file_time_type since = (std::filesystem::file_time_type::min)())
 {
     namespace fs = std::filesystem;
     std::error_code error;
@@ -919,7 +1096,7 @@ std::string NewestLog()
         const auto time = entry.last_write_time(error);
         if (newest.empty() || time > when) { newest = entry.path(); when = time; }
     }
-    if (newest.empty() || fs::file_size(newest, error) > (64ull << 20)) return {};
+    if (newest.empty() || when < since || fs::file_size(newest, error) > (64ull << 20)) return {};
     std::ifstream input(newest, std::ios::binary);
     return std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
 }
@@ -1075,7 +1252,7 @@ DWORD WINAPI DiagnoseAtStart(LPVOID parameter)
     return 0;
 }
 
-void StartRepair(HWND window, int button, const std::vector<std::wstring>& missing);
+void StartRepair(HWND window, int button, const std::vector<std::wstring>& missing, RepairStep step = RepairStep::Both);
 
 void CheckAndFix(HWND window, int button)
 {
@@ -1161,6 +1338,7 @@ void CheckAndFix(HWND window, int button)
     if (!missing.empty()) {
         // The full package is downloaded and everything missing put in place,
         // even for a download that left most of it out.
+        partDownloading = L"Baixando o pacote do ROCKSTCHE";
         StartRepair(window, button, missing);
         return;
     }
@@ -1170,17 +1348,375 @@ void CheckAndFix(HWND window, int button)
     SetStatus(window, std::to_wstring(done) + L" ajuste(s) feito(s) pelo Verificar e corrigir.", {});
 }
 
-void StartRepair(HWND window, int button, const std::vector<std::wstring>& missing)
+void StartRepair(HWND window, int button, const std::vector<std::wstring>& missing, RepairStep step)
 {
     EnableWindow(GetDlgItem(window, button), FALSE);
-    SetStatus(window, L"Baixando o pacote completo " + (appVersion.empty() ? std::wstring(L"mais recente") : appVersion) +
+    SetStatus(window, step == RepairStep::Install ? std::wstring(L"Instalando o que falta...")
+                          : L"Baixando o pacote completo " + (appVersion.empty() ? std::wstring(L"mais recente") : appVersion) +
                           L" para colocar o que falta... (pode levar alguns minutos)", {});
-    auto* job = new VerifyJob{window, appVersion, missing};
+    auto* job = new VerifyJob{window, appVersion, missing, step};
     if (HANDLE thread = CreateThread(nullptr, 0, RepairFiles, job, 0, nullptr)) {
         CloseHandle(thread);
     } else {
         delete job;
         EnableWindow(GetDlgItem(window, button), TRUE);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Componentes: what the game needs or can use on this PC, each with its state
+// and, where something is missing, a button that gets it. The package's own
+// parts come from this version's zip on GitHub ([`RepairFiles`]); Visual C++
+// and the DirectX runtime from Microsoft, opened only with Microsoft's
+// signature; a driver from its maker's page.
+enum class PartState { Ok, Missing, Optional, Old };
+struct Part { std::wstring name, about, shown, button; PartState state = PartState::Ok; };
+std::vector<Part> parts;
+// Downloaded and waiting for "Instalar": the package (rows 0 to 4) and
+// Microsoft's installers (rows 5 and 6).
+bool packageReady = false;
+std::map<int, std::filesystem::path> installers;
+std::wstring driverPage;
+constexpr UINT InstallerReady = WM_APP + 21;
+struct InstallerJob { HWND window; std::wstring url; std::filesystem::path file; std::wstring name; int part; bool run; };
+constexpr wchar_t VcRedistUrl[] = L"https://aka.ms/vs/17/release/vc_redist.x64.exe";
+constexpr wchar_t DirectXUrl[] = L"https://download.microsoft.com/download/1/7/1/1718CCC4-6315-4D8E-9543-8E28A4E18C4C/dxwebsetup.exe";
+
+// The name of the card with the most memory of its own: the one the game runs on,
+// where the processor has graphics too.
+std::wstring MainCard()
+{
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) return {};
+    std::wstring name;
+    SIZE_T most = 0;
+    IDXGIAdapter1* adapter = nullptr;
+    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && desc.DedicatedVideoMemory > most) {
+            most = desc.DedicatedVideoMemory;
+            name = desc.Description;
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return name;
+}
+
+// The driver of the PC's card: its version and day, from Windows' own record.
+bool CardDriver(std::wstring* card, std::wstring* version, SYSTEMTIME* day)
+{
+    DISPLAY_DEVICEW device{sizeof(device)};
+    const std::wstring main = MainCard();
+    bool found = false;
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &device, 0); ++i) {
+        const std::wstring name = device.DeviceString;
+        std::wstring key = device.DeviceKey;
+        const std::wstring machine = L"\\Registry\\Machine\\";
+        const bool own = name.find(L"AMD") != std::wstring::npos || name.find(L"Radeon") != std::wstring::npos ||
+                         name.find(L"NVIDIA") != std::wstring::npos || name.find(L"Intel") != std::wstring::npos;
+        if (own && key.size() > machine.size() && _wcsnicmp(key.c_str(), machine.c_str(), machine.size()) == 0) {
+            key.erase(0, machine.size());
+            const std::wstring date = RegText(HKEY_LOCAL_MACHINE, key.c_str(), L"DriverDate");
+            SYSTEMTIME at{};
+            int month = 0, dayOf = 0, year = 0;
+            if (swscanf_s(date.c_str(), L"%d-%d-%d", &month, &dayOf, &year) == 3) {
+                at.wMonth = static_cast<WORD>(month);
+                at.wDay = static_cast<WORD>(dayOf);
+                at.wYear = static_cast<WORD>(year);
+                if (!found || name == main) {
+                    *card = name;
+                    *version = RegText(HKEY_LOCAL_MACHINE, key.c_str(), L"DriverVersion");
+                    *day = at;
+                    found = true;
+                }
+            }
+        }
+        device = DISPLAY_DEVICEW{sizeof(device)};
+    }
+    return found;
+}
+
+void ScanParts()
+{
+    namespace fs = std::filesystem;
+    std::error_code error;
+    parts.assign(PartCount, {});
+    const auto folder = LauncherFolder();
+    const auto missing = MissingFiles(nullptr);
+    const auto lacks = [&](std::initializer_list<const wchar_t*> folders) {
+        size_t count = 0;
+        for (const auto& file : missing) {
+            for (const wchar_t* name : folders) count += _wcsnicmp(file.c_str(), name, wcslen(name)) == 0;
+        }
+        return count;
+    };
+    const auto own = [&](int at, const wchar_t* name, const wchar_t* about, size_t gone, bool there) {
+        auto& part = parts[at];
+        part.name = name;
+        part.about = about;
+        part.state = gone || !there ? PartState::Missing : PartState::Ok;
+        part.shown = gone ? (gone == 1 ? std::wstring(L"1 arquivo falta ou é de outra versão") : std::to_wstring(gone) + L" arquivos faltam ou são de outra versão") : there ? L"Instalado" : L"Faltando";
+        part.button = part.state == PartState::Missing ? L"Baixar" : L"";
+    };
+    const auto has = [&](const wchar_t* file) { return fs::is_regular_file(folder / file, error); };
+    const size_t directx = lacks({L"D3D12\\"}), fidelity = lacks({L"fidelityfx-fsr4\\"}), dlss = lacks({L"dlss\\"}), xess = lacks({L"xess\\"});
+    own(0, L"Motor ROCKSTCHE", L"O motor, os shaders prontos e as bibliotecas que vêm no pacote",
+        missing.size() - directx - fidelity - dlss - xess, has(L"ROCKSTCHE-motor.exe"));
+    if (parts[0].state == PartState::Ok && fs::exists(folder / L"atualizacao-falhou.txt", error)) {
+        parts[0].state = PartState::Missing;
+        parts[0].shown = L"Atualização pela metade";
+        parts[0].button = L"Baixar";
+    }
+    own(1, L"DirectX 12 (Agility SDK)", L"A versão do DirectX 12 que o motor usa. Sem ela o jogo não abre", directx, has(L"D3D12\\D3D12Core.dll"));
+    own(2, L"AMD FidelityFX", L"FSR (upscaler) e o gerador de quadros FSR 3 e FSR 4", fidelity, has(L"fidelityfx-fsr4\\amd_fidelityfx_loader_dx12.dll"));
+    own(3, L"NVIDIA DLSS", L"DLSS (upscaler) e o gerador de quadros DLSS, para placas RTX", dlss, has(L"dlss\\nvngx_dlss.dll") && has(L"dlss\\nvngx_dlssg.dll"));
+    own(4, L"Intel XeSS", L"Gerador de quadros XeSS com o XeLL, para qualquer placa", xess, has(L"xess\\libxess_fg.dll") && has(L"xess\\libxell.dll"));
+
+    wchar_t system[MAX_PATH]{};
+    GetSystemDirectoryW(system, MAX_PATH);
+    auto& visual = parts[5];
+    visual.name = L"Visual C++ 2015-2022 (x64)";
+    visual.about = L"Opcional: o motor já traz o dele. Outros programas e mods usam";
+    const std::wstring installed = RegText(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64", L"Version");
+    const bool visualThere = fs::is_regular_file(fs::path(system) / L"vcruntime140_1.dll", error) &&
+                             fs::is_regular_file(fs::path(system) / L"msvcp140.dll", error);
+    visual.state = visualThere ? PartState::Ok : PartState::Optional;
+    visual.shown = visualThere ? (installed.empty() ? L"Instalado" : L"Instalado (" + installed + L")") : L"Não instalado";
+    visual.button = visualThere ? L"" : L"Baixar";
+    auto& runtime = parts[6];
+    runtime.name = L"DirectX Runtime (junho de 2010)";
+    runtime.about = L"Opcional: o motor não usa. Jogos antigos e alguns mods usam";
+    int older = 0;
+    for (const wchar_t* name : {L"d3dx9_43.dll", L"d3dx11_43.dll", L"D3DCompiler_43.dll", L"XAudio2_7.dll", L"xinput1_3.dll"}) {
+        older += fs::is_regular_file(fs::path(system) / name, error);
+    }
+    runtime.state = older == 5 ? PartState::Ok : PartState::Optional;
+    runtime.shown = older == 5 ? L"Instalado" : older ? L"Incompleto" : L"Não instalado";
+    runtime.button = older == 5 ? L"" : L"Baixar";
+
+    auto& driver = parts[7];
+    driver.name = L"Driver da placa de vídeo";
+    driver.button = L"Abrir site";
+    std::wstring card, version;
+    SYSTEMTIME day{}, now{};
+    if (CardDriver(&card, &version, &day)) {
+        GetLocalTime(&now);
+        const int months = (now.wYear - day.wYear) * 12 + now.wMonth - day.wMonth;
+        wchar_t date[32]{};
+        swprintf_s(date, L"%02u/%02u/%04u", day.wDay, day.wMonth, day.wYear);
+        driver.about = card + L", versão " + version;
+        driver.state = months > 6 ? PartState::Old : PartState::Ok;
+        driver.shown = std::wstring(months > 6 ? L"Antigo: " : L"De ") + date;
+        driverPage = card.find(L"NVIDIA") != std::wstring::npos ? L"https://www.nvidia.com/pt-br/drivers/"
+                   : card.find(L"Intel") != std::wstring::npos ? L"https://www.intel.com.br/content/www/br/pt/download-center/home.html"
+                   : L"https://www.amd.com/pt/support/download/drivers.html";
+    } else {
+        driver.about = L"O Windows não disse qual driver está instalado";
+        driver.state = PartState::Old;
+        driver.shown = L"Não identificado";
+        driverPage = L"https://www.amd.com/pt/support/download/drivers.html";
+    }
+}
+
+// What an engine that closed with `code` ran into, and what to do about it.
+const wchar_t* WhyEnded(DWORD code)
+{
+    switch (code) {
+    case 0xC0000135: return L"Falta um arquivo (DLL) na pasta do ROCKSTCHE. Abra a aba Componentes e clique em Baixar.";
+    case 0xC000007B:
+    case 0xC0000139:
+    case 0xC0000138: return L"Um arquivo (DLL) da pasta é de outra versão ou está estragado. Baixe o pacote completo numa pasta nova.";
+    case 0xC0000022: return L"O Windows ou o antivírus bloqueou o motor. Libere a pasta do ROCKSTCHE no antivírus.";
+    case 0xC000012D:
+    case 0xC0000017: return L"Faltou memória. Feche outros programas e deixe o arquivo de paginação do Windows no automático.";
+    case 0x887A0005:
+    case 0x887A0006:
+    case 0x887A0007:
+    case 0x887A0020: return L"O driver da placa de vídeo caiu. Atualize o driver e tire overclock ou undervolt, se houver.";
+    case 0xC0000005: return L"O motor acessou uma memória que não podia. Se repetir, mande esta mensagem e o log.";
+    case 0xC0000409:
+    case 0x80000003: return L"O motor parou sozinho por um erro que ele mesmo achou. A linha do log abaixo diz qual.";
+    default: return L"";
+    }
+}
+
+// The last error line of the log written since `since` ("" if none).
+std::wstring LastLogError(std::filesystem::file_time_type since)
+{
+    const std::string log = NewestLog(since);
+    std::string found;
+    for (size_t at = 0; at < log.size();) {
+        size_t end = log.find('\n', at);
+        if (end == std::string::npos) end = log.size();
+        const std::string line = log.substr(at, end - at);
+        if (line.find("ERROR") != std::string::npos || line.find("panicked") != std::string::npos) found = line;
+        at = end + 1;
+    }
+    while (!found.empty() && (found.back() == '\r' || found.back() == ' ')) found.pop_back();
+    if (found.size() > 400) found = found.substr(0, 400) + "...";
+    const int size = MultiByteToWideChar(CP_UTF8, 0, found.data(), static_cast<int>(found.size()), nullptr, 0);
+    std::wstring text(size, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, found.data(), static_cast<int>(found.size()), text.data(), size);
+    return text;
+}
+
+// The message of an engine that closed with an error: what a player can copy
+// (Ctrl+C) and send, with all it takes to look into it.
+std::wstring EndedMessage(DWORD code, std::filesystem::file_time_type since)
+{
+    wchar_t number[16]{};
+    swprintf_s(number, L"0x%08lX", code);
+    std::wstring text = std::wstring(L"O motor do ROCKSTCHE foi encerrado. Código: ") + number;
+    if (const std::wstring why = WhyEnded(code); !why.empty()) text += L"\n\n" + why;
+    if (const std::wstring line = LastLogError(since); !line.empty()) text += L"\n\nÚltimo erro no log:\n" + line;
+    std::wstring card, version;
+    SYSTEMTIME day{};
+    text += L"\n\nVersão " + (appVersion.empty() ? std::wstring(L"?") : appVersion);
+    if (CardDriver(&card, &version, &day)) text += L" · " + card + L" · driver " + version;
+    text += L"\n\nPara pedir ajuda: aperte Ctrl+C aqui para copiar esta mensagem e mande junto com o log "
+            L"(botão Logs de erros).";
+    return text;
+}
+
+// Scans, and puts the rows' buttons as each one needs.
+void ShowParts(HWND window)
+{
+    ScanParts();
+    bool wanted = false;
+    for (int i = 0; i < PartCount; ++i) {
+        HWND button = GetDlgItem(window, PartFirst + i);
+        // Got already: the same button installs it.
+        const bool ready = i < 5 ? packageReady : installers.count(i) != 0;
+        if (i != 7 && !parts[i].button.empty() && ready) {
+            parts[i].button = L"Instalar";
+            parts[i].shown = L"Baixado, falta instalar";
+            if (parts[i].state == PartState::Missing) parts[i].state = PartState::Old;
+        }
+        SetWindowTextW(button, parts[i].button.c_str());
+        ShowWindow(button, currentPage == 3 && !parts[i].button.empty() ? SW_SHOW : SW_HIDE);
+        if (i < 5 && !parts[i].button.empty()) wanted = true;
+    }
+    SetDlgItemTextW(window, FetchAllButton, wanted && packageReady ? L"Instalar tudo" : L"Baixar tudo que falta");
+    EnableWindow(GetDlgItem(window, FetchAllButton), wanted);
+    InvalidateRect(window, nullptr, FALSE);
+}
+
+// Whether Windows trusts the file's signature and Microsoft made it.
+bool SignedByMicrosoft(const std::filesystem::path& file)
+{
+    WINTRUST_FILE_INFO info{sizeof(info)};
+    info.pcwszFilePath = file.c_str();
+    WINTRUST_DATA data{sizeof(data)};
+    data.dwUIChoice = WTD_UI_NONE;
+    data.fdwRevocationChecks = WTD_REVOKE_NONE;
+    data.dwUnionChoice = WTD_CHOICE_FILE;
+    data.pFile = &info;
+    data.dwStateAction = WTD_STATEACTION_VERIFY;
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    bool good = WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &data) == ERROR_SUCCESS;
+    if (good) {
+        good = false;
+        if (auto* provider = WTHelperProvDataFromStateData(data.hWVTStateData)) {
+            if (auto* signer = WTHelperGetProvSignerFromChain(provider, 0, FALSE, 0)) {
+                if (auto* certificate = WTHelperGetProvCertFromChain(signer, 0)) {
+                    wchar_t name[256]{};
+                    CertGetNameStringW(certificate->pCert, CERT_NAME_ATTR_TYPE, 0, const_cast<char*>(szOID_ORGANIZATION_NAME), name, ARRAYSIZE(name));
+                    good = wcscmp(name, L"Microsoft Corporation") == 0;
+                }
+            }
+        }
+    }
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &data);
+    return good;
+}
+
+// Microsoft's installer: downloaded (wParam + 100 in the answer: got), or, `run`,
+// opened (its own window asks the rest) and waited for.
+DWORD WINAPI RunInstaller(LPVOID parameter)
+{
+    std::unique_ptr<InstallerJob> job(static_cast<InstallerJob*>(parameter));
+    auto* result = new std::wstring;
+    WPARAM answer = static_cast<WPARAM>(job->part);
+    if (!job->run) {
+        DownloadProgress progress(job->window, PartProgress);
+        DeleteFileW(job->file.c_str());
+        if (FAILED(URLDownloadToFileW(nullptr, job->url.c_str(), job->file.c_str(), 0, &progress))) {
+            *result = L"Não consegui baixar: " + job->name + L". Confira a internet e tente de novo.";
+        } else {
+            answer += 100;
+            *result = L"Baixado: " + job->name + L". Clique em Instalar.";
+        }
+    } else {
+        if (!SignedByMicrosoft(job->file)) {
+            *result = L"O arquivo baixado não tem a assinatura da Microsoft, então não abri: " + job->name + L".";
+        } else {
+            SHELLEXECUTEINFOW run{sizeof(run)};
+            run.fMask = SEE_MASK_NOCLOSEPROCESS;
+            run.lpVerb = L"runas";
+            run.lpFile = job->file.c_str();
+            run.nShow = SW_SHOWNORMAL;
+            if (!ShellExecuteExW(&run) || !run.hProcess) {
+                *result = L"A instalação não foi aberta: " + job->name + L".";
+            } else {
+                WaitForSingleObject(run.hProcess, INFINITE);
+                CloseHandle(run.hProcess);
+                *result = L"O instalador fechou: " + job->name + L". Veja a situação na lista.";
+            }
+        }
+        DeleteFileW(job->file.c_str());
+    }
+    PostMessageW(job->window, InstallerReady, answer, reinterpret_cast<LPARAM>(result));
+    return 0;
+}
+
+// The button of row `i` (-1: everything of the package that is missing).
+void FetchPart(HWND window, int i)
+{
+    if (i == 7) {
+        ShellExecuteW(window, L"open", driverPage.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    if (VictoryIsRunning()) {
+        MessageBoxW(window, L"Feche o jogo antes de instalar.", L"ROCKSTCHE", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (i < 5) {
+        const bool install = packageReady;
+        if (!install && MessageBoxW(window, L"Baixar o pacote do ROCKSTCHE no GitHub (cerca de 150 MB)?\n\n"
+                                            L"Depois é só clicar em Instalar: entra só o que está faltando. "
+                                            L"Saves, perfis e configurações ficam como estão.",
+                                    L"ROCKSTCHE - componentes", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+        if (install) {
+            std::error_code error;
+            std::filesystem::remove(LauncherFolder() / L"atualizacao-falhou.txt", error);
+            packageReady = false;
+        }
+        partDownloading = L"Baixando o pacote do ROCKSTCHE";
+        EnableWindow(GetDlgItem(window, FetchAllButton), FALSE);
+        for (int row = 0; row < 5; ++row) EnableWindow(GetDlgItem(window, PartFirst + row), FALSE);
+        StartRepair(window, VerifyButton, MissingFiles(nullptr), install ? RepairStep::Install : RepairStep::Download);
+        return;
+    }
+    const std::wstring name = parts[i].name;
+    const bool install = installers.count(i) != 0;
+    if (!install && MessageBoxW(window, (L"Baixar do site da Microsoft?\n\n" + name +
+                                         L"\n\nDepois é só clicar em Instalar (o Windows vai pedir permissão de administrador).").c_str(),
+                                L"ROCKSTCHE - componentes", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    wchar_t temp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temp);
+    const auto file = std::filesystem::path(temp) / (i == 5 ? L"rockstche-vc_redist.x64.exe" : L"rockstche-dxwebsetup.exe");
+    installers.erase(i);
+    partDownloading = L"Baixando " + name;
+    auto* job = new InstallerJob{window, i == 5 ? VcRedistUrl : DirectXUrl, file, name, i, install};
+    EnableWindow(GetDlgItem(window, PartFirst + i), FALSE);
+    SetStatus(window, install ? L"Instalando: " + name + L"..." : partDownloading + L"...", {});
+    if (HANDLE thread = CreateThread(nullptr, 0, RunInstaller, job, 0, nullptr)) {
+        CloseHandle(thread);
+    } else {
+        delete job;
+        EnableWindow(GetDlgItem(window, PartFirst + i), TRUE);
     }
 }
 
@@ -2129,11 +2665,55 @@ std::wstring DefaultLabel(const char* key)
     return L"Automático (cerca de " + std::to_wstring(mb / 100 * 100) + L" MB, placa de " + gb + L" GB)";
 }
 
+// The entries of setting `i`'s list after "Padrão".
+int OptionCount(int i)
+{
+    int count = 0;
+    while (Settings[i].options[count].label) ++count;
+    return count;
+}
+
 // What setting `i` is set to now, as its list shows it.
 std::wstring Chosen(HWND window, int i)
 {
     const auto selected = SendDlgItemMessageW(window, GraphicsFirst + i, CB_GETCURSEL, 0, 0);
-    return selected > 0 ? std::wstring(Settings[i].options[selected - 1].label) : DefaultLabel(Settings[i].key);
+    if (selected <= 0) return DefaultLabel(Settings[i].key);
+    if (selected > OptionCount(i)) return FromF10[Settings[i].key];
+    return Settings[i].options[selected - 1].label;
+}
+
+// Every setting's list with what the profile says, the game's F10 choices taken in.
+void FillSettings(HWND window)
+{
+    std::map<std::string, std::string> saved;
+    try {
+        TakeGameChoices();
+        std::ifstream input(ProfileFolder() / L"scarlett-pc-settings.txt", std::ios::binary);
+        for (std::string line; std::getline(input, line);) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const auto delimiter = line.find('=');
+            if (delimiter != std::string::npos) saved[line.substr(0, delimiter)] = line.substr(delimiter + 1);
+        }
+    } catch (const std::exception&) {
+        // The profile directory may not exist until the first run.
+    }
+    for (int i = 0; i < SettingCount; ++i) {
+        const auto& setting = Settings[i];
+        HWND list = GetDlgItem(window, GraphicsFirst + i);
+        SendMessageW(list, CB_RESETCONTENT, 0, 0);
+        SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(DefaultLabel(setting.key).c_str()));
+        int selected = 0;
+        for (int option = 0; setting.options[option].label; ++option) {
+            SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(setting.options[option].label));
+            if (saved[setting.key] == setting.options[option].value) selected = option + 1;
+        }
+        // Chosen in the game and in none of the entries: one of its own, last.
+        if (const auto f10 = FromF10.find(setting.key); f10 != FromF10.end()) {
+            selected = static_cast<int>(SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(f10->second.c_str())));
+        }
+        SendMessageW(list, CB_SETCURSEL, selected, 0);
+        RemovePropW(list, L"Changed");
+    }
 }
 
 int SettingIndex(const char* key)
@@ -2277,6 +2857,26 @@ void PaintProfiles(Gdiplus::Graphics& g)
     }
 }
 
+void PaintParts(Gdiplus::Graphics& g)
+{
+    const float left = 40.0f, right = ClientW - 40.0f;
+    Accent(g, left, TopH + 22.0f, 3, 18);
+    Txt(g, L"COMPONENTES", Gdiplus::RectF(left + 12, TopH + 20.0f, 400, 22), 14.0f, 1, Orange);
+    Txt(g, L"O que o jogo precisa ou pode usar neste PC.", Gdiplus::RectF(left + 140, TopH + 21.0f, 420, 20), 13.0f, 0, Grey);
+    for (int i = 0; i < static_cast<int>(parts.size()); ++i) {
+        const auto& part = parts[i];
+        const float y = TopH + 62.0f + i * 59.0f;
+        Card(g, left, y, right - left, 53);
+        const COLORREF colour = part.state == PartState::Ok ? Green : part.state == PartState::Missing ? RGB(237, 84, 84)
+                              : part.state == PartState::Old ? Amber : Grey;
+        Gdiplus::SolidBrush dot(Gc(colour));
+        g.FillEllipse(&dot, left + 20, y + 22, 9.0f, 9.0f);
+        Txt(g, part.name, Gdiplus::RectF(left + 44, y + 8, 560, 20), 14.5f, 1, Foreground);
+        Txt(g, part.about, Gdiplus::RectF(left + 44, y + 29, 620, 18), 12.5f, 0, Grey);
+        Txt(g, part.shown, Gdiplus::RectF(right - 440, y + 16, 270, 20), 13.5f, 1, colour, Gdiplus::StringAlignmentFar);
+    }
+}
+
 void Paint(HWND window, HDC target)
 {
     HDC dc = CreateCompatibleDC(target);
@@ -2319,7 +2919,8 @@ void Paint(HWND window, HDC target)
 
         if (currentPage == 0) PaintPlay(window, g);
         else if (currentPage == 1) PaintSettings(window, g);
-        else PaintProfiles(g);
+        else if (currentPage == 2) PaintProfiles(g);
+        else PaintParts(g);
 
         // The bar at the bottom: what happened last.
         const float bottom = static_cast<float>(BottomY);
@@ -2607,6 +3208,7 @@ bool IsButton(int id)
 {
     return id == PlayButton || id == PreloadButton || id == ImportSaveButton || id == BrowseButton ||
            id == NewProfileButton || id == LogsButton || id == SavesFolderButton || id == ErrorLogsButton || id == VerifyButton ||
+           id == ScanButton || id == FetchAllButton || (id >= PartFirst && id < PartFirst + PartCount) ||
            (id >= TabFirst && id < TabFirst + TabCount) || (id >= SideFirst && id < SideFirst + SideCount) ||
            (id >= LinkProfiles && id <= LinkFolder);
 }
@@ -2622,6 +3224,9 @@ void GoTo(HWND window, int page, int section)
     for (int i = 0; i < SettingCount; ++i) show(GraphicsFirst + i, page == 1 && Settings[i].section == currentSection);
     for (int id : {PathField, BrowseButton, PreloadButton, LogsButton, VerifyButton, ShaderDiskCombo}) show(id, page == 1 && currentSection == 3);
     for (int id : {ProfilesCombo, NewProfileButton, ImportSaveButton, SavesFolderButton}) show(id, page == 2);
+    for (int id : {ScanButton, FetchAllButton}) show(id, page == 3);
+    if (page == 3) ShowParts(window);
+    else for (int i = 0; i < PartCount; ++i) show(PartFirst + i, false);
     for (int i = 0; i < TabCount; ++i) InvalidateRect(GetDlgItem(window, TabFirst + i), nullptr, FALSE);
     for (int i = 0; i < SideCount; ++i) InvalidateRect(GetDlgItem(window, SideFirst + i), nullptr, FALSE);
     InvalidateRect(window, nullptr, FALSE);
@@ -2796,9 +3401,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     switch (message) {
     case WM_CREATE: {
         // Tabs.
-        const wchar_t* tabs[TabCount] = {L"JOGAR", L"CONFIGURAÇÕES", L"PERFIS"};
+        const wchar_t* tabs[TabCount] = {L"JOGAR", L"CONFIGURAÇÕES", L"PERFIS", L"COMPONENTES"};
         for (int i = 0; i < TabCount; ++i) {
-            SetUnder(AddControl(window, L"BUTTON", tabs[i], BS_OWNERDRAW, 300 + i * 170, 0, 170, TopH - 1, TabFirst + i), BarBack);
+            SetUnder(AddControl(window, L"BUTTON", tabs[i], BS_OWNERDRAW, 292 + i * 146, 0, 146, TopH - 1, TabFirst + i), BarBack);
         }
         // Jogar: the cards' controls.
         const int strip = TopH + BannerH, column = ClientW / 4;
@@ -2814,35 +3419,15 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         for (int i = 0; i < SideCount; ++i) {
             SetUnder(AddControl(window, L"BUTTON", Sections[i].name, BS_OWNERDRAW, 0, TopH + 50 + i * 46, SideW - 1, 44, SideFirst + i), SideBack);
         }
-        std::map<std::string, std::string> saved;
-        try {
-            std::ifstream input(ProfileFolder() / L"scarlett-pc-settings.txt");
-            for (std::string line; std::getline(input, line);) {
-                if (!line.empty() && line.back() == '\r') line.pop_back();
-                const auto delimiter = line.find('=');
-                if (delimiter != std::string::npos) {
-                    saved[line.substr(0, delimiter)] = line.substr(delimiter + 1);
-                }
-            }
-        } catch (const std::exception&) {
-            // The profile directory may not exist until the first run.
-        }
         const int controlX = ClientW - 36 - 330;
         for (int i = 0; i < SettingCount; ++i) {
-            const auto& setting = Settings[i];
             const int y = TopH + 62 + SettingRow(i) * 76 + 22;
             HWND list = AddControl(window, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
                                    controlX, y, 330, 300, GraphicsFirst + i);
             DarkControl(list);
             SendMessageW(list, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 24);
-            SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(DefaultLabel(setting.key).c_str()));
-            int selected = 0;
-            for (int option = 0; setting.options[option].label; ++option) {
-                SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(setting.options[option].label));
-                if (saved[setting.key] == setting.options[option].value) selected = option + 1;
-            }
-            SendMessageW(list, CB_SETCURSEL, selected, 0);
         }
+        FillSettings(window);
         std::filesystem::path folder;
         try { folder = LoadGameFolder(); } catch (const std::exception&) {}
         HWND path = AddControl(window, L"EDIT", folder.c_str(), WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY | WS_BORDER,
@@ -2870,6 +3455,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         SetUnder(AddControl(window, L"BUTTON", L"Importar save", WS_TABSTOP | BS_OWNERDRAW, 225, TopH + 214, 175, 42, ImportSaveButton), Background);
         SetUnder(AddControl(window, L"BUTTON", L"Abrir pasta dos saves", WS_TABSTOP | BS_OWNERDRAW, 40, TopH + 266, 360, 42, SavesFolderButton), Background);
         // Always: the big button.
+        SetUnder(AddControl(window, L"BUTTON", L"Escanear de novo", WS_TABSTOP | BS_OWNERDRAW, ClientW - 40 - 400, TopH + 12, 180, 38, ScanButton), Background);
+        SetUnder(AddControl(window, L"BUTTON", L"Baixar tudo que falta", WS_TABSTOP | BS_OWNERDRAW, ClientW - 40 - 210, TopH + 12, 210, 38, FetchAllButton), Background);
+        for (int i = 0; i < PartCount; ++i) {
+            SetUnder(AddControl(window, L"BUTTON", L"", WS_TABSTOP | BS_OWNERDRAW, ClientW - 40 - 150, TopH + 62 + i * 59 + 8, 134, 37, PartFirst + i), CardBack);
+        }
         SetUnder(AddControl(window, L"BUTTON", L"ABRIR JOGO", WS_TABSTOP | BS_OWNERDRAW,
                             ClientW - 330, BottomY + 16, 306, 58, PlayButton), BarBack);
         // Always too: the logs' folder, for whoever is asked for them.
@@ -2893,6 +3483,22 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     }
     case ShowUpdateNotice: {
+        // The update's script could not put every file in place (a file in use, an
+        // antivirus): old and new files mixed do not start. Said, and put right.
+        {
+            std::error_code error;
+            const auto mark = LauncherFolder() / L"atualizacao-falhou.txt";
+            if (std::filesystem::exists(mark, error) && !VictoryIsRunning()) {
+                if (MessageBoxW(window, L"A última atualização não terminou, e assim o jogo pode não abrir.\n\n"
+                                        L"Baixar o pacote completo agora (cerca de 150 MB) e consertar? Saves e configurações ficam como estão.",
+                                L"ROCKSTCHE - atualização", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                    std::filesystem::remove(mark, error);
+                    partDownloading = L"Baixando o pacote do ROCKSTCHE";
+                    StartRepair(window, VerifyButton, MissingFiles(nullptr));
+                    return 0;
+                }
+            }
+        }
         // What this version asks of the player (aviso-atualizacao.txt, UTF-8), shown
         // once: the profile keeps the version it was shown for.
         try {
@@ -3016,24 +3622,54 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case VerifyDone: {
         std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lParam));
         EnableWindow(GetDlgItem(window, VerifyButton), TRUE);
+        for (int row = 0; row < PartCount; ++row) EnableWindow(GetDlgItem(window, PartFirst + row), TRUE);
+        if (currentPage == 3) ShowParts(window);
         SetStatus(window, *text, {});
         MessageBoxW(window, text->c_str(), L"ROCKSTCHE - verificar arquivos", MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
+    case PartProgress:
+        SetStatus(window, partDownloading + L": " + std::to_wstring(wParam) + L"%", {});
+        return 0;
+    case PackageDownloaded:
+        packageReady = true;
+        EnableWindow(GetDlgItem(window, VerifyButton), TRUE);
+        for (int row = 0; row < 5; ++row) EnableWindow(GetDlgItem(window, PartFirst + row), TRUE);
+        if (currentPage == 3) ShowParts(window);
+        SetStatus(window, L"Pacote baixado. Clique em Instalar para colocar o que falta.", {});
+        return 0;
+    case InstallerReady: {
+        std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lParam));
+        const int part = static_cast<int>(wParam % 100);
+        if (wParam >= 100) {
+            wchar_t temp[MAX_PATH]{};
+            GetTempPathW(MAX_PATH, temp);
+            installers[part] = std::filesystem::path(temp) / (part == 5 ? L"rockstche-vc_redist.x64.exe" : L"rockstche-dxwebsetup.exe");
+        }
+        EnableWindow(GetDlgItem(window, PartFirst + part), TRUE);
+        if (currentPage == 3) ShowParts(window);
+        SetStatus(window, *text, {});
         return 0;
     }
     case GameEnded: {
         StandbyOff();
         DWORD result = 0;
+        // Only a log of this start: an engine stopped before its first line leaves none.
+        auto started = (std::filesystem::file_time_type::min)();
         if (gameProcess) {
             GetExitCodeProcess(gameProcess, &result);
+            FILETIME created{}, exited{}, kernel{}, user{};
+            if (GetProcessTimes(gameProcess, &created, &exited, &kernel, &user)) {
+                started = std::filesystem::file_time_type(std::filesystem::file_time_type::duration(
+                    (static_cast<long long>(created.dwHighDateTime) << 32) | created.dwLowDateTime));
+            }
             CloseHandle(gameProcess);
             gameProcess = nullptr;
         }
         if (result != 0) {
-            wchar_t code[16]{};
-            swprintf_s(code, L"0x%08lX", result);
-            const std::wstring exitMessage = std::wstring(L"O motor do ROCKSTCHE foi encerrado. Código: ") + code +
-                L"\n\nUse Logs de erros para abrir a pasta dos registros. Se não houver um log novo, use Verificar e corrigir.";
+            const std::wstring exitMessage = EndedMessage(result, started);
             ShowWindow(window, SW_SHOW);
+            FillSettings(window);
             SetStatus(window, L"O motor foi encerrado. Confira os logs.", L"ERRO NO MOTOR");
             MessageBoxW(window, exitMessage.c_str(), L"ROCKSTCHE", MB_OK | MB_ICONERROR);
             return 0;
@@ -3110,6 +3746,13 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 NewProfile(window);
             } else if (id == VerifyButton) {
                 CheckAndFix(window, VerifyButton);
+            } else if (id == ScanButton) {
+                ShowParts(window);
+                SetStatus(window, L"Componentes conferidos agora.", {});
+            } else if (id == FetchAllButton) {
+                FetchPart(window, -1);
+            } else if (id >= PartFirst && id < PartFirst + PartCount) {
+                FetchPart(window, id - PartFirst);
             } else if (id == LogsButton || id == ErrorLogsButton) {
                 OpenFolder(ProfileFolder() / L"logs");
             } else if (id == SavesFolderButton) {
@@ -3188,6 +3831,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     ShowWindow(window, show);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        // The wheel over a closed list changed its choice unseen (and saved it):
+        // only an open one takes it.
+        if (message.message == WM_MOUSEWHEEL) {
+            wchar_t kind[16]{};
+            GetClassNameW(message.hwnd, kind, ARRAYSIZE(kind));
+            if (_wcsicmp(kind, L"ComboBox") == 0 && !SendMessageW(message.hwnd, CB_GETDROPPEDSTATE, 0, 0)) continue;
+        }
         if (!IsDialogMessageW(window, &message)) {
             TranslateMessage(&message);
             DispatchMessageW(&message);

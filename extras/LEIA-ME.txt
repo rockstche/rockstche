@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.24.0 para Windows (14/12/2026)
+﻿ROCKSTCHE 1.25.0 para Windows (15/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -19,6 +19,11 @@ COMO USAR
    O launcher confere os arquivos (baixa só o que falta), a pasta do jogo e ajustes do
    Windows, corrige sozinho o que for simples e diz o que você precisa fazer (BIOS, driver).
    As opções de tela, renderização e mouse ficam na aba Configurações e valem ao abrir o jogo.
+
+ABA COMPONENTES
+Mostra o que o ROCKSTCHE usa e o que falta no seu PC (motor, DirectX 12, FSR, DLSS, XeSS,
+Visual C++, DirectX antigo e o driver da placa). Clique em Baixar e depois em Instalar.
+O Visual C++ e o DirectX antigo são opcionais: o motor não precisa deles.
 
 DENTRO DO JOGO
 - F10: configurações do motor.

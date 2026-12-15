@@ -679,12 +679,14 @@ fn show(s: &State) {
 /// Keeps a change of an option the launcher sets (its variable `var`) for
 /// the next start: `RTCHE_JOGO_<var>=<text>` in the launcher's profile
 /// (`RTCHE_PROFILE_FILE`, which `rockstche play` names), which `play` puts
-/// over the launcher's own value; an empty text leaves the title's. The
-/// launcher drops the line when the player changes that setting there.
+/// over the launcher's own value; with no text (the default) the line goes,
+/// and the launcher's value is used again. The launcher takes the line into
+/// its own settings when it opens, and drops it when the player changes that
+/// setting there.
 fn keep_for_launcher(var: &str, text: Option<&str>) {
     let key = format!("RTCHE_JOGO_{var}");
-    let line = format!("{key}={}", text.unwrap_or(""));
-    rewrite_profile(|k| k == key, Some(&line));
+    let line = text.map(|text| format!("{key}={text}"));
+    rewrite_profile(|k| k == key, line.as_deref());
 }
 
 /// Drops every `RTCHE_JOGO_` line from the launcher's profile: the

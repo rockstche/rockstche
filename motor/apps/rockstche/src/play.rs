@@ -201,13 +201,19 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
     }
     // What F10 changed of the launcher's choices (`rockstche_hle::settings`
     // menu, `keep_for_launcher`): `RTCHE_JOGO_<variable>=<value>` in the
-    // profile, over the launcher's value; empty: the game's own settings.
+    // profile, over the launcher's value. An empty one (written by 1.24.0 and
+    // before for F10's "padrão") leaves the launcher's value: it took the
+    // size chosen there away while the launcher went on showing it.
     for (k, v) in text.lines().filter_map(|l| l.trim().strip_prefix("RTCHE_JOGO_")?.split_once('=')) {
         let (k, v) = (k.trim(), v.trim());
-        if k.starts_with("ROCKSTCHE_") {
+        if k.starts_with("ROCKSTCHE_") && !v.is_empty() {
             // SAFETY: nothing else runs yet.
-            unsafe {
-                if v.is_empty() { std::env::remove_var(k) } else { std::env::set_var(k, v) }
+            unsafe { std::env::set_var(k, v) };
+            // Another generator picked in F10 takes the place of XeSS's,
+            // which the launcher asks for and which would go before it.
+            if k == "ROCKSTCHE_FRAME_GENERATOR" {
+                // SAFETY: nothing else runs yet.
+                unsafe { std::env::remove_var("ROCKSTCHE_XESS_FG") };
             }
         }
     }
