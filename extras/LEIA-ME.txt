@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.26.0 para Windows (15/12/2026)
+﻿ROCKSTCHE 1.27.0 para Windows (15/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -35,11 +35,13 @@ DENTRO DO JOGO
 - Alt + Enter: troca entre janela e tela cheia.
 Os controles de teclado e mouse estão em GUIA-TECLADO-E-MOUSE.txt.
 
-MOD MENU (TESTE)
-Em Configurações → Controles há a opção "Mod Menu (teste)" (LDR Menu ou Z-ROX).
-O mod menu não vem no pacote: ele precisa estar instalado por você na pasta do jogo.
-Com ele ligado, as setas do teclado ficam só para o menu (1, 2, 3 e 4 fazem o direcional).
-Ainda em teste: às vezes um aperto anda duas linhas.
+MOD MENU (KEROSENE)
+O mod menu Kerosene já vem no pacote, ligado e em português. É só para o modo história.
+- Abra no jogo com F4 (no controle, RB + seta esquerda). Setas andam, Enter escolhe, Backspace volta.
+- F5: primeira pessoa. F8: esconde os avisos. F9: câmera livre. F11: voar. F12: criar e mover objetos.
+- Com ele ligado, as setas do teclado ficam só para o menu; o direcional do jogo continua nas teclas 1 a 4.
+- Para desligar: Configurações → Controles → Mod Menu → Desligado. Os seus outros mods continuam funcionando.
+- Dinheiro, roupas e personagem podem ficar gravados no save: guarde uma cópia antes de mexer.
 
 CHIMAS GEN (GERAÇÃO DE QUADROS PRÓPRIA, EM TESTE)
 A Chimas Gen é a geração de quadros feita pelo ROCKSTCHE: uma IA treinada só com
@@ -81,6 +83,8 @@ O QUE VEM NO PACOTE
   licença da NVIDIA (veja dlss\LEIA-ME-DLSS.txt). Não fazem parte do ROCKSTCHE nem da GPL.
   Este programa usa a tecnologia NVIDIA DLSS. NVIDIA e DLSS são marcas da NVIDIA Corporation.
 - save-70\: o save de 70% para testar.
+- mods\: o mod menu Kerosene 0.12.1 e o ViceHook, que o carrega. São projetos de terceiros, com
+  licença própria (MIT e outras, em mods\Kerosene\licencas). Não fazem parte do ROCKSTCHE.
 - chimasgen.bin: os pesos da IA Chimas Gen (geração de quadros própria do ROCKSTCHE).
 - fontes\: código-fonte do motor (fontes\motor) e do launcher (fontes\scarlett-launcher.cpp).
 

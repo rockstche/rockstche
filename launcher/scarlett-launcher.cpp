@@ -151,8 +151,8 @@ constexpr GraphicSetting Settings[] = {
      "RTCHE_JOGO_ROCKSTCHE_MOUSE_SCALE", 2, {{L"0.1", "0.1"}, {L"0.2", "0.2"}, {L"0.3", "0.3"}, {L"0.4", "0.4"}, {L"0.5", "0.5"}, {L"0.6", "0.6"}, {L"0.7", "0.7"}, {L"0.8", "0.8"}, {L"0.9", "0.9"}, {L"1.0 (normal)", "1.0"}, {L"1.25", "1.25"}, {L"1.5", "1.5"}, {L"1.75", "1.75"}, {L"2.0", "2.0"}, {L"2.5", "2.5"}, {L"3.0", "3.0"}, {L"3.5", "3.5"}, {L"4.0", "4.0"}, {L"4.5", "4.5"}, {L"5.0", "5.0"}, {L"5.5", "5.5"}, {L"6.0", "6.0"}}},
     {L"Inverter mouse Y", L"Mouse para cima olha para baixo. Também muda pelo F10.",
      "RTCHE_JOGO_ROCKSTCHE_MOUSE_INVERT_Y", 2, {{L"Não", "off"}, {L"Sim", "on"}}},
-    {L"Mod Menu (teste)", L"Menu de trapaças do modo história. F4 abre no jogo. Precisa da pasta zrox na pasta do jogo.",
-     "RTCHE_MODMENU", 2, {{L"Desligado", "0"}, {L"LDR Menu", "ldr"}, {L"Z-ROX", "zrox"}}},
+    {L"Mod Menu", L"Menu de trapaças do modo história. F4 abre no jogo (no controle, RB + seta esquerda). Já vem ligado; aqui você desliga.",
+     "RTCHE_MODMENU", 2, {{L"Desligado", "0"}, {L"Kerosene", "kerosene"}}},
 };
 constexpr int SettingCount = static_cast<int>(ARRAYSIZE(Settings));
 
@@ -2114,6 +2114,51 @@ void ImportSave(HWND window)
     SetStatus(window, L"Save importado. Já pode abrir o jogo.");
 }
 
+// The Kerosene mod menu comes in `mods` beside the launcher, where the engine
+// loads every .dll and .asi. It is on unless the player turns it off. Off, it must not load and the player's
+// own mods must: with nothing but Kerosene there the engine leaves the folder
+// alone (ROCKSTCHE_NO_MODS, the returned value); with other mods there only
+// Kerosene.asi is put aside. On, it is put back, and the first time its settings
+// come from settings-padrao.ini (an update never writes over the player's own).
+// `missing`: on, but its files are not there.
+bool PrepareModMenu(const std::filesystem::path& mods, bool on, bool& missing)
+{
+    namespace fs = std::filesystem;
+    std::error_code error;
+    const auto menu = mods / L"Kerosene.asi", aside = mods / L"Kerosene.asi.desligado";
+    missing = false;
+    if (on) {
+        if (!fs::exists(menu, error) && fs::exists(aside, error)) {
+            MoveFileExW(aside.c_str(), menu.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        missing = !fs::exists(menu, error) || !fs::exists(mods / L"ViceHook.dll", error);
+        const auto settings = mods / L"Kerosene" / L"settings.ini";
+        if (!fs::exists(settings, error)) {
+            fs::copy_file(mods / L"Kerosene" / L"settings-padrao.ini", settings, error);
+        }
+        return false;
+    }
+    if (!fs::exists(menu, error) && !fs::exists(aside, error)) return false;
+    // The engine's other mods folders too: ROCKSTCHE_NO_MODS stops all of them.
+    std::vector<fs::path> folders{mods, mods.parent_path().parent_path() / L"mods"};
+    wchar_t local[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) > 0) folders.push_back(fs::path(local) / L"rockstche" / L"mods");
+    bool others = false;
+    for (const auto& folder : folders) {
+        std::error_code none;
+        for (auto it = fs::directory_iterator(folder, none); !none && it != fs::directory_iterator(); it.increment(none)) {
+            const auto name = it->path().filename().wstring();
+            const auto kind = it->path().extension().wstring();
+            if (_wcsicmp(kind.c_str(), L".dll") != 0 && _wcsicmp(kind.c_str(), L".asi") != 0) continue;
+            if (_wcsicmp(name.c_str(), L"Kerosene.asi") != 0 && _wcsicmp(name.c_str(), L"ViceHook.dll") != 0) others = true;
+        }
+    }
+    if (others && fs::exists(menu, error)) {
+        MoveFileExW(menu.c_str(), aside.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    return !others;
+}
+
 void Launch(HWND window, bool preload)
 {
     const auto folder = LoadGameFolder();
@@ -2196,18 +2241,35 @@ void Launch(HWND window, bool preload)
     // A mod menu loader beside the engine runs before the engine's own code, so
     // what it reads comes from here: ROCKSTCHE_MODMENU, and the NAME=VALUE lines
     // of modmenu-env.txt beside the launcher ("{menu}" becomes the choice),
-    // set with the mod menu on and cleared with it off.
+    // set with the mod menu on and cleared with it off. "[0] NAME=VALUE" is the
+    // other way round: set with the mod menu off, cleared with it on.
     std::wstring modMenu;
+    bool modChosen = false;
     for (int i = 0; i < SettingCount; ++i) {
         if (strcmp(Settings[i].key, "RTCHE_MODMENU") != 0) continue;
         const auto selected = SendMessageW(GetDlgItem(window, GraphicsFirst + i), CB_GETCURSEL, 0, 0);
-        if (selected > 0 && strcmp(Settings[i].options[selected - 1].value, "0") != 0) {
+        // Never chosen: on.
+        if (selected <= 0) modMenu = L"kerosene";
+        else if (strcmp(Settings[i].options[selected - 1].value, "0") != 0) {
             const char* value = Settings[i].options[selected - 1].value;
             modMenu.assign(value, value + strlen(value));
+            modChosen = true;
         }
     }
-    const bool modOn = !preload && !modMenu.empty();
+    // ABRIR-MODO-SEGURO.cmd opens the game without it.
+    if (GetEnvironmentVariableW(L"ROCKSTCHE_SEM_MODMENU", nullptr, 0) > 0) modMenu.clear();
+    bool modOn = !preload && !modMenu.empty();
+    bool menuMissing = false;
+    const bool noMods = PrepareModMenu(LauncherFolder() / L"mods", modOn, menuMissing);
+    if (menuMissing) modOn = false;
     SetEnvironmentVariableW(L"ROCKSTCHE_MODMENU", modOn ? modMenu.c_str() : nullptr);
+    SetEnvironmentVariableW(L"ROCKSTCHE_NO_MODS", noMods ? L"1" : nullptr);
+    if (menuMissing && modChosen) {
+        MessageBoxW(window, L"O Mod Menu está ligado, mas os arquivos do Kerosene não estão na pasta mods "
+                            L"(o antivírus pode ter tirado). O jogo abre sem o menu.\n\n"
+                            L"Para ter o menu, baixe de novo o pacote completo no GitHub.",
+                    L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
+    }
     {
         wchar_t self[MAX_PATH]{};
         GetModuleFileNameW(nullptr, self, MAX_PATH);
@@ -2215,11 +2277,13 @@ void Launch(HWND window, bool preload)
         for (std::string line; std::getline(lines, line);) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             // "[menu] NAME=VALUE": only for that choice.
+            bool wanted = modOn;
             if (!line.empty() && line[0] == '[') {
                 const auto close = line.find(']');
                 if (close == std::string::npos) continue;
                 const std::wstring tag(line.begin() + 1, line.begin() + close);
-                if (modOn && tag != modMenu) continue;
+                if (tag == L"0") wanted = !modOn;
+                else if (modOn && tag != modMenu) continue;
                 line.erase(0, line.find_first_not_of(' ', close + 1));
             }
             const auto equals = line.find('=');
@@ -2227,7 +2291,7 @@ void Launch(HWND window, bool preload)
             const std::wstring name(line.begin(), line.begin() + equals);
             std::wstring value(line.begin() + equals + 1, line.end());
             if (const auto at = value.find(L"{menu}"); at != std::wstring::npos) value.replace(at, 6, modMenu);
-            SetEnvironmentVariableW(name.c_str(), modOn ? value.c_str() : nullptr);
+            SetEnvironmentVariableW(name.c_str(), wanted ? value.c_str() : nullptr);
         }
     }
     // The RTche engine reads its settings (RTCHE_*) from the profile itself.
@@ -2656,6 +2720,7 @@ void Accent(Gdiplus::Graphics& g, float x, float y, float w, float h)
 // 10 GB or more the game's own, 7 GB or more half, else a third).
 std::wstring DefaultLabel(const char* key)
 {
+    if (strcmp(key, "RTCHE_MODMENU") == 0) return L"Kerosene (padrão)";
     if (strcmp(key, "RTCHE_TEXTURAS") != 0) return L"Padrão";
     static const unsigned long long vram = CardMemoryMB();
     if (vram == 0) return L"Automático";
