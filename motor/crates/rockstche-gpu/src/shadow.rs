@@ -1484,6 +1484,9 @@ impl Drop for Shadow {
         if self.pieces {
             return;
         }
+        // The host destroys it on a thread of its own: destroying is a call
+        // into the kernel, and this may be a list's translation.
+        crate::streamload::let_go(&self.buffer);
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         let window = self.window;
@@ -2234,7 +2237,15 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
+        let mut slab = None;
+        // The shared heaps first (made ahead on a small card); past their
+        // bound, the small ones of `crate::copyheaps`.
+        let buffer = crate::ownedslab::uploaded_buffer(size)
+            .map(|(buffer, placed)| {
+                slab = Some(placed);
+                buffer
+            })
+            .or_else(|| crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size)))
             .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?;
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2243,6 +2254,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)

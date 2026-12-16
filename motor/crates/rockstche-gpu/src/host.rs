@@ -13301,6 +13301,9 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    stutters: crate::streamload::Stutters,
+    /// The draws counted at the frame before.
+    drawn_before: u64,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -13318,6 +13321,8 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            stutters: Default::default(),
+            drawn_before: crate::draw::drawn(),
             caption: None,
             plots: Plots::new(),
         }
@@ -13361,6 +13366,9 @@ impl Meter {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let drawn = crate::draw::drawn();
+            let draws = drawn.wrapping_sub(std::mem::replace(&mut self.drawn_before, drawn));
+            self.stutters.frame(now - before, draws);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "rockstche_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -14560,6 +14568,7 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let began = std::time::Instant::now();
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
             self.device.CreateCommittedResource(
@@ -14571,6 +14580,7 @@ impl Host {
                 &mut buffer,
             )
         };
+        crate::streamload::committed(began.elapsed());
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);

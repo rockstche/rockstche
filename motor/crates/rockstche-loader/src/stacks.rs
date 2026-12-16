@@ -123,6 +123,28 @@ pub fn dump_stacks() {
     }
 }
 
+/// Logs where the threads that translate lists, and the thread `waiting` for
+/// them since `ms`, are now: the first frames of each as `module+rva`.
+pub fn say_list_stacks(waiting: u32, ms: u64) {
+    for id in other_threads() {
+        // SAFETY: opens a thread of our own process.
+        let thread = unsafe {
+            OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id)
+        };
+        if thread.is_null() {
+            continue;
+        }
+        let name = name_of(thread);
+        if id == waiting || name.starts_with("rockstche-list-") {
+            let (frames, (priority, _)) = frames_of(thread);
+            let at: Vec<String> = frames.into_iter().take(48).map(|pc| locate(pc as usize)).collect();
+            tracing::info!(ms, thread = name, waits = id == waiting, priority, "stutter: {}", at.join(" < "));
+        }
+        // SAFETY: we opened it.
+        unsafe { CloseHandle(thread) };
+    }
+}
+
 /// The thread's frames and its current and base scheduling priority (0-31).
 fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);

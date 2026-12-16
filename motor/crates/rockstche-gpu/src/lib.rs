@@ -23,6 +23,7 @@ mod cullfirst;
 mod drivercache;
 mod ownedslab;
 mod mip_bias;
+pub mod streamload;
 mod submitahead;
 mod allocators;
 mod amdgen;

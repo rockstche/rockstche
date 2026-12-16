@@ -95,7 +95,13 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 /// The launch names a budget of the card's memory (`rockstche run
 /// --card-budget`), in bytes: it takes the place of the system's where it
 /// is lower. Call before the title runs.
+/// `ROCKSTCHE_CARD_BUDGET` (in MB) says it where the launch does not: for a
+/// run on a large card that is to behave as a small one.
 pub fn ask(budget: Option<u64>) {
+    let budget = budget.or_else(|| {
+        let mb: u64 = std::env::var("ROCKSTCHE_CARD_BUDGET").ok()?.trim().parse().ok()?;
+        (mb > 0).then(|| mb << 20)
+    });
     ASKED.store(budget.unwrap_or(0), Relaxed);
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
@@ -294,6 +300,17 @@ pub(crate) fn pack_copies() -> bool {
             *BY_CARD.get_or_init(|| packs_on(crate::host::host().is_some_and(|h| h.is_amd()), f.budget))
         }),
     })
+}
+
+/// Whether the card has room for heaps shared by copies of differing lives
+/// (`crate::ownedslab`): a budget of [`SHARE_UNDER`] or more.
+pub(crate) fn roomy() -> bool {
+    // By the first figures there are, and then for the run, as [`share_pool`].
+    static ROOMY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match ROOMY.get() {
+        Some(&roomy) => roomy,
+        None => figures().is_some_and(|f| *ROOMY.get_or_init(|| f.budget >= SHARE_UNDER)),
+    }
 }
 
 /// [`pack_copies`]' rule by the card: an AMD card's, with a budget under

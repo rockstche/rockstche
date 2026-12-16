@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.28.0 para Windows (15/12/2026)
+﻿ROCKSTCHE 1.29.0 para Windows (15/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -33,8 +33,9 @@ O launcher não atualiza sozinho: ele só confere se há versão nova e mostra n
 Se o jogo está rodando bem, você pode ficar na versão atual e atualizar quando quiser.
 
 SE O JOGO CAIR OU PISCAR DEPOIS DE ATUALIZAR
-Feche tudo e abra pelo ABRIR-MODO-SEGURO.cmd (nesta pasta). Ele desliga a escrita direta na
-memória da placa e a segunda fila da placa, as novidades da 1.26.0. Se melhorar, mande o log.
+Feche tudo e abra pelo ABRIR-MODO-SEGURO.cmd (nesta pasta). Ele desliga as novidades da 1.26.0
+(escrita direta na memória da placa e segunda fila) e da 1.29.0 (memória das cópias, carregamento
+do mundo e nitidez das texturas), e abre sem o mod menu. Se melhorar, mande o log.
 
 DENTRO DO JOGO
 - F10: configurações do motor.

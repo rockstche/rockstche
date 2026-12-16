@@ -30,6 +30,17 @@ pub(crate) fn args() -> Option<Result<Vec<String>>> {
     (args.get(1).map(String::as_str) == Some("play")).then(|| prepare(&args))
 }
 
+/// The PC's RAM in GiB (what Windows can use, so a little under the sticks').
+fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in, its size said.
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut m) != 0).then_some(m.ullTotalPhys >> 30)
+    }
+}
+
 fn prepare(args: &[String]) -> Result<Vec<String>> {
     let game = PathBuf::from(args.get(2).context("play: the game's executable is missing")?);
     let preload_only = args.iter().any(|a| a == "--preload-only");
@@ -148,6 +159,36 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
     set("ROCKSTCHE_MOUSE_INVERT_Y", if get("RTCHE_INVERT").as_deref() == Some("1") { "1" } else { "0" });
     // Never coarser textures than the game asks for.
     set("ROCKSTCHE_TEXTURE_DETAIL", "0");
+    // Ground, roads and plants stay sharp at an angle and farther away. The
+    // farther distance asks for more texture memory: cards of 12 GB on only.
+    // A value the player set outside (or RTCHE_JOGO_ROCKSTCHE_*) wins.
+    if std::env::var_os("ROCKSTCHE_ANISOTROPY").is_none() {
+        set("ROCKSTCHE_ANISOTROPY", "16");
+    }
+    if std::env::var_os("ROCKSTCHE_TEX_DISTANCE").is_none()
+        && std::env::var("RTCHE_VRAM_MB").ok().and_then(|mb| mb.parse::<u64>().ok()).is_some_and(|mb| mb >= 11264)
+    {
+        set("ROCKSTCHE_TEX_DISTANCE", "1.5");
+    }
+    // The world loads ahead of a fast car: more room for what is being unpacked
+    // (the console's is 32 MB) and the loading's threads above the normal
+    // priority, letting go while a frame waits. Not on NVIDIA, not tried there.
+    if std::env::var("RTCHE_GPU_NVIDIA").as_deref() != Ok("1") {
+        let staging = match total_ram_gib() {
+            Some(gb) if gb >= 24 => "256",
+            Some(gb) if gb >= 14 => "128",
+            _ => "64",
+        };
+        for (name, value) in [
+            ("ROCKSTCHE_DSTORAGE_STAGING_MB", staging),
+            ("ROCKSTCHE_DSTORAGE_PRIORITY", "above"),
+            ("ROCKSTCHE_DSTORAGE_YIELD_MS", "4"),
+        ] {
+            if std::env::var_os(name).is_none() {
+                set(name, value);
+            }
+        }
+    }
     // The launcher's "Memória de texturas": the title's budget for streamed
     // textures in MB, or "jogo" for its own; "Padrão" (no line): automatic
     // by the card's memory (rockstche-gpu's pager).

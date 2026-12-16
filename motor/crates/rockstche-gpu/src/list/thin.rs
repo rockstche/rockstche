@@ -710,6 +710,9 @@ fn start() {
         let worker = move || {
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
+            if boost_prio {
+                crate::streamload::translator();
+            }
             if fast_cores {
                 crate::host::frame_thread();
             }
@@ -826,6 +829,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     if !pending.is_empty() {
+        let waits = crate::streamload::Submission::begin();
         // Promote every queued recording in this blocking submission to the
         // front of `READY` (preserving batch order) and immediately claim one
         // for this thread if available.
@@ -883,7 +887,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 target.waiters.fetch_add(1, AcqRel);
                 let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
                 target.waiters.fetch_sub(1, Release);
-                drop(res);
+                let late = res.map_or(true, |(_, r)| r.timed_out());
+                if late {
+                    waits.hurry();
+                }
             }
         }
     }
@@ -951,12 +958,12 @@ thread_local! {
 
 /// A rewrite of a global table under way on this thread (not `Send`: the locks
 /// it takes are the thread's).
-pub(crate) struct Rewriting(std::marker::PhantomData<*const ()>);
+pub(crate) struct Rewriting(std::marker::PhantomData<*const ()>, Option<crate::streamload::Raised>);
 
 impl Rewriting {
     fn begin() -> Self {
         REWRITING.set(true);
-        Rewriting(std::marker::PhantomData)
+        Rewriting(std::marker::PhantomData, Some(crate::streamload::raised()))
     }
 }
 
@@ -965,6 +972,8 @@ impl Drop for Rewriting {
         REWRITING.set(false);
         LOCKED.set(0);
         HELD.with_borrow_mut(Vec::clear);
+        // Only once the locks are let go.
+        drop(self.1.take());
     }
 }
 

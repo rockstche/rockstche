@@ -54,7 +54,7 @@ impl Fields {
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                raised_anisotropy(reduction << 7 | filter, self.anisotropy).clamp(1, 16)
             } else {
                 1
             },
@@ -71,6 +71,51 @@ impl Fields {
     }
 }
 
+/// `ROCKSTCHE_ANISOTROPY` (2 to 16): a sampler the title made anisotropic and
+/// plain (no comparison, minimum or maximum) filters with at least this, so the
+/// ground and the roads stay sharp at an angle. Unset or another value: the
+/// title's own. Read once, at the first sampler made.
+/// Adapted from another port of the same code, GPL-3.
+fn raised_anisotropy(filter: u32, anisotropy: u32) -> u32 {
+    static AT_LEAST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let at_least = *AT_LEAST.get_or_init(|| {
+        let at_least = anisotropy_asked(std::env::var("ROCKSTCHE_ANISOTROPY").ok().as_deref());
+        tracing::info!(at_least, "samplers: anisotropic samplers filter with at least this (0: the title's own; ROCKSTCHE_ANISOTROPY)");
+        at_least
+    });
+    raised(filter, anisotropy, at_least)
+}
+
+/// The least anisotropy a switch's text asks for (0: the title's own).
+fn anisotropy_asked(text: Option<&str>) -> u32 {
+    text.map_or("", str::trim)
+        .trim_end_matches(['x', 'X'])
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (2..=16).contains(n))
+        .unwrap_or(0)
+}
+
+/// [`raised_anisotropy`] for a given `at_least` (0: off).
+fn raised(filter: u32, anisotropy: u32, at_least: u32) -> u32 {
+    // Anisotropic with a linear or a point mip filter, plain reduction.
+    if at_least == 0 || !matches!(filter, 0x55 | 0x54) {
+        return anisotropy;
+    }
+    anisotropy.max(at_least).min(16)
+}
+
+/// The console adds a second level bias to the first (a signed 1.4 field, -2 to
+/// 31/16); left out, textures that rely on it are sampled a level too blurry.
+/// Adapted from another port of the same code, GPL-3.
+fn level_bias(primary: f32, secondary: f32) -> f32 {
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let primary = finite(primary);
+    let secondary = finite(secondary).clamp(-2.0, 31.0 / 16.0);
+    let sum = if secondary == 0.0 { primary } else { primary + secondary };
+    sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -85,10 +130,39 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: level_bias(f(11), f(12)),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
     .host()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_two_level_biases_add() {
+        let mut words = [0u32; 27];
+        for (primary, secondary, expected) in
+            [(0.0f32, -1.5f32, -1.5), (-0.25, -2.0, -2.25), (1.0, 3.0, 2.9375), (f32::NAN, -4.0, -2.0), (0.5, f32::INFINITY, 0.5)]
+        {
+            words[11] = primary.to_bits();
+            words[12] = secondary.to_bits();
+            assert_eq!(console(&words).MipLODBias, expected);
+        }
+    }
+
+    #[test]
+    fn only_plain_anisotropic_samplers_are_raised() {
+        assert_eq!(raised(0x55, 2, 16), 16);
+        assert_eq!(raised(0x55, 8, 4), 8);
+        assert_eq!(raised(0x55, 4, 0), 4);
+        assert_eq!(raised(0xD5, 2, 16), 2);
+        assert_eq!(raised(0x15, 1, 16), 1);
+        assert_eq!(anisotropy_asked(Some("16x")), 16);
+        assert_eq!(anisotropy_asked(Some("1")), 0);
+        assert_eq!(anisotropy_asked(None), 0);
+    }
 }

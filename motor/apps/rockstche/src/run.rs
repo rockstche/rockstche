@@ -187,6 +187,7 @@ pub fn run(
     reserve_ram();
     // Every thread's stack when the title stops for good (the stall observer).
     rockstche_hle::modules::d3d12x::stacks_at_stall(rockstche_loader::dump_stacks);
+    rockstche_gpu::streamload::watch(rockstche_loader::say_list_stacks);
     rockstche_loader::profile_on_schedule();
     #[cfg(feature = "diagnostics")]
     diagnostics();

@@ -214,7 +214,24 @@ fn effective_block_value(
     if key == "taa" && external_upscaler_active && !keep_taa {
         return Some(0.0);
     }
+    if key == "tex_lod_scale_global" {
+        return tex_distance_default();
+    }
     None
+}
+
+/// `ROCKSTCHE_TEX_DISTANCE` (0.25 to 4): the texture detail distance while the
+/// menu's own choice is "default". Unset: the title's.
+fn tex_distance_default() -> Option<f64> {
+    static ASKED: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("ROCKSTCHE_TEX_DISTANCE")
+            .ok()?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| (0.25..=4.0).contains(v))
+    })
 }
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {

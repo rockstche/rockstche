@@ -561,7 +561,13 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::info!(
+            workers = started,
+            staging_mb = staging_override().unwrap_or(STAGING) >> 20,
+            priority = std::env::var("ROCKSTCHE_DSTORAGE_PRIORITY").as_deref().unwrap_or("normal"),
+            yield_ms = yield_cap().as_millis() as u64,
+            "dstorage: workers"
+        );
         #[cfg(feature = "diagnostics")]
         rockstche_gpu::on_report(stats::report);
     });
@@ -593,8 +599,41 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// `ROCKSTCHE_DSTORAGE_PRIORITY=above`: the workers run above the normal
+/// priority, so the world's pieces do not arrive late behind the title's own
+/// threads (a car going fast outruns the loading). Unset: normal.
+/// This and [`yield_cap`]: adapted from another port of the same code, GPL-3.
+#[cfg(windows)]
+fn raise_worker() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    if std::env::var("ROCKSTCHE_DSTORAGE_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("above")) {
+        // SAFETY: the pseudo-handle of this worker.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    }
+}
+
+/// `ROCKSTCHE_DSTORAGE_YIELD_MS` (at most 20; unset: off): how long a worker
+/// between two reads leaves the processors to the threads a submission of the
+/// title waits for. Reads are only delayed, never dropped or reordered.
+fn yield_cap() -> std::time::Duration {
+    static CAP: OnceLock<std::time::Duration> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let ms = std::env::var("ROCKSTCHE_DSTORAGE_YIELD_MS").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        std::time::Duration::from_millis(ms.unwrap_or(0).min(20))
+    })
+}
+
+fn yield_to_translators() {
+    let end = std::time::Instant::now() + yield_cap();
+    while rockstche_gpu::streamload::submitting() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_micros(250));
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    #[cfg(windows)]
+    raise_worker();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -614,12 +653,19 @@ fn work(scheduler: &'static Scheduler) {
             rockstche_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        rockstche_gpu::streamload::read(u64::from(job.request.destination_size.max(job.request.source_size)));
         lanes = scheduler.lock();
+        rockstche_gpu::streamload::waiting(lanes.lanes.values().map(|l| l.reads.len()).sum());
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+        if !yield_cap().is_zero() && rockstche_gpu::streamload::submitting() {
+            drop(lanes);
+            yield_to_translators();
+            lanes = scheduler.lock();
+        }
     }
 }
 
@@ -639,6 +685,7 @@ impl Lanes {
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             stats::refused();
+            rockstche_gpu::streamload::refused();
             return None;
         }
         let (seq, request, queued, into) = lane.reads.pop_front()?;
