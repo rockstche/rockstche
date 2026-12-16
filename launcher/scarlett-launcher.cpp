@@ -51,6 +51,7 @@ constexpr int VerifyButton = 120;
 constexpr int ShaderDiskCombo = 121;
 constexpr int ScanButton = 122;
 constexpr int FetchAllButton = 123;
+constexpr int UpdateButton = 124;
 // The Componentes page's rows: one button each.
 constexpr int PartFirst = 431;
 constexpr int PartCount = 8;
@@ -561,13 +562,24 @@ constexpr UINT GameEnded = WM_APP + 1;
 
 // Updates. At start, the latest release on GitHub (its public list of
 // versions: nothing about the player is sent) is compared with versao.txt
-// beside the launcher. A newer one is offered; its small update zip
+// beside the launcher. Nothing is installed or asked by itself: the button
+// "Atualizar jogo" says whether there is a newer one, and a click on it takes
+// it. Its small update zip
 // (rockstche-atualizacao-v<version>.zip: only what changes between versions)
 // is downloaded and unpacked over this folder by a script that waits for the
 // launcher to close and then opens it again. Saves, profiles and settings live
 // in %LOCALAPPDATA% and stay as they are.
 constexpr UINT UpdateFound = WM_APP + 2;
 struct UpdateInfo { std::wstring version; std::wstring url; };
+// No newer version (wParam 1), or no answer (0).
+constexpr UINT UpdateNone = WM_APP + 24;
+// What the update button says ([`ShowUpdateState`]).
+enum class UpdateState { Checking, Current, Available, Unknown, Downloading };
+UpdateState updateState = UpdateState::Checking;
+// The version and package of UpdateState::Available.
+UpdateInfo updateInfo;
+// A click asked for the check (it answers with a status line).
+bool updateAsked = false;
 // The project's stars on GitHub (shown in the top bar; -1: not known yet),
 // and the window asking for one (`ShowStarAsk`).
 constexpr UINT StarsFound = WM_APP + 3;
@@ -644,16 +656,15 @@ DWORD WINAPI CheckForUpdate(LPVOID parameter)
         }
     }
     if (VersionParts(local).empty()) {
-        PostMessageW(window, AskStar, 0, 0);
+        PostMessageW(window, UpdateNone, 0, 0);
         return 0;
     }
     const auto json = std::filesystem::path(temp) / L"rockstche-versoes.json";
     // A fresh answer each time (the query keeps a cached one from being used).
     const std::wstring url = L"https://api.github.com/repos/rockstche/rockstche/releases/latest?t=" +
                              std::to_wstring(GetTickCount64());
-    // No update offered: the star request may show instead.
     if (FAILED(URLDownloadToFileW(nullptr, url.c_str(), json.c_str(), 0, nullptr))) {
-        PostMessageW(window, AskStar, 0, 0);
+        PostMessageW(window, UpdateNone, 0, 0);
         return 0;
     }
     std::ifstream input(json, std::ios::binary);
@@ -661,9 +672,8 @@ DWORD WINAPI CheckForUpdate(LPVOID parameter)
     input.close();
     DeleteFileW(json.c_str());
     const std::wstring remote = JsonValue(text, "tag_name");
-    if (!(VersionParts(local) < VersionParts(remote)) ||
-        text.find("rockstche-atualizacao-") == std::string::npos) {
-        PostMessageW(window, AskStar, 0, 0);
+    if (!(VersionParts(local) < VersionParts(remote))) {
+        PostMessageW(window, UpdateNone, VersionParts(remote).empty() ? 0 : 1, 0);
         return 0;
     }
     for (size_t at = text.find("\"browser_download_url\""); at != std::string::npos;
@@ -672,9 +682,11 @@ DWORD WINAPI CheckForUpdate(LPVOID parameter)
         if (asset.find(L"rockstche-atualizacao-") != std::wstring::npos) {
             const std::wstring shown = remote.size() > 1 && (remote[0] == L'v' || remote[0] == L'V') ? remote.substr(1) : remote;
             PostMessageW(window, UpdateFound, 0, reinterpret_cast<LPARAM>(new UpdateInfo{shown, asset}));
-            break;
+            return 0;
         }
     }
+    // A newer version with no update package (yet).
+    PostMessageW(window, UpdateNone, 0, 0);
     return 0;
 }
 
@@ -750,16 +762,42 @@ DWORD WINAPI DownloadUpdate(LPVOID parameter)
 
 bool UpdateDownloading = false;
 
+// The update button says where things stand; while it works it cannot be clicked.
+void ShowUpdateState(HWND window, UpdateState state, int percent = -1)
+{
+    updateState = state;
+    std::wstring label;
+    switch (state) {
+    case UpdateState::Checking: label = L"Procurando..."; break;
+    case UpdateState::Current: label = L"Jogo atualizado"; break;
+    case UpdateState::Available: label = L"Atualizar jogo (" + updateInfo.version + L")"; break;
+    case UpdateState::Unknown: label = L"Verificar atualização"; break;
+    case UpdateState::Downloading: label = percent < 0 ? L"Baixando..." : L"Baixando " + std::to_wstring(percent) + L"%"; break;
+    }
+    HWND button = GetDlgItem(window, UpdateButton);
+    SetWindowTextW(button, label.c_str());
+    EnableWindow(button, state != UpdateState::Checking && state != UpdateState::Downloading);
+    InvalidateRect(button, nullptr, FALSE);
+}
+
+// Looks for a newer version, on a thread of its own.
+void StartUpdateCheck(HWND window)
+{
+    ShowUpdateState(window, UpdateState::Checking);
+    if (HANDLE check = CreateThread(nullptr, 0, CheckForUpdate, window, 0, nullptr)) CloseHandle(check);
+    else ShowUpdateState(window, UpdateState::Unknown);
+}
+
+// A click on the button took the update: said once what it brings, then done.
 void ApplyUpdate(HWND window, const UpdateInfo& info)
 {
     if (UpdateDownloading) return;
-    const std::wstring ask = L"Há uma versão nova do ROCKSTCHE: " + info.version +
-        L".\n\nAtualizar agora? Baixa só o que mudou e o launcher abre de novo sozinho.\n"
-        L"Saves, perfis e configurações ficam como estão.";
-    if (MessageBoxW(window, ask.c_str(), L"ROCKSTCHE - atualização", MB_YESNO | MB_ICONINFORMATION) != IDYES) {
-        SetStatus(window, L"Versão " + info.version + L" disponível: abra o launcher de novo para atualizar.", {});
-        return;
-    }
+    const std::wstring ask = L"Atualizar o ROCKSTCHE " + (appVersion.empty() ? std::wstring() : L"de " + appVersion + L" ") +
+        L"para " + info.version + L"?\n\n"
+        L"Baixa só o que mudou e o launcher abre de novo sozinho. Saves, perfis e configurações ficam como estão.\n\n"
+        L"Depois de atualizar, os shaders podem precisar ser preparados de novo, e isso pode demorar. "
+        L"Se o jogo está rodando bem, você pode ficar na versão atual e atualizar quando quiser.";
+    if (MessageBoxW(window, ask.c_str(), L"ROCKSTCHE - atualização", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
     if (VictoryIsRunning()) {
         MessageBoxW(window, L"Feche o jogo antes de atualizar.", L"ROCKSTCHE", MB_OK | MB_ICONINFORMATION);
         return;
@@ -770,10 +808,12 @@ void ApplyUpdate(HWND window, const UpdateInfo& info)
     auto* job = new UpdateJob{window, info, std::filesystem::path(temp) / L"rockstche-atualizacao.zip"};
     DeleteFileW(job->zip.c_str());
     UpdateDownloading = true;
+    ShowUpdateState(window, UpdateState::Downloading);
     if (HANDLE thread = CreateThread(nullptr, 0, DownloadUpdate, job, 0, nullptr)) {
         CloseHandle(thread);
     } else {
         UpdateDownloading = false;
+        ShowUpdateState(window, UpdateState::Available);
         delete job;
         SetStatus(window, L"A atualização não foi baixada.", {});
     }
@@ -783,8 +823,9 @@ void ApplyUpdate(HWND window, const UpdateInfo& info)
 void FinishUpdate(HWND window, bool downloaded, std::unique_ptr<UpdateJob> job)
 {
     UpdateDownloading = false;
+    ShowUpdateState(window, UpdateState::Available);
     if (!downloaded) {
-        MessageBoxW(window, L"Não consegui baixar a atualização. Confira a internet e abra o launcher de novo.",
+        MessageBoxW(window, L"Não consegui baixar a atualização. Confira a internet e clique em Atualizar de novo.",
                     L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
         SetStatus(window, L"A atualização não foi baixada.", {});
         return;
@@ -792,7 +833,7 @@ void FinishUpdate(HWND window, bool downloaded, std::unique_ptr<UpdateJob> job)
     while (VictoryIsRunning()) {
         if (MessageBoxW(window, L"A atualização foi baixada. Feche o jogo e clique em OK para instalar.",
                         L"ROCKSTCHE", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK) {
-            SetStatus(window, L"Atualização baixada: abra o launcher de novo com o jogo fechado.", {});
+            SetStatus(window, L"Atualização não instalada: feche o jogo e clique em Atualizar de novo.", {});
             return;
         }
     }
@@ -2994,8 +3035,10 @@ void Paint(HWND window, HDC target)
         const bool found = GameFolderFound();
         const std::wstring title = !statusTitle.empty() ? statusTitle : found ? L"PRONTO PARA JOGAR" : L"ESCOLHA A PASTA DO JOGO";
         Accent(g, 24, bottom + 26, 4, 38);
-        Txt(g, title, Gdiplus::RectF(42, bottom + 22, 760, 22), 14.5f, 2, found || !statusTitle.empty() ? Foreground : Amber);
-        Txt(g, statusText, Gdiplus::RectF(42, bottom + 46, 780, 22), 13.0f, 0, Grey);
+        Txt(g, title, Gdiplus::RectF(42, bottom + 16, 425, 22), 14.5f, 2, found || !statusTitle.empty() ? Foreground : Amber);
+        // Two lines: the buttons begin at 482.
+        Txt(g, statusText, Gdiplus::RectF(42, bottom + 38, 425, 40), 13.0f, 0, Grey,
+            Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentNear, true);
     }
     BitBlt(target, 0, 0, ClientW, ClientH, dc, 0, 0, SRCCOPY);
     SelectObject(dc, previous);
@@ -3219,10 +3262,13 @@ void DrawButton(const DRAWITEMSTRUCT& item)
             Gdiplus::GraphicsPath shape;
             RoundedRect(shape, x, y, w, h, kind == Kind::Primary ? 16.0f : 14.0f);
             const Gdiplus::Color white(255, 255, 255), black(0, 0, 0);
+            // An update waiting is filled as the big button; none, a quiet green rim.
+            const bool waiting = id == UpdateButton && updateState == UpdateState::Available;
+            const bool current = id == UpdateButton && updateState == UpdateState::Current;
             if (disabled) {
                 Gdiplus::SolidBrush grey(Gc(RGB(38, 50, 60)));
                 canvas.FillPath(&grey, &shape);
-            } else if (kind == Kind::Primary) {
+            } else if (kind == Kind::Primary || waiting) {
                 const float light = hover ? 0.18f : 0.0f, dark = pressed ? 0.22f : 0.0f;
                 const Gdiplus::Color colours[] = {
                     Mix(Mix(Gdiplus::Color(237, 28, 36), white, light), black, dark),
@@ -3246,7 +3292,8 @@ void DrawButton(const DRAWITEMSTRUCT& item)
                 Gdiplus::LinearGradientBrush rim(Gdiplus::PointF(x, 0), Gdiplus::PointF(x + w, 0), Gdiplus::Color(237, 28, 36), Gdiplus::Color(255, 179, 71));
                 SetBrandColours(rim);
                 Gdiplus::Pen edge(&rim, hover ? 2.0f : 1.3f);
-                canvas.DrawPath(&edge, &shape);
+                Gdiplus::Pen calm(Gdiplus::Color(72, 168, 110), hover ? 2.0f : 1.3f);
+                canvas.DrawPath(current ? &calm : &edge, &shape);
             }
             if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT)) {
                 Gdiplus::GraphicsPath inner;
@@ -3257,7 +3304,7 @@ void DrawButton(const DRAWITEMSTRUCT& item)
             }
             Gdiplus::RectF text(0, pressed ? 1.0f : 0.0f, fw, fh);
             Txt(canvas, label, text, kind == Kind::Primary ? 19.0f : 14.5f, kind == Kind::Primary ? 2 : 1,
-                disabled ? RGB(110, 128, 140) : kind == Kind::Primary || hover ? RGB(255, 255, 255) : Foreground,
+                disabled ? RGB(110, 128, 140) : kind == Kind::Primary || waiting || hover ? RGB(255, 255, 255) : Foreground,
                 Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
             break;
         }
@@ -3272,7 +3319,7 @@ void DrawButton(const DRAWITEMSTRUCT& item)
 bool IsButton(int id)
 {
     return id == PlayButton || id == PreloadButton || id == ImportSaveButton || id == BrowseButton ||
-           id == NewProfileButton || id == LogsButton || id == SavesFolderButton || id == ErrorLogsButton || id == VerifyButton ||
+           id == NewProfileButton || id == LogsButton || id == SavesFolderButton || id == ErrorLogsButton || id == UpdateButton || id == VerifyButton ||
            id == ScanButton || id == FetchAllButton || (id >= PartFirst && id < PartFirst + PartCount) ||
            (id >= TabFirst && id < TabFirst + TabCount) || (id >= SideFirst && id < SideFirst + SideCount) ||
            (id >= LinkProfiles && id <= LinkFolder);
@@ -3529,7 +3576,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                             ClientW - 330, BottomY + 16, 306, 58, PlayButton), BarBack);
         // Always too: the logs' folder, for whoever is asked for them.
         SetUnder(AddControl(window, L"BUTTON", L"Logs de erros", WS_TABSTOP | BS_OWNERDRAW,
-                            ClientW - 330 - 186, BottomY + 23, 170, 44, ErrorLogsButton), BarBack);
+                            ClientW - 330 - 368, BottomY + 23, 140, 44, ErrorLogsButton), BarBack);
+        // Between them: whether there is an update, taken only by a click.
+        SetUnder(AddControl(window, L"BUTTON", L"", WS_TABSTOP | BS_OWNERDRAW,
+                            ClientW - 330 - 218, BottomY + 23, 204, 44, UpdateButton), BarBack);
         try { FillProfiles(window); } catch (const std::exception&) {}
         gpuName = GraphicsCardName();
         DefaultStatus();
@@ -3543,7 +3593,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             appVersion.assign(line.begin(), line.end());
         }
         PostMessageW(window, ShowUpdateNotice, 0, 0);
-        if (HANDLE check = CreateThread(nullptr, 0, CheckForUpdate, window, 0, nullptr)) CloseHandle(check);
+        StartUpdateCheck(window);
         if (HANDLE diagnosis = CreateThread(nullptr, 0, DiagnoseAtStart, window, 0, nullptr)) CloseHandle(diagnosis);
         return 0;
     }
@@ -3595,12 +3645,25 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         break;
     case UpdateFound: {
+        // Shown on the button, nothing more: the player takes it when they want.
         const std::unique_ptr<UpdateInfo> info(reinterpret_cast<UpdateInfo*>(lParam));
-        ApplyUpdate(window, *info);
+        updateInfo = *info;
+        ShowUpdateState(window, UpdateState::Available);
+        if (updateAsked) SetStatus(window, L"Versão " + updateInfo.version + L" disponível. Clique no botão para atualizar.", {});
+        else PostMessageW(window, AskStar, 0, 0);
+        updateAsked = false;
         return 0;
     }
+    case UpdateNone:
+        ShowUpdateState(window, wParam ? UpdateState::Current : UpdateState::Unknown);
+        if (!updateAsked) PostMessageW(window, AskStar, 0, 0);
+        else if (wParam) SetStatus(window, L"Você já tem a versão mais nova" + (appVersion.empty() ? std::wstring() : L" (" + appVersion + L")") + L".", {});
+        else SetStatus(window, L"Não consegui ver se há atualização. Confira a internet e tente de novo.", {});
+        updateAsked = false;
+        return 0;
     case UpdateProgress:
         if (UpdateDownloading) {
+            ShowUpdateState(window, UpdateState::Downloading, static_cast<int>(wParam));
             SetStatus(window, L"Baixando a atualização... " + std::to_wstring(static_cast<int>(wParam)) + L"%", {});
         }
         return 0;
@@ -3820,6 +3883,13 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 FetchPart(window, id - PartFirst);
             } else if (id == LogsButton || id == ErrorLogsButton) {
                 OpenFolder(ProfileFolder() / L"logs");
+            } else if (id == UpdateButton) {
+                if (updateState == UpdateState::Available) {
+                    ApplyUpdate(window, updateInfo);
+                } else if (updateState == UpdateState::Current || updateState == UpdateState::Unknown) {
+                    updateAsked = true;
+                    StartUpdateCheck(window);
+                }
             } else if (id == SavesFolderButton) {
                 OpenFolder(TitleFolder() / L"saves");
             }

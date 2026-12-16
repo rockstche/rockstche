@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.27.0 para Windows (15/12/2026)
+﻿ROCKSTCHE 1.28.0 para Windows (15/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -24,6 +24,13 @@ ABA COMPONENTES
 Mostra o que o ROCKSTCHE usa e o que falta no seu PC (motor, DirectX 12, FSR, DLSS, XeSS,
 Visual C++, DirectX antigo e o driver da placa). Clique em Baixar e depois em Instalar.
 O Visual C++ e o DirectX antigo são opcionais: o motor não precisa deles.
+
+ATUALIZAR O ROCKSTCHE
+O launcher não atualiza sozinho: ele só confere se há versão nova e mostra no botão ao lado de ABRIR JOGO.
+- "Atualizar jogo (versão)": há uma versão nova. Clique, confirme, e ele baixa só o que mudou e abre de novo.
+- "Jogo atualizado": você já está na última.
+- "Verificar atualização": não deu para conferir (sem internet, por exemplo). Clique para tentar de novo.
+Se o jogo está rodando bem, você pode ficar na versão atual e atualizar quando quiser.
 
 SE O JOGO CAIR OU PISCAR DEPOIS DE ATUALIZAR
 Feche tudo e abra pelo ABRIR-MODO-SEGURO.cmd (nesta pasta). Ele desliga a escrita direta na
