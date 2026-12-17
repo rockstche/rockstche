@@ -123,14 +123,16 @@ SamplerState samp4 : register(s4, space0);
 SamplerState samp5 : register(s5, space0);
 SamplerComparisonState samp6 : register(s6, space0);
 
-ByteAddressBuffer heap_bab(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
-Buffer<float4> heap_buf(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
-Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
-Texture2DArray<float4> heap_tex2darr(uint i) { Texture2DArray<float4> r = ResourceDescriptorHeap[i]; return r; }
-Texture3D<float4> heap_tex3d(uint i) { Texture3D<float4> r = ResourceDescriptorHeap[i]; return r; }
-Texture1D<float4> heap_tex1d(uint i) { Texture1D<float4> r = ResourceDescriptorHeap[i]; return r; }
-RWTexture3D<float4> heap_rwtex3d(uint i) { RWTexture3D<float4> r = ResourceDescriptorHeap[i]; return r; }
-RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
+// The bound is taken again where a view is named: the march reads its slots back from march_k, which holds
+// floats beside them, and a slot that is not one names memory far past the heap (a page fault, the device lost).
+ByteAddressBuffer heap_bab(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[min(i, 999999u)]; return r; }
+Buffer<float4> heap_buf(uint i) { Buffer<float4> r = ResourceDescriptorHeap[min(i, 999999u)]; return r; }
+Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[min(i, 999999u)]; return r; }
+Texture2DArray<float4> heap_tex2darr(uint i) { Texture2DArray<float4> r = ResourceDescriptorHeap[min(i, 999999u)]; return r; }
+Texture3D<float4> heap_tex3d(uint i) { Texture3D<float4> r = ResourceDescriptorHeap[min(i, 999999u)]; return r; }
+Texture1D<float4> heap_tex1d(uint i) { Texture1D<float4> r = ResourceDescriptorHeap[min(i, 999999u)]; return r; }
+RWTexture3D<float4> heap_rwtex3d(uint i) { RWTexture3D<float4> r = ResourceDescriptorHeap[min(i, 999999u)]; return r; }
+RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[min(i, 999999u)]; return r; }
 
 groupshared uint march_k[247];
 

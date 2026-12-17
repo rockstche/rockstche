@@ -37,6 +37,8 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+pub mod fastfp;
+pub mod killsafe;
 mod poolheap;
 mod copyheaps;
 pub mod heapfeed;

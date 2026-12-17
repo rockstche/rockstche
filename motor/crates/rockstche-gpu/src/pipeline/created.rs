@@ -942,6 +942,30 @@ mod tests {
         println!("pixel programs in the live-quads form: {form}; dxil {bytes_live} -> {bytes_left} bytes in all");
     }
 
+    /// Writes the hashes of every listed pixel program in the live-quads form that also translates
+    /// with its killed lanes leaving at the kill, one a line, to `ROCKSTCHE_DUMP_OUT`: the list of
+    /// `crate::killsafe`.
+    #[test]
+    #[ignore = "offline: ROCKSTCHE_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn write_the_programs_in_the_live_quads_form() {
+        use rockstche_shader::emit::{live_quad_kills, live_quads_lowered, set_host_amd, set_host_max_wave, translate, translate_leaving_at_kills};
+        let (Some(dir), Some(out)) = (std::env::var_os("ROCKSTCHE_LIST_BENCH_DIR"), std::env::var_os("ROCKSTCHE_DUMP_OUT")) else { return };
+        set_host_amd(true);
+        set_host_max_wave(64);
+        let bytes = std::fs::read(std::path::PathBuf::from(dir).join(SHADERS_FILE)).unwrap();
+        let stored = ListedShaders::new(&bytes);
+        let mut found = std::collections::BTreeSet::new();
+        let mut failed = 0;
+        for (short, (_, container, _)) in &stored.0 {
+            if live_quad_kills(container) == 0 || translate(container).is_err() || live_quads_lowered() == [0, 0] {
+                continue;
+            }
+            if translate_leaving_at_kills(container).is_ok() { found.insert(short.clone()); } else { failed += 1 }
+        }
+        println!("programs={} in the form={} not in the other={failed}", stored.0.len(), found.len());
+        std::fs::write(out, found.into_iter().map(|h| h + "\n").collect::<String>()).unwrap();
+    }
+
     #[test]
     #[ignore = "offline timing: ROCKSTCHE_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn compare_listed_shader_resolution() {

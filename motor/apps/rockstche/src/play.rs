@@ -198,8 +198,7 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
     // Every logical core: shader making and storage reads.
     set("ROCKSTCHE_PRELOAD_THREADS", "max");
     set("ROCKSTCHE_LANGUAGE", "pt-BR");
-    set("ROCKSTCHE_PROMPTS", "auto");
-    set("ROCKSTCHE_DS_TRIGGERS", "1");
+    // (The button pictures and the DualSense's triggers are the F10 menu's: auto and on there.)
 
     let exe_dir = std::env::current_exe()
         .ok()

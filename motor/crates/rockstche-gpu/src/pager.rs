@@ -139,6 +139,15 @@ static OWN_BUDGET: AtomicU64 = AtomicU64::new(0);
 static PAUSED: OnceLock<fn() -> bool> = OnceLock::new();
 /// What a hand-out may pass the lowered pool budget by while the title is paused ([`Locked::refuses`]).
 const PAUSE_LOAN: u64 = 384 << 20;
+/// What is lent where the card has no room for [`PAUSE_LOAN`]: for the map's own resources. An RX 7600 (8 GB) went
+/// from 23 to 7 frames a second at the loan of 384 MB and stayed there: the system moves what is past the card's
+/// memory to the PC's and does not bring it back.
+const PAUSE_LOAN_FULL: u64 = 64 << 20;
+
+/// What a pause may lend with `room` left on the card and `lent` of it lent already.
+fn pause_loan(room: u64, lent: u64) -> u64 {
+    if room.saturating_add(lent) >= PAUSE_LOAN { PAUSE_LOAN } else { PAUSE_LOAN_FULL.max(lent.min(PAUSE_LOAN)).min(PAUSE_LOAN_FULL.max(room)) }
+}
 /// Hand-outs lent past the budget while paused, and whether a pause is lending now (for its two log lines).
 static LOANS: AtomicU64 = AtomicU64::new(0);
 static LENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -226,6 +235,19 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     (process_budget.min(physical) / part) & !0xFFFF
 }
 
+/// The automatic budget for an output of `pixels`: at 4K the targets take some GB more than at
+/// 1080p or 1440p, and half of an 8 GB card for textures left it full after minutes; a third there.
+fn auto_for_output(budget: u64, process_budget: u64, physical: u64, pixels: u64) -> u64 {
+    if budget == 0 || pixels < 3840 * 2160 { budget } else { budget.min((process_budget.min(physical) / 3) & !0xFFFF) }
+}
+
+/// The output's pixels by `ROCKSTCHE_RESOLUTION` (`3840x2160`); 0 where it does not say.
+fn output_pixels(text: Option<&str>) -> u64 {
+    text.and_then(|t| t.trim().split_once(['x', 'X']))
+        .and_then(|(w, h)| Some(w.trim().parse::<u64>().ok()? * h.trim().parse::<u64>().ok()?))
+        .unwrap_or(0)
+}
+
 /// `ROCKSTCHE_STREAM_BUDGET` (the launcher's "Memória de texturas"): a
 /// budget in MB (1024 or more), `auto` or nothing for [`auto_stream_budget`],
 /// `off` (also `jogo`, `0`) for the title's own. `Some(u64::MAX)`: the title's.
@@ -279,7 +301,11 @@ fn lower_budget() {
     }
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
+    let chosen = asked != 0;
+    let mut asked = auto_stream_budget(asked, process, physical);
+    if !chosen {
+        asked = auto_for_output(asked, process, physical, output_pixels(std::env::var("ROCKSTCHE_RESOLUTION").ok().as_deref()));
+    }
     if asked == 0 {
         return;
     }
@@ -359,6 +385,16 @@ pub fn not_reserved(len: usize) {
     );
 }
 
+/// The streamed pool's bytes in use and its budget, by the title's counters; zeros before it runs.
+pub(crate) fn pool() -> [u64; 2] {
+    if ARENA[1].load(Relaxed) == 0 {
+        return [0; 2];
+    }
+    let Some(t) = TITLE.get() else { return [0; 2] };
+    // SAFETY: the title's counter and budget, eight bytes each in its mapped image; a look for the log.
+    unsafe { [(t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()] }
+}
+
 fn title() -> &'static Title {
     TITLE.get().expect("the allocator is installed before the title runs")
 }
@@ -417,7 +453,8 @@ impl Locked {
             return false;
         }
         let own = OWN_BUDGET.load(Relaxed);
-        if own == 0 || !paused() || used > budget.saturating_add(PAUSE_LOAN).min(own) {
+        let loan = pause_loan(crate::cardmem::room(), self.used().saturating_sub(budget));
+        if own == 0 || !paused() || used > budget.saturating_add(loan).min(own) {
             if LENDING.load(Relaxed) && !paused() {
                 LENDING.store(false, Relaxed);
                 tracing::info!(loans = LOANS.load(Relaxed), in_use_mb = self.used() >> 20, budget_mb = budget >> 20, "streamed memory: the pause ended; no more lent past the budget");
@@ -426,7 +463,7 @@ impl Locked {
         }
         LOANS.fetch_add(1, Relaxed);
         if !LENDING.swap(true, Relaxed) {
-            tracing::info!(in_use_mb = self.used() >> 20, budget_mb = budget >> 20, loan_mb = PAUSE_LOAN >> 20, "streamed memory: the title is paused with the pool full; lending past the budget");
+            tracing::info!(in_use_mb = self.used() >> 20, budget_mb = budget >> 20, loan_mb = loan >> 20, card_room_mb = crate::cardmem::room() >> 20, "streamed memory: the title is paused with the pool full; lending past the budget");
         }
         false
     }
@@ -1230,6 +1267,30 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn a_pause_lends_little_where_the_card_is_full() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(pause_loan(u64::MAX, 0), 384 * MIB);
+        assert_eq!(pause_loan(500 * MIB, 0), 384 * MIB);
+        // Half lent of a room that held it all: the rest still goes.
+        assert_eq!(pause_loan(200 * MIB, 190 * MIB), 384 * MIB);
+        assert_eq!(pause_loan(0, 0), 64 * MIB);
+        assert_eq!(pause_loan(0, 300 * MIB), 64 * MIB);
+        assert!(pause_loan(100 * MIB, 0) <= 100 * MIB);
+    }
+
+    #[test]
+    fn a_small_card_at_4k_keeps_a_third_for_textures() {
+        const GIB: u64 = 1 << 30;
+        let half = auto_stream_budget(0, 8 * GIB, 8 * GIB);
+        assert_eq!(auto_for_output(half, 8 * GIB, 8 * GIB, output_pixels(Some("1920x1080"))), half);
+        assert_eq!(auto_for_output(half, 8 * GIB, 8 * GIB, output_pixels(Some("2560x1440"))), half);
+        assert_eq!(auto_for_output(half, 8 * GIB, 8 * GIB, output_pixels(Some("3840x2160"))), (8 * GIB / 3) & !0xFFFF);
+        assert_eq!(auto_for_output(0, 16 * GIB, 16 * GIB, output_pixels(Some("3840x2160"))), 0);
+        assert_eq!(output_pixels(None), 0);
+        assert_eq!(output_pixels(Some("default")), 0);
     }
 
     #[test]

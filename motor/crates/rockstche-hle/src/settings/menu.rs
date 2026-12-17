@@ -6,13 +6,15 @@
 //! closes, the title is given no pad or keyboard input. Drawn by
 //! `rockstche_gpu::overlay` as a page over the whole output, laid out like
 //! the title's own settings screen: tabs, a list of options under section
-//! headings, the selected option's description; left and right change the
-//! selected option at once, X (R) puts every option back to its default.
+//! headings, the selected option's values and description. A, left or right
+//! go to the values: up and down mark one, A uses it, B leaves without a
+//! change, so that the title only ever gets the value chosen. X (R) puts
+//! every option back to its default.
 
 use std::time::{Duration, Instant};
 
 use rockstche_game::settings::{Page, Target, When};
-use rockstche_gpu::overlay::{self, Control, Dialog, Item, Line, Screen, Tag};
+use rockstche_gpu::overlay::{self, Control, Dialog, Item, Line, Screen, Tag, Values};
 
 use super::{Opt, Pick, QUEUED, State, file, save, state};
 
@@ -44,29 +46,37 @@ struct Tab {
     sections: &'static [(&'static str, &'static [&'static str])],
 }
 
-const TABS: [Tab; 6] = [
+const TABS: [Tab; 11] = [
     Tab {
-        name: "IMAGEM",
+        name: "TELA",
         sections: &[
-            ("MENU", &["menu_window"]),
-            ("RESOLUÇÃO E UPSCALER", &["resolution", "upscaler", "upscaler_mode", "upscaler_sharpening", "scaling_mode"]),
-            ("QUALIDADE", &["texture_detail", "taa", "ray_tracing_off"]),
-            ("MOVIMENTO", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+            ("MENU", &["menu_window", "language", "perf_overlay"]),
+            ("JANELA E RESOLUÇÃO", &["resolution", "borderless", "scaling_mode", "vsync", "sync_interval"]),
+            ("BRILHO E HDR", &["exposure", "gamma", "hdr", "hdr_paper_white"]),
+        ],
+    },
+    Tab {
+        name: "UPSCALING E QUADROS",
+        sections: &[
+            ("UPSCALER", &["upscaler", "upscaler_mode", "upscaler_sharpening", "fsr_version", "dlss_preset", "taa"]),
+            ("QUADROS", &["frame_rate", "frame_generation", "frame_generator"]),
         ],
     },
     Tab {
         name: "DESEMPENHO",
         sections: &[
-            ("QUADROS", &["frame_rate", "frame_generation", "frame_generator", "sync_interval"]),
-            ("LATÊNCIA E MEMÓRIA", &["reflex", "nvapi_cvv"]),
+            ("RESPOSTA DOS CONTROLES", &["reflex", "antilag2"]),
+            ("DISTÂNCIA E QUANTIDADE", &["draw_scale", "crowd_density", "traffic_density", "lod_scale", "grass_lod", "small_cull_threshold", "vehicle_lod_bias", "vehicle_hd_count"]),
+            ("PLACA DE VÍDEO (O EFEITO PODE VARIAR)", &["async_compute_enabled", "transfer_queues_enabled", "vrs_enabled"]),
         ],
     },
     Tab {
-        name: "TELA",
+        name: "IMAGEM",
         sections: &[
-            ("BRILHO", &["exposure", "gamma"]),
-            ("CÂMERA E IDIOMA", &["first_person", "language"]),
-            ("MOUSE E TECLADO", &["mnk_mouse", "mouse_sensitivity", "mouse_vertical", "mouse_aim", "mouse_wheel", "mouse_invert_y"]),
+            ("EFEITOS DA CÂMERA", &["motion_blur", "motion_blur_limit", "motion_blur_scale", "depth_of_field", "vignette", "dark_edges", "heat_haze"]),
+            ("SOMBRAS (O EFEITO PODE VARIAR)", &["directional_shadow_quality", "local_shadow_quality", "shadow_soft_shadows", "directional_screen_space_shadow_quality", "shadow_grass_shadows", "shadow_long_shadows", "shadow_particle_shadows", "shadow_alpha_shadow_quality", "shadow_alpha_tinted_shadows", "world_height_shadow_quality"]),
+            ("LUZ E REFLEXOS (O EFEITO PODE VARIAR)", &["lighting_quality", "global_illumination_quality", "reflection_quality", "mirror_quality", "ssro_sample_count", "volumetrics_quality", "volumetrics_lighting_quality", "subsurface_scatter_quality"]),
+            ("MUNDO (O EFEITO PODE VARIAR)", &["water_quality", "water_lighting_quality", "tree_quality", "particle_quality", "decal_quality", "tessellation"]),
         ],
     },
     Tab {
@@ -76,13 +86,51 @@ const TABS: [Tab; 6] = [
             &["filter_visual_lab", "filter_visual_lab_profile", "filter_clarity", "filter_vibrance", "filter_contrast", "filter_deband"],
         )],
     },
-    Tab { name: "CONTROLES", sections: &[] },
+    Tab {
+        name: "RAY TRACING",
+        sections: &[
+            ("GERAL", &["ray_tracing_off"]),
+            ("SOMBRAS (O EFEITO PODE VARIAR)", &["rt_directional_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows"]),
+            ("ESTRUTURAS (O EFEITO PODE VARIAR)", &["bvh_quality"]),
+        ],
+    },
+    Tab {
+        name: "TEXTURAS",
+        sections: &[
+            ("MEMÓRIA E NITIDEZ", &["texture_detail", "stream_budget", "anisotropy"]),
+            ("CARREGAMENTO (O EFEITO PODE VARIAR)", &["texture_quality", "texture_streaming_quality", "max_tex_upgrades_per_frame", "manual_mip_bias", "pom_quality"]),
+            ("LIMITES (O EFEITO PODE VARIAR)", &["ped_max_texture_quality", "ped_prop_max_texture_quality", "vehicle_max_texture_quality", "weapon_max_texture_quality"]),
+            ("DISTÂNCIA (O EFEITO PODE VARIAR)", &["tex_lod_scale_global", "tex_lod_scale_mat_high", "tex_lod_scale_mat_med", "tex_lod_scale_mat_low", "tex_lod_scale_buildings", "tex_lod_scale_objects", "tex_lod_scale_hd", "tex_lod_scale_orphan_hd", "tex_lod_scale_lod", "tex_lod_scale_slod1", "tex_lod_scale_slod2", "tex_lod_scale_slod3", "tex_lod_scale_slod4"]),
+        ],
+    },
+    Tab {
+        name: "JOGO",
+        sections: &[
+            ("CÂMERA", &["first_person"]),
+            ("MUNDO (O EFEITO PODE VARIAR)", &["damage_models_enabled", "hair_simulation_quality", "fur_display_quality", "deepsurface_quality", "map_msaa"]),
+        ],
+    },
+    Tab {
+        name: "DUALSENSE",
+        sections: &[
+            ("GATILHOS", &["ds_triggers", "ds_strength_left", "ds_strength_right", "ds_trigger_feel"]),
+            ("VIBRAÇÃO E ANALÓGICOS (QUALQUER CONTROLE)", &["pad_vibration", "pad_dead_left", "pad_dead_right"]),
+            ("LUZ, LEITURA E BOTÕES", &["ds_lightbar", "ds_reading", "button_pictures"]),
+        ],
+    },
+    Tab {
+        name: "MOUSE E TECLADO",
+        sections: &[
+            ("MOUSE", &["mnk_mouse", "mouse_sensitivity", "mouse_vertical", "mouse_aim", "mouse_wheel", "mouse_invert_y"]),
+        ],
+    },
     Tab { name: "AVANÇADO", sections: &[] },
 ];
 
-/// The tab of the keys (`crate::modules::gameinput::mnk::CONTROLS`): a row
-/// per pad control, Enter waits for the key that drives it.
-const CONTROLS_TAB: usize = 4;
+/// The tab of the mouse and the keys (`crate::modules::gameinput::mnk::CONTROLS`):
+/// the mouse's options, then a row per pad control, where Enter waits for the
+/// key that drives it.
+const CONTROLS_TAB: usize = 9;
 /// Its headings: the first row of each.
 const CONTROL_SECTIONS: [(&str, usize); 4] =
     [("ANDAR", 0), ("BOTÕES DO CONTROLE", 4), ("D-PAD", 16), ("OLHAR PELO TECLADO (SEM MOUSE)", 20)];
@@ -98,8 +146,8 @@ pub(super) struct Menu {
     tab: usize,
     /// Per tab: the option the cursor is on (among the tab's options) and
     /// the first row shown (among its rows).
-    cursor: [usize; 6],
-    top: [usize; 6],
+    cursor: [usize; TABS.len()],
+    top: [usize; TABS.len()],
     /// What was held at the last poll.
     held: u32,
     /// The direction repeating and when it repeats next.
@@ -110,17 +158,42 @@ pub(super) struct Menu {
     note: Option<String>,
     /// The restore's question is shown.
     confirm: bool,
-    /// The CONTROLES tab waits for a key for this row: to drive it alone,
+    /// The MOUSE E TECLADO tab waits for a key for this row: to drive it alone,
     /// or as one more (`true`).
     waiting: Option<(usize, bool)>,
+    /// The option whose value is being chosen, and the value marked.
+    choosing: Option<(usize, usize)>,
+}
+
+/// What the player's action does to the value marked.
+#[derive(Debug, PartialEq, Eq)]
+enum Choice {
+    Mark(usize),
+    Use(usize),
+    Leave,
+}
+
+/// The action `act` while value `at` of `n` is marked.
+fn choose(act: u32, at: usize, n: usize) -> Choice {
+    if act & (BACK | LEFT) != 0 {
+        Choice::Leave
+    } else if act & CONFIRM != 0 {
+        Choice::Use(at)
+    } else if act & UP != 0 {
+        Choice::Mark((at + n - 1) % n)
+    } else if act & DOWN != 0 {
+        Choice::Mark((at + 1) % n)
+    } else {
+        Choice::Mark(at)
+    }
 }
 
 /// A row of a tab: a heading, or an option by index into the state's.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum Entry {
     Section(&'static str),
     Opt(usize),
-    /// A row of the CONTROLES tab (`mnk::CONTROLS`).
+    /// A row of the MOUSE E TECLADO tab (`mnk::CONTROLS`).
     Bind(usize),
 }
 
@@ -131,6 +204,13 @@ fn find(s: &State, key: &str) -> Option<usize> {
 /// The rows of tab `tab`.
 fn entries(s: &State, tab: usize) -> Vec<Entry> {
     let mut out = Vec::new();
+    for (heading, keys) in TABS[tab].sections {
+        let opts: Vec<usize> = keys.iter().filter_map(|k| find(s, k)).collect();
+        if !opts.is_empty() {
+            out.push(Entry::Section(heading));
+            out.extend(opts.into_iter().map(Entry::Opt));
+        }
+    }
     if tab == CONTROLS_TAB {
         for i in 0..mnk::CONTROLS.len() {
             if let Some((heading, _)) = CONTROL_SECTIONS.iter().find(|(_, at)| *at == i) {
@@ -140,13 +220,6 @@ fn entries(s: &State, tab: usize) -> Vec<Entry> {
         }
         return out;
     }
-    for (heading, keys) in TABS[tab].sections {
-        let opts: Vec<usize> = keys.iter().filter_map(|k| find(s, k)).collect();
-        if !opts.is_empty() {
-            out.push(Entry::Section(heading));
-            out.extend(opts.into_iter().map(Entry::Opt));
-        }
-    }
     if tab == TABS.len() - 1 {
         let named = |key: &str| TABS.iter().any(|t| t.sections.iter().any(|(_, keys)| keys.contains(&key)));
         let others: Vec<usize> =
@@ -155,7 +228,8 @@ fn entries(s: &State, tab: usize) -> Vec<Entry> {
             out.push(Entry::Section(OTHERS));
             out.extend(others.into_iter().map(Entry::Opt));
         }
-        let untested: Vec<usize> = (0..s.opts.len()).filter(|&i| s.opts[i].def.page == Page::Untested).collect();
+        let untested: Vec<usize> =
+            (0..s.opts.len()).filter(|&i| s.opts[i].def.page == Page::Untested && !named(s.opts[i].def.key)).collect();
         if !untested.is_empty() {
             out.push(Entry::Section(UNTESTED));
             out.extend(untested.into_iter().map(Entry::Opt));
@@ -165,14 +239,14 @@ fn entries(s: &State, tab: usize) -> Vec<Entry> {
 }
 
 /// The options of a tab's rows, and where each stands among the rows.
-fn options(rows: &[Entry]) -> Vec<(usize, usize)> {
-    rows.iter()
-        .enumerate()
-        .filter_map(|(at, e)| match e {
-            Entry::Opt(o) | Entry::Bind(o) => Some((at, *o)),
-            Entry::Section(_) => None,
-        })
-        .collect()
+fn options(rows: &[Entry]) -> Vec<(usize, Entry)> {
+    rows.iter().copied().enumerate().filter(|(_, e)| !matches!(e, Entry::Section(_))).collect()
+}
+
+/// Whether the cursor is on a key's row.
+fn on_a_key(s: &State) -> bool {
+    let opts = options(&entries(s, s.menu.tab));
+    opts.get(s.menu.cursor[s.menu.tab].min(opts.len().saturating_sub(1))).is_some_and(|(_, e)| matches!(e, Entry::Bind(_)))
 }
 
 /// Whether rows `from..=to` fit the list.
@@ -204,6 +278,30 @@ fn current(opt: &Opt) -> Option<usize> {
         Some((_, v)) => opt.def.choices.iter().position(|c| (c.value - *v).abs() < 1e-4).map(|i| i + 1),
         None => Some(index(opt.wanted)),
     }
+}
+
+/// The value the list at the right says is in use: none while a generator
+/// runs that the launcher chose and the list does not have.
+fn in_use(opt: &Opt) -> Option<usize> {
+    if other_generator(opt) { None } else { current(opt) }
+}
+
+/// Whether the launcher's own frame generator (Intel's) runs for this option.
+fn other_generator(opt: &Opt) -> bool {
+    opt.def.target == Target::FrameGenerator && rockstche_gpu::dlssfg::xess_label().is_some()
+}
+
+/// The names of an option's values, the default first.
+fn value_names(opt: &Opt) -> Vec<String> {
+    let default = if other_generator(opt) {
+        rockstche_core::i18n::text("menu.value.default").to_owned()
+    } else {
+        opt.display_text(None)
+    };
+    std::iter::once(default)
+        .chain(opt.def.choices.iter().map(|c| super::display_choice(opt.def.target, c.text)))
+        .map(|name| short(name, 52))
+        .collect()
 }
 
 /// An option of two values, off and on.
@@ -277,6 +375,7 @@ pub fn input(held: u32, anything: bool) -> bool {
             s.menu.swallow = false;
             s.menu.confirm = false;
             s.menu.waiting = None;
+            s.menu.choosing = None;
             s.menu.note = None;
             show(s);
         }
@@ -320,13 +419,13 @@ pub fn input(held: u32, anything: bool) -> bool {
     true
 }
 
-/// Whether the CONTROLES tab waits for a key (`crate::modules::gameinput`
+/// Whether the MOUSE E TECLADO tab waits for a key (`crate::modules::gameinput`
 /// then gives it the keys pressed, [`key_for_binding`]).
 pub fn waiting_key() -> bool {
     state().as_ref().is_some_and(|s| s.menu.open && s.menu.waiting.is_some())
 }
 
-/// The key pressed while the CONTROLES tab waits: Esc gives up, any other
+/// The key pressed while the MOUSE E TECLADO tab waits: Esc gives up, any other
 /// key (or mouse button) drives the row's control, at once and in
 /// `bindings.ini`.
 pub fn key_for_binding(vk: u8) {
@@ -353,6 +452,7 @@ pub fn key_for_binding(vk: u8) {
 fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.waiting = None;
+    s.menu.choosing = None;
     s.menu.repeat = None;
     s.menu.note = None;
     s.menu.confirm = false;
@@ -364,7 +464,7 @@ fn act_on(s: &mut State, act: u32) {
     if s.menu.confirm {
         if act & CONFIRM != 0 {
             s.menu.confirm = false;
-            if s.menu.tab == CONTROLS_TAB {
+            if on_a_key(s) {
                 s.menu.note = Some(match mnk::reset_bindings() {
                     Ok(()) => "Pronto: as teclas voltaram ao padrão.".to_owned(),
                     Err(e) => format!("As teclas voltaram ao padrão só nesta partida ({e})."),
@@ -377,6 +477,22 @@ fn act_on(s: &mut State, act: u32) {
         }
         return;
     }
+    if let Some((o, at)) = s.menu.choosing
+        && act & (PREV_PAGE | NEXT_PAGE) == 0
+    {
+        match choose(act, at, s.opts[o].def.choices.len() + 1) {
+            Choice::Mark(at) => s.menu.choosing = Some((o, at)),
+            Choice::Use(at) => {
+                s.menu.choosing = None;
+                if in_use(&s.opts[o]) != Some(at) {
+                    change(s, o, pick(at));
+                }
+            }
+            Choice::Leave => s.menu.choosing = None,
+        }
+        return;
+    }
+    s.menu.choosing = None;
     let tab = s.menu.tab;
     let rows = entries(s, tab);
     let opts = options(&rows);
@@ -404,7 +520,7 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[tab] = (at + 1) % opts.len();
         s.menu.note = None;
-    } else if tab == CONTROLS_TAB && act & (LEFT | RIGHT | CONFIRM) != 0 {
+    } else if let (Entry::Bind(o), true) = (o, act & (LEFT | RIGHT | CONFIRM) != 0) {
         let name = mnk::CONTROLS[o].0;
         if act & LEFT != 0 {
             s.menu.note = Some(match mnk::unbind(name) {
@@ -415,29 +531,9 @@ fn act_on(s: &mut State, act: u32) {
             s.menu.waiting = Some((o, act & RIGHT != 0));
             s.menu.note = None;
         }
-    } else if act & (LEFT | RIGHT | CONFIRM) != 0 {
-        let opt = &s.opts[o];
-        if is_switch(opt) {
-            let on = switch_on(opt);
-            // Left is off, right is on, A switches.
-            let to = if act & LEFT != 0 { false } else if act & RIGHT != 0 { true } else { !on };
-            if to != on || opt.env.is_some() || opt.wanted.is_none() {
-                change(s, o, Some(usize::from(to)));
-            }
-        } else {
-            let n = opt.def.choices.len() + 1;
-            let to = match (current(opt), act & LEFT != 0, act & RIGHT != 0) {
-                (Some(i), true, _) => i.checked_sub(1),
-                (Some(i), _, true) => (i + 1 < n).then_some(i + 1),
-                // A steps on, round to the default after the last.
-                (Some(i), _, _) => Some((i + 1) % n),
-                (None, true, _) => Some(0),
-                (None, _, _) => Some(1),
-            };
-            if let Some(to) = to {
-                change(s, o, pick(to));
-            }
-        }
+    } else if let (Entry::Opt(o), true) = (o, act & (LEFT | RIGHT | CONFIRM) != 0) {
+        // The values at the right: nothing changes until one is used.
+        s.menu.choosing = Some((o, in_use(&s.opts[o]).unwrap_or(0)));
         s.menu.note = None;
     }
     // The cursor's row stays in view, with its heading if that is just
@@ -485,6 +581,7 @@ fn change(s: &mut State, o: usize, to: Pick) {
         let def = opt.def;
         let text = to.map(|i| match def.target {
             Target::UpscalerScale => format!("{}", def.choices[i].value),
+            Target::Variable(_) => super::variable_text(def, i),
             _ => def.choices[i].text.to_owned(),
         });
         keep_for_launcher(var, text.as_deref());
@@ -570,7 +667,7 @@ fn line(s: &State, o: usize, selected: bool) -> Line {
     }
 }
 
-/// A row of the CONTROLES tab: the control and its keys.
+/// A row of the MOUSE E TECLADO tab: the control and its keys.
 fn bind_line(s: &State, b: usize, selected: bool) -> Line {
     let (name, label) = mnk::CONTROLS[b];
     let value = match s.menu.waiting {
@@ -608,10 +705,9 @@ fn show(s: &State) {
         });
     }
     let (mut about_title, mut about, mut about_dim) = (String::new(), Vec::new(), Vec::new());
-    if tab == CONTROLS_TAB {
-        if let Some(&(_, b)) = opts.get(at) {
-            about_title = mnk::CONTROLS[b].1.to_uppercase();
-        }
+    let mut values = None;
+    if let Some(&(_, Entry::Bind(b))) = opts.get(at) {
+        about_title = mnk::CONTROLS[b].1.to_uppercase();
         about.push(
             "Enter troca a tecla (aperte a nova; vale também botão do mouse). Seta para a direita acrescenta \
              mais uma tecla; seta para a esquerda tira a tecla. Esc cancela a espera."
@@ -619,12 +715,17 @@ fn show(s: &State) {
         );
         about_dim.push("Muda na hora e fica salvo em bindings.ini. Os ícones de tecla do jogo mudam na próxima abertura.".to_owned());
         if !mnk::enabled() {
-            about_dim.push("Mouse e teclado está desligado: ligue na aba TELA para as teclas valerem.".to_owned());
+            about_dim.push("Mouse e teclado está desligado: ligue no começo desta aba para as teclas valerem.".to_owned());
         }
-    } else if let Some(&(_, o)) = opts.get(at) {
+    } else if let Some(&(_, Entry::Opt(o))) = opts.get(at) {
         let opt = &s.opts[o];
         about_title = setting_label(opt.def).to_uppercase();
         about.push(setting_about(opt.def).to_owned());
+        values = Some(Values {
+            names: value_names(opt),
+            in_use: in_use(opt),
+            marked: s.menu.choosing.filter(|&(c, _)| c == o).map(|(_, at)| at),
+        });
         let when = opt.when(s.live);
         about_dim.push(file::when_localized(when));
         if opt.env.is_some() {
@@ -644,7 +745,8 @@ fn show(s: &State) {
             about_dim.push(rockstche_core::i18n::text("menu.status.no_hooks").to_owned());
         }
     }
-    let dialog = s.menu.confirm.then(|| if tab == CONTROLS_TAB {
+    let on_a_key = matches!(opts.get(at), Some((_, Entry::Bind(_))));
+    let dialog = s.menu.confirm.then(|| if on_a_key {
         Dialog {
             title: "TECLAS DE VOLTA AO PADRÃO?".to_owned(),
             text: "Todas as teclas desta aba voltam às originais (W A S D, Espaço, Shift...).".to_owned(),
@@ -657,6 +759,19 @@ fn show(s: &State) {
             .to_owned(),
         buttons: vec![("CONFIRMAR".to_owned(), "A".to_owned()), ("CANCELAR".to_owned(), "B".to_owned())],
     }});
+    let choosing = s.menu.choosing.is_some();
+    let buttons = if choosing {
+        [("USAR ESTA OPÇÃO", "A"), ("SAIR SEM MUDAR", "B")]
+    } else {
+        [("RESTAURAR PADRÃO", "X"), ("VOLTAR", "B")]
+    };
+    let keys = if choosing {
+        "Teclado: cima e baixo escolhem  ·  Enter usa esta opção  ·  Esc sai sem mudar"
+    } else if on_a_key {
+        "Teclado: cima e baixo escolhem  ·  Enter troca a tecla  ·  Tab / PgDn / PgUp trocam a aba  ·  R restaura  ·  Esc ou F10 fecha"
+    } else {
+        "Teclado: cima e baixo escolhem  ·  Enter abre as opções  ·  Tab / PgDn / PgUp trocam a aba  ·  R restaura  ·  Esc ou F10 fecha"
+    };
     overlay::show_screen(Screen {
         title: "CONFIGURAÇÕES".to_owned(),
         brand: "ROCKSTCHE".to_owned(),
@@ -667,11 +782,11 @@ fn show(s: &State) {
         about_title,
         about,
         about_dim,
+        values,
         note: s.menu.note.clone(),
         count: if opts.is_empty() { String::new() } else { format!("{} / {}", at + 1, opts.len()) },
-        buttons: vec![("RESTAURAR PADRÃO".to_owned(), "X".to_owned()), ("VOLTAR".to_owned(), "B".to_owned())],
-        keys: "Teclado: setas escolhem e mudam  ·  Tab / PgDn / PgUp trocam a aba  ·  R restaura  ·  Esc ou F10 fecha"
-            .to_owned(),
+        buttons: buttons.map(|(label, key)| (label.to_owned(), key.to_owned())).to_vec(),
+        keys: keys.to_owned(),
         dialog,
     });
 }
@@ -709,5 +824,34 @@ fn rewrite_profile(drop: impl Fn(&str) -> bool, add: Option<&str>) {
     new.push_str("\r\n");
     if let Err(e) = save(&path, &new) {
         println!("settings       menu: the launcher's profile not written ({e})");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tab_names_options_there_are_and_none_twice() {
+        let mut seen = std::collections::BTreeSet::new();
+        for key in TABS.iter().flat_map(|t| t.sections).flat_map(|(_, keys)| *keys) {
+            assert!(seen.insert(*key), "{key} twice");
+            if !matches!(*key, "upscaler_sharpener" | "nvapi_cvv") {
+                assert!(rockstche_game::settings::SETTINGS.iter().any(|s| s.key == *key), "{key}");
+            }
+        }
+        assert_eq!(TABS[CONTROLS_TAB].name, "MOUSE E TECLADO");
+    }
+
+    #[test]
+    fn marking_a_value_goes_round_and_only_confirm_uses_it() {
+        assert_eq!(choose(DOWN, 0, 4), Choice::Mark(1));
+        assert_eq!(choose(DOWN, 3, 4), Choice::Mark(0));
+        assert_eq!(choose(UP, 0, 4), Choice::Mark(3));
+        assert_eq!(choose(RIGHT, 2, 4), Choice::Mark(2));
+        assert_eq!(choose(RESTORE, 2, 4), Choice::Mark(2));
+        assert_eq!(choose(CONFIRM, 2, 4), Choice::Use(2));
+        assert_eq!(choose(BACK, 2, 4), Choice::Leave);
+        assert_eq!(choose(LEFT, 2, 4), Choice::Leave);
     }
 }

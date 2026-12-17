@@ -71,6 +71,10 @@ pub enum Target {
     /// horizontal, 2 while aiming (right button held on foot), 3 the weapon
     /// wheel (all times the usual), 4 up and down turned around (0 or 1).
     Mouse(u8),
+    /// The pad (`rockstche_hle` `gameinput::padopts`): 0 and 1 the strength of a DualSense's left and
+    /// right trigger (0 to 1), 2 the vibration, 3 and 4 the left and right stick's dead zone, 5
+    /// what a trigger's vibration feels like, 6 the DualSense's light (`0xRRGGBB`).
+    Pad(u8),
     /// Display language for the layer's menu, overlay and advisor
     /// (`rockstche_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -89,6 +93,10 @@ pub enum Target {
     /// structures at their lowest, over what the other options say; off,
     /// those options again.
     RayTracingOff,
+    /// An option the layer reads once from its environment variable
+    /// ([`Setting::env`]): the choice is put there before anything reads it
+    /// (`rockstche_hle::settings::load`). The text is what stands with none.
+    Variable(&'static str),
 }
 
 impl Target {
@@ -117,7 +125,13 @@ impl Target {
             Target::MnkMouse => Some("off"),
             Target::Mouse(4) => Some("off"),
             Target::Mouse(_) => Some("1.0"),
+            Target::Pad(0 | 1) => Some("strong"),
+            Target::Pad(2) => Some("100%"),
+            Target::Pad(3 | 4) => Some("off"),
+            Target::Pad(5) => Some("vibration"),
+            Target::Pad(_) => Some("the pad's own"),
             Target::RayTracingOff => Some("off"),
+            Target::Variable(default) => Some(default),
         }
     }
 
@@ -143,7 +157,9 @@ impl Target {
             | Target::MenuWindow
             | Target::MnkMouse
             | Target::Mouse(_)
+            | Target::Pad(_)
             | Target::RayTracingOff
+            | Target::Variable(_)
             | Target::Language => false,
         }
     }
@@ -234,6 +250,14 @@ const SENS: &[Choice] = &[c("0.1", 0.1), c("0.2", 0.2), c("0.3", 0.3), c("0.4", 
 const fn mouse(key: &'static str, label: &'static str, about: &'static str, which: u8, choices: &'static [Choice], env: &'static str) -> Setting {
     Setting { key, page: Page::Picture, label, about, target: Target::Mouse(which), choices, when: When::Now, env: Some(env) }
 }
+/// One of the pad's options ([`Target::Pad`]), taking effect at once.
+const fn pad(key: &'static str, label: &'static str, about: &'static str, which: u8, choices: &'static [Choice]) -> Setting {
+    Setting { key, page: Page::Picture, label, about, target: Target::Pad(which), choices, when: When::Now, env: None }
+}
+/// How strong a trigger answers.
+const FORCE: &[Choice] = &[c("off", 0.0), c("weak", 0.4), c("medium", 0.7), c("strong", 1.0)];
+/// The part of a stick's way around its middle that does nothing.
+const DEAD: &[Choice] = &[c("off", 0.0), c("5%", 0.05), c("8%", 0.08), c("10%", 0.10), c("12%", 0.12), c("15%", 0.15), c("20%", 0.20), c("25%", 0.25)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -264,6 +288,27 @@ const DENSITY_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
+
+/// An option the layer reads at its start ([`Target::Variable`]).
+const fn variable(
+    key: &'static str,
+    label: &'static str,
+    about: &'static str,
+    default: &'static str,
+    choices: &'static [Choice],
+    env: &'static str,
+) -> Setting {
+    Setting {
+        key,
+        page: Page::Picture,
+        label,
+        about,
+        target: Target::Variable(default),
+        choices,
+        when: When::Start("the layer reads it once, at its start"),
+        env: Some(env),
+    }
+}
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -710,16 +755,38 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: None,
     },
+    variable("perf_overlay", "Performance panel at start", "Opens the performance panel (F3) with the game.", "off", SWITCH, "ROCKSTCHE_PERF_OVERLAY"),
+    variable("vsync", "Vertical sync", "The picture waits for the screen: no tearing. Off, a FreeSync or G-SYNC screen follows the game.", "off", SWITCH, "ROCKSTCHE_NO_TEARING"),
+    variable("hdr", "HDR", "HDR output, for a monitor with HDR on in Windows.", "off", SWITCH, "ROCKSTCHE_HDR"),
+    variable("hdr_paper_white", "HDR menu brightness", "Brightness of menus and plain white in HDR, in nits.", "150", &[c("80", 80.0), c("100", 100.0), c("120", 120.0), c("150", 150.0), c("200", 200.0), c("250", 250.0), c("300", 300.0), c("400", 400.0), c("500", 500.0)], "ROCKSTCHE_HDR_PAPER_WHITE"),
+    variable("fsr_version", "FSR version", "The FSR version used for the picture's upscaling, where the card has it.", "auto", &[c("4", 4.0), c("3.1", 3.1)], "ROCKSTCHE_FSR_VERSION"),
+    variable("dlss_preset", "DLSS preset", "The model DLSS uses (NVIDIA cards).", "M", &[c("J", 10.0), c("K", 11.0), c("L", 12.0), c("M", 13.0)], "ROCKSTCHE_DLSS_PRESET"),
+    variable("depth_of_field", "Depth of field", "The blur of what is out of focus.", "on", SWITCH, "ROCKSTCHE_DEPTH_OF_FIELD"),
+    variable("vignette", "Vignette", "The darkening of the picture's corners.", "on", SWITCH, "ROCKSTCHE_VIGNETTE"),
+    variable("dark_edges", "Dark edges", "The dark gradient at the top and the bottom of the picture.", "on", SWITCH, "ROCKSTCHE_DARK_EDGES"),
+    variable("heat_haze", "Heat haze", "The shimmer of hot air.", "on", SWITCH, "ROCKSTCHE_HEAT_HAZE"),
+    variable("anisotropy", "Anisotropic filter", "Sharpness of ground and roads seen at an angle.", "16", &[c("2", 2.0), c("4", 4.0), c("8", 8.0), c("16", 16.0)], "ROCKSTCHE_ANISOTROPY"),
+    variable("stream_budget", "Texture memory", "Card memory for textures, in MB: less helps cards with little memory, more keeps textures sharp.", "auto", &[c("game", 0.0), c("1536", 1536.0), c("2048", 2048.0), c("2500", 2500.0), c("3000", 3000.0), c("4096", 4096.0), c("5120", 5120.0), c("6144", 6144.0)], "ROCKSTCHE_STREAM_BUDGET"),
+    variable("ds_triggers", "DualSense triggers", "The DualSense's adaptive triggers.", "on", SWITCH, "ROCKSTCHE_DS_TRIGGERS"),
+    pad("ds_lightbar", "DualSense light", "The colour of the DualSense's light.", 6, &[c("off", 0.0), c("blue", 255.0), c("green", 65280.0), c("red", 16711680.0), c("amber", 9719552.0), c("magenta", 15937753.0), c("white", 16777215.0)]),
+    pad("ds_strength_left", "Left trigger strength", "How strong the DualSense's left trigger (L2) answers.", 0, FORCE),
+    pad("ds_strength_right", "Right trigger strength", "How strong the DualSense's right trigger (R2) answers.", 1, FORCE),
+    pad("ds_trigger_feel", "Trigger feel", "What the triggers do where the game makes them vibrate: vibrate, or get hard to press.", 5, &[c("vibration", 0.0), c("resistance", 1.0)]),
+    pad("pad_vibration", "Vibration strength", "The pad's vibration motors, against what the game asks for. Any pad.", 2, &[c("off", 0.0), c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)]),
+    pad("pad_dead_left", "Left stick dead zone", "The part around the middle where the left stick does nothing: more, where the player walks by itself. Any pad.", 3, DEAD),
+    pad("pad_dead_right", "Right stick dead zone", "The part around the middle where the right stick does nothing: more, where the camera turns by itself. Any pad.", 4, DEAD),
+    variable("ds_reading", "PlayStation pad, read directly", "Auto reads a DualSense or DualShock 4 itself only where no other pad is listed; on, beside the others; off, never (for Steam Input or DS4Windows).", "auto", &[c("on", 1.0), c("off", 0.0)], "ROCKSTCHE_DUALSENSE"),
+    variable("button_pictures", "Button pictures", "The buttons the game draws. Auto: PlayStation's with such a pad connected.", "auto", &[c("playstation", 1.0), c("xbox", 2.0), c("keyboard", 3.0)], "ROCKSTCHE_PROMPTS"),
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
-    untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
+    untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Start("changed with the game open it lost the card on an RX 9070")),
     untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
     untested("particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now),
     untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Reset),
-    untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
+    untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Start("changed with the game open it lost the card on an RX 9070")),
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
     untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
     untested("volumetrics_quality", "Volumetrics quality", "Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY, When::Now),

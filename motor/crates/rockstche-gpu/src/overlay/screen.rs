@@ -27,6 +27,8 @@ pub struct Screen {
     pub about_title: String,
     pub about: Vec<String>,
     pub about_dim: Vec<String>,
+    /// The selected option's values, between its heading and description.
+    pub values: Option<Values>,
     /// A line in the brand's colour under the description (a done restore).
     pub note: Option<String>,
     /// "3 / 20", bottom left.
@@ -44,6 +46,17 @@ pub struct Dialog {
     pub title: String,
     pub text: String,
     pub buttons: Vec<(String, String)>,
+}
+
+/// The values of the selected option, all of them: the page shows as many
+/// as fit, around the marked one (else the one in use).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Values {
+    pub names: Vec<String>,
+    /// The one in use; `None` where it is none of them.
+    pub in_use: Option<usize>,
+    /// The one marked while the player chooses; nothing changes by it.
+    pub marked: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -401,6 +414,74 @@ fn row(c: &mut Canvas, y: f32, line: &Line) {
     }
 }
 
+/// A value's height in the list at the right.
+const VALUE_HEIGHT: f32 = 42.0;
+/// The values shown however long the description is.
+const VALUES_LEAST: usize = 5;
+/// Where the right side's text ends.
+const ABOUT_BOTTOM: f32 = 900.0;
+
+/// The first value shown and how many: as many of `n` as `room` holds (no
+/// fewer than [`VALUES_LEAST`]), with `focus` among them.
+fn values_shown(n: usize, focus: usize, room: f32) -> (usize, usize) {
+    let fit = (room.max(0.0) / VALUE_HEIGHT) as usize;
+    let shown = fit.max(VALUES_LEAST).min(n);
+    (focus.saturating_sub(shown / 2).min(n - shown), shown)
+}
+
+/// The selected option's heading, values and description, from `x0`, `w`
+/// wide.
+fn about(c: &mut Canvas, s: &Screen, x0: f32, w: f32) {
+    c.text(x0, LIST_TOP, &s.about_title, 26.0, true, WHITE, 1.0);
+    let under = LIST_TOP + c.line_height(26.0, true) + 10.0;
+    c.rect(x0, under, x0 + w, under + 2.0, ACCENT, 1.0);
+    let mut y = under + 2.0 + 18.0;
+    let paragraphs: Vec<(Vec<String>, [u8; 3], f32)> = (s.about.iter().map(|p| (p, SOFT, 1.0)))
+        .chain(s.note.iter().map(|p| (p, ACCENT, 1.0)))
+        .chain(s.about_dim.iter().map(|p| (p, SOFT, 0.6)))
+        .map(|(p, colour, a)| (c.wrap(p, 20.0, w), colour, a))
+        .collect();
+    if let Some(v) = s.values.as_ref().filter(|v| !v.names.is_empty()) {
+        y -= 6.0;
+        let text: f32 = paragraphs.iter().map(|(lines, ..)| lines.len() as f32 * 31.0 + 18.0).sum();
+        let focus = v.marked.or(v.in_use).unwrap_or(0).min(v.names.len() - 1);
+        let (first, shown) = values_shown(v.names.len(), focus, ABOUT_BOTTOM - y - 18.0 - text);
+        if shown < v.names.len() {
+            let mid = LIST_TOP + c.line_height(26.0, true) / 2.0;
+            c.text_right(x0 + w, mid, &format!("{} / {}", focus + 1, v.names.len()), 18.0, false, WHITE, 0.7);
+        }
+        for (n, name) in v.names.iter().enumerate().skip(first).take(shown) {
+            let (marked, in_use) = (v.marked == Some(n), v.in_use == Some(n));
+            let mid = y + VALUE_HEIGHT / 2.0;
+            if marked {
+                c.rect(x0, y, x0 + w, y + VALUE_HEIGHT, WHITE, 1.0);
+            } else {
+                if in_use {
+                    c.rect(x0, y, x0 + w, y + VALUE_HEIGHT, WHITE, 0.12);
+                }
+                c.rect(x0, y + VALUE_HEIGHT - 1.0, x0 + w, y + VALUE_HEIGHT, WHITE, 0.18);
+            }
+            c.text_mid(x0 + 18.0, mid, name, 20.0, false, if marked { DARK } else { WHITE }, 1.0);
+            if in_use {
+                let colour = if marked { [0xb0, 0x20, 0x58] } else { ACCENT };
+                c.text_right(x0 + w - 18.0, mid, "EM USO", 14.0, true, colour, 1.0);
+            }
+            y += VALUE_HEIGHT;
+        }
+        y += 18.0;
+    }
+    for (lines, colour, a) in paragraphs {
+        for line in lines {
+            if y > ABOUT_BOTTOM {
+                return;
+            }
+            c.text(x0, y, &line, 20.0, false, colour, a);
+            y += 31.0;
+        }
+        y += 18.0;
+    }
+}
+
 /// Draws `s` at the output's size.
 pub(super) fn raster(s: &Screen, width: u32, height: u32) -> Picture {
     if super::screen_window() {
@@ -425,11 +506,17 @@ pub(super) fn raster(s: &Screen, width: u32, height: u32) -> Picture {
         x + w
     };
     let mut x = pill(&mut c, LEFT, "LB") + 14.0;
+    // As large as lets every tab stand in the one row (19 at most).
+    let room = 1880.0 - 46.0 - x;
+    let mut size = 19.0f32;
+    while size > 11.0 && s.tabs.iter().map(|t| c.measure(t, size, true) + size * 1.7 + 6.0).sum::<f32>() > room {
+        size -= 0.5;
+    }
     for (i, name) in s.tabs.iter().enumerate() {
-        let w = c.measure(name, 19.0, true) + 32.0;
+        let w = c.measure(name, size, true) + size * 1.7;
         let on = i == s.tab;
         c.slant(x, ty, x + w, ty + th, 6.0, WHITE, if on { 1.0 } else { 0.08 });
-        c.text_mid(x + 16.0, mid, name, 19.0, true, if on { DARK } else { TAB_TEXT }, 1.0);
+        c.text_mid(x + size * 0.85, mid, name, size, true, if on { DARK } else { TAB_TEXT }, 1.0);
         x += w + 6.0;
     }
     pill(&mut c, x + 8.0, "RB");
@@ -460,22 +547,8 @@ pub(super) fn raster(s: &Screen, width: u32, height: u32) -> Picture {
     }
     c.text(LEFT, 930.0, &s.count, 21.0, false, WHITE, 0.8);
 
-    // The description.
-    c.text(RIGHT_X, LIST_TOP, &s.about_title, 26.0, true, WHITE, 1.0);
-    let under = LIST_TOP + c.line_height(26.0, true) + 10.0;
-    c.rect(RIGHT_X, under, RIGHT_X + RIGHT_W, under + 2.0, ACCENT, 1.0);
-    let mut y = under + 2.0 + 18.0;
-    let paragraphs = s.about.iter().map(|p| (p, SOFT, 1.0)).chain(s.note.iter().map(|p| (p, ACCENT, 1.0))).chain(s.about_dim.iter().map(|p| (p, SOFT, 0.6)));
-    for (p, colour, a) in paragraphs {
-        for line in c.wrap(p, 20.0, RIGHT_W) {
-            if y > 900.0 {
-                break;
-            }
-            c.text(RIGHT_X, y, &line, 20.0, false, colour, a);
-            y += 31.0;
-        }
-        y += 18.0;
-    }
+    // The values and the description.
+    about(&mut c, s, RIGHT_X, RIGHT_W);
 
     // The keys and the buttons.
     c.text(LEFT, 1030.0, &s.keys, 15.0, false, WHITE, 0.6);
@@ -525,46 +598,64 @@ fn raster_window(s: &Screen, width: u32, height: u32) -> Picture {
     let x = LEFT + c.text(LEFT, 22.0, &format!("{} ", s.title), 30.0, true, WHITE, 1.0);
     c.text(x, 22.0, &s.brand, 30.0, true, PINK, 1.0);
 
-    // The tabs, smaller than the page's so that all fit.
-    let (ty, th) = (78.0, 34.0);
-    let mid = ty + th / 2.0;
-    let mut x = LEFT;
-    for (i, name) in s.tabs.iter().enumerate() {
-        let w = c.measure(name, 15.0, true) + 20.0;
-        let on = i == s.tab;
-        c.slant(x, ty, x + w, ty + th, 6.0, WHITE, if on { 1.0 } else { 0.08 });
-        c.text_mid(x + 10.0, mid, name, 15.0, true, if on { DARK } else { TAB_TEXT }, 1.0);
+    // The tabs, smaller than the page's, in as many rows as they need.
+    let widths: Vec<f32> = s.tabs.iter().map(|t| c.measure(t, 15.0, true) + 20.0).collect();
+    let mut places = Vec::with_capacity(widths.len());
+    let (mut x, mut at) = (LEFT, 0);
+    for w in &widths {
+        if x > LEFT && x + w > right {
+            (x, at) = (LEFT, at + 1);
+        }
+        places.push((x, at));
         x += w + 4.0;
     }
+    let (top, step, th) = if at == 0 { (78.0, 0.0, 34.0) } else { (66.0, 27.0, 24.0) };
+    for (i, name) in s.tabs.iter().enumerate() {
+        let (x, ty) = (places[i].0, top + step * places[i].1 as f32);
+        let on = i == s.tab;
+        c.slant(x, ty, x + widths[i], ty + th, 6.0, WHITE, if on { 1.0 } else { 0.08 });
+        c.text_mid(x + 10.0, ty + th / 2.0, name, 15.0, true, if on { DARK } else { TAB_TEXT }, 1.0);
+    }
 
-    let mut y = LIST_TOP;
-    let bottom = LIST_TOP + LIST_HEIGHT as f32;
-    for (n, item) in s.items.iter().enumerate() {
-        match item {
-            Item::Section(name) => {
-                if n > 0 {
-                    y += SECTION_GAP as f32;
+    // While a value is chosen, the values take the rows' place.
+    let choosing = s.values.as_ref().is_some_and(|v| v.marked.is_some());
+    if choosing {
+        about(&mut c, s, LEFT, LIST_W);
+    } else {
+        let mut y = LIST_TOP;
+        let bottom = LIST_TOP + LIST_HEIGHT as f32;
+        for (n, item) in s.items.iter().enumerate() {
+            match item {
+                Item::Section(name) => {
+                    if n > 0 {
+                        y += SECTION_GAP as f32;
+                    }
+                    if y + SECTION_HEIGHT as f32 > bottom {
+                        break;
+                    }
+                    c.text(LEFT, y, name, 26.0, true, WHITE, 1.0);
+                    y += SECTION_HEIGHT as f32;
                 }
-                if y + SECTION_HEIGHT as f32 > bottom {
-                    break;
+                Item::Line(line) => {
+                    if y + ROW_HEIGHT as f32 > bottom {
+                        break;
+                    }
+                    row(&mut c, y, line);
+                    y += ROW_HEIGHT as f32;
                 }
-                c.text(LEFT, y, name, 26.0, true, WHITE, 1.0);
-                y += SECTION_HEIGHT as f32;
-            }
-            Item::Line(line) => {
-                if y + ROW_HEIGHT as f32 > bottom {
-                    break;
-                }
-                row(&mut c, y, line);
-                y += ROW_HEIGHT as f32;
             }
         }
     }
     c.text(LEFT, 930.0, &s.count, 21.0, false, WHITE, 0.8);
-    if let Some(note) = &s.note {
+    if let Some(note) = s.note.as_ref().filter(|_| !choosing) {
         c.text(LEFT, 970.0, note, 18.0, false, ACCENT, 1.0);
     }
-    c.text(LEFT, 1030.0, &s.keys, 15.0, false, WHITE, 0.6);
+    // Above the buttons, which take the width at the bottom.
+    let mut size = 15.0f32;
+    while size > 10.0 && c.measure(&s.keys, size, false) > LIST_W {
+        size -= 0.5;
+    }
+    c.text(LEFT, 998.0, &s.keys, size, false, WHITE, 0.6);
     c.buttons(right, 1043.0, &s.buttons);
 
     if let Some(d) = &s.dialog {
@@ -600,6 +691,19 @@ fn raster_window(s: &Screen, width: u32, height: u32) -> Picture {
 mod preview {
     use super::*;
 
+    #[test]
+    fn the_marked_value_is_always_among_those_shown() {
+        for n in 1..30 {
+            for focus in 0..n {
+                for room in [-50.0, 0.0, 100.0, 400.0, 2000.0] {
+                    let (first, shown) = values_shown(n, focus, room);
+                    assert!(shown >= 1 && first + shown <= n);
+                    assert!((first..first + shown).contains(&focus), "{n} {focus} {room}");
+                }
+            }
+        }
+    }
+
     /// Writes the page as a picture (`ROCKSTCHE_SCREEN_PREVIEW`, a .bmp
     /// path; 1920 x 1080 unless `ROCKSTCHE_SCREEN_SIZE` is `WxH`), to look
     /// at the layout off the game.
@@ -622,11 +726,13 @@ mod preview {
             })
         };
         let dialog = std::env::var_os("ROCKSTCHE_SCREEN_DIALOG").is_some();
-        let s = Screen {
+        let mut s = Screen {
             title: "CONFIGURAÇÕES".into(),
             brand: "ROCKSTCHE".into(),
             corner: "ROCKSTCHE · F10".into(),
-            tabs: ["IMAGEM", "DESEMPENHO", "TELA", "AVANÇADO"].map(String::from).to_vec(),
+            tabs: ["TELA", "UPSCALING E QUADROS", "DESEMPENHO", "IMAGEM", "MELHORIAS", "RAY TRACING", "TEXTURAS", "JOGO", "DUALSENSE", "MOUSE E TECLADO", "AVANÇADO"]
+                .map(String::from)
+                .to_vec(),
             tab: 0,
             items: vec![
                 Item::Section("RESOLUÇÃO E UPSCALER".into()),
@@ -647,17 +753,56 @@ mod preview {
                 "Passa a valer na próxima inicialização.".into(),
                 "Valor escolhido no launcher. Mudando aqui, a escolha vale também nas próximas aberturas.".into(),
             ],
+            values: Some(Values {
+                names: ["padrão (DLSS ou FSR)", "1280x720", "1600x900", "1920x1080", "2560x1440", "3440x1440", "3840x2160"]
+                    .map(String::from)
+                    .to_vec(),
+                in_use: Some(5),
+                marked: std::env::var_os("ROCKSTCHE_SCREEN_CHOOSING").map(|_| 3),
+            }),
             note: None,
             count: "1 / 13".into(),
             buttons: vec![("RESTAURAR PADRÃO".into(), "X".into()), ("VOLTAR".into(), "B".into())],
-            keys: "Teclado: setas escolhem e mudam  ·  Tab / PgDn / PgUp trocam a aba  ·  R restaura  ·  Esc ou F10 fecha".into(),
+            keys: "Teclado: cima e baixo escolhem  ·  Enter abre as opções  ·  Tab / PgDn / PgUp trocam a aba  ·  R restaura  ·  Esc ou F10 fecha".into(),
             dialog: dialog.then(|| Dialog {
                 title: "RESTAURAR TUDO PARA O PADRÃO?".into(),
                 text: "Todas as configurações deste menu voltam ao padrão. O que foi escolhido no launcher volta a valer na próxima abertura. Use se algo ficou ruim e você não sabe como voltar.".into(),
                 buttons: vec![("CONFIRMAR".into(), "A".into()), ("CANCELAR".into(), "B".into())],
             }),
         };
-        let p = raster(&s, w, h);
+        // The pad's tab, the longest of few.
+        if std::env::var_os("ROCKSTCHE_SCREEN_PAD").is_some() {
+            s.tab = 8;
+            s.items = vec![
+                Item::Section("GATILHOS".into()),
+                line("Gatilhos do DualSense", "Sim", None, Control::Toggle(true), None, false),
+                line("Força do gatilho esquerdo (L2)", "médio", Some((3, 4)), Control::Arrows, None, true),
+                line("Força do gatilho direito (R2)", "padrão (forte)", None, Control::Arrows, None, false),
+                line("Sensação dos gatilhos", "padrão (vibração)", None, Control::Arrows, None, false),
+                Item::Section("VIBRAÇÃO E ANALÓGICOS (QUALQUER CONTROLE)".into()),
+                line("Força da vibração", "padrão (100%)", None, Control::Arrows, None, false),
+                line("Zona morta do analógico esquerdo", "10%", Some((4, 8)), Control::Arrows, None, false),
+                line("Zona morta do analógico direito", "padrão (desativado)", None, Control::Arrows, None, false),
+                Item::Section("LUZ, LEITURA E BOTÕES".into()),
+                line("Luz do DualSense", "padrão (do controle)", None, Control::Arrows, None, false),
+                line("Ler o controle de PlayStation direto", "padrão (automático)", None, Control::Arrows, None, false),
+                line("Desenho dos botões", "PlayStation", Some((1, 3)), Control::Arrows, Some(("PRÓXIMA ABERTURA", Tag::Later)), false),
+            ];
+            s.about_title = "FORÇA DO GATILHO ESQUERDO (L2)".into();
+            s.about = vec!["Quanto o L2 resiste ou treme no controle de PS5. Muda na hora.".into()];
+            s.about_dim = vec![];
+            s.values = Some(Values {
+                names: ["padrão (forte)", "desativado", "fraco", "médio", "forte"].map(String::from).to_vec(),
+                in_use: Some(3),
+                marked: None,
+            });
+            s.count = "2 / 10".into();
+        }
+        let p = if std::env::var_os("ROCKSTCHE_SCREEN_WINDOW").is_some() {
+            raster_window(&s, w, h)
+        } else {
+            raster(&s, w, h)
+        };
         let row = (p.width * 3).next_multiple_of(4);
         let size = 54 + row * p.height;
         let mut out = Vec::with_capacity(size as usize);

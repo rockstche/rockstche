@@ -155,6 +155,15 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
+/// What the card has left under the target, by the last look ([`room`]).
+static ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// What the card has left under the target, by the last look at the system (a frame old at most
+/// while frames begin); takes no lock, so it may be asked under any. `u64::MAX`: not known.
+pub(crate) fn room() -> u64 {
+    ROOM.load(Relaxed)
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
@@ -170,6 +179,7 @@ fn look() -> (Option<Figures>, u64) {
         system,
         used,
     });
+    ROOM.store(l.figures.map_or(u64::MAX, |f| f.target().saturating_sub(f.used)), Relaxed);
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));

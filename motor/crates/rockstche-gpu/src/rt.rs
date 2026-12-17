@@ -164,6 +164,8 @@ struct Ready {
     /// and its cached GPU virtual address.
     empty: ID3D12Resource,
     empty_gpu: u64,
+    /// What a top level with no instances of the title's is built with ([`Lone`]).
+    lone: Option<Lone>,
     /// The sites' counters (`rockstche_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
@@ -267,7 +269,8 @@ fn make_ready() -> Option<Ready> {
         CountsHeap::CpuShared => unreachable!(),
     };
     crate::host::name(&counts, || "host ray tracing counts".into());
-    let empty = make_empty(host, &device)?;
+    let lone = if enabled("ROCKSTCHE_RT_LONE_INSTANCE") { make_lone(host, &device) } else { None };
+    let empty = make_empty(host, &device, lone.as_ref())?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
@@ -277,6 +280,7 @@ fn make_ready() -> Option<Ready> {
         positions,
         empty,
         empty_gpu,
+        lone,
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
@@ -558,15 +562,111 @@ const X_WITHOUT: usize = 8;
 const X_ARRAYS_MOVED: usize = 9;
 static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
-/// The empty top level, built on a list of ours and run now.
-fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
-    let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+/// Whether the switch `name` is on: it is unless the variable says `0`.
+fn enabled(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| v.trim() != "0")
+}
+
+/// The stand-in for "no instances". A top level of zero instances has no node at all, and what a
+/// ray query does with one is the driver's business; one instance no ray reaches makes a top
+/// level with a root like any other, and a query still finds nothing. The bottom level is one
+/// triangle a millimetre wide, its instance [`FAR`] away on each axis.
+struct Lone {
+    /// The bottom level: held for the process's life.
+    _bottom: ID3D12Resource,
+    instance: [u32; 16],
+}
+
+/// How far [`Lone`]'s triangle is from the world's origin on each axis: far outside the city and
+/// any ray's length in it, and still exact in a float.
+const FAR: f32 = 8_388_608.0;
+
+/// The 64 bytes of a D3D12 instance description: no turn, moved by [`FAR`], every mask bit, of
+/// the bottom level at `bottom`.
+fn lone_instance(bottom: u64) -> [u32; 16] {
+    let mut d = [0u32; 16];
+    for axis in 0..3 {
+        d[axis * 4 + axis] = 1.0f32.to_bits();
+        d[axis * 4 + 3] = FAR.to_bits();
+    }
+    d[12] = 0xff << 24;
+    d[14] = bottom as u32;
+    d[15] = (bottom >> 32) as u32;
+    d
+}
+
+fn make_lone(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<Lone> {
+    let list = host.new_list().ok()?;
+    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+    let corners: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [0.001, 0.0, 0.0], [0.0, 0.001, 0.0]];
+    let bytes = size_of_val(&corners);
+    let (vertices, data) = list.scratch(bytes as u64)?;
+    // SAFETY: upload memory of at least that many bytes, held by the list until its reset.
+    unsafe { std::ptr::copy_nonoverlapping(corners.as_ptr().cast::<u8>(), data, bytes) };
+    let mut geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
         ..Default::default()
     };
+    geometry.Anonymous.Triangles = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+        VertexCount: 3,
+        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vertices, StrideInBytes: 12 },
+        ..Default::default()
+    };
+    let geometries = [geometry];
+    let inputs = host_inputs(false, 0, 1, &geometries, 0);
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-    // SAFETY: plain inputs, no descriptions.
+    // SAFETY: inputs whose description lives through the call.
+    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    let bottom = buffer(
+        info.ResultDataMaxSizeInBytes,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        "ray tracing structure",
+    )?;
+    let scratch =
+        buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
+    crate::host::name(&bottom, || "host ray tracing: the lone triangle".into());
+    // SAFETY: an open list of ours and live buffers, the scratch held by the list.
+    let gpu = unsafe {
+        let gpu = bottom.GetGPUVirtualAddress();
+        let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: gpu,
+            Inputs: inputs,
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+        };
+        l4.BuildRaytracingAccelerationStructure(&desc, None);
+        l4.ResourceBarrier(&[uav_barrier()]);
+        gpu
+    };
+    list.keep(&scratch);
+    list.close();
+    host.execute(&[&list]);
+    Some(Lone { _bottom: bottom, instance: lone_instance(gpu) })
+}
+
+/// `lone`'s instance description in `l`'s upload memory: its card address.
+fn place_lone(l: &HostList, lone: &Lone) -> Option<u64> {
+    let (gpu, data) = l.scratch(64)?;
+    // SAFETY: upload memory of at least 64 bytes, held by the list until its reset.
+    unsafe { std::ptr::copy_nonoverlapping(lone.instance.as_ptr().cast::<u8>(), data, 64) };
+    Some(gpu)
+}
+
+/// The empty top level, built on a list of ours and run now: of [`Lone`]'s instance, or of none
+/// without it.
+fn make_empty(
+    host: &'static crate::host::Host,
+    device: &ID3D12Device5,
+    lone: Option<&Lone>,
+) -> Option<ID3D12Resource> {
+    let list = host.new_list().ok()?;
+    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+    let at = lone.and_then(|lone| place_lone(&list, lone));
+    let inputs = host_inputs(true, 0, u32::from(at.is_some()), &[], at.unwrap_or(0));
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // SAFETY: plain inputs; D3D12's prebuild reads no address.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
     let structure = buffer(
         info.ResultDataMaxSizeInBytes,
@@ -576,8 +676,6 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     let scratch =
         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
-    let list = host.new_list().ok()?;
-    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
     // SAFETY: an open list of ours and live buffers.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -592,6 +690,115 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     list.close();
     host.execute(&[&list]);
     Some(structure)
+}
+
+/// Adds one to `n` and logs the total at 1, 2, 4, 8...: a thing that happens every frame is
+/// still a few lines.
+fn tell(n: &AtomicU64, what: &str, at: u64) {
+    let total = n.fetch_add(1, Ordering::Relaxed) + 1;
+    if total.is_power_of_two() {
+        tracing::info!(total, at = format_args!("{at:#x}"), "host ray tracing: {what}");
+    }
+}
+
+/// What D3D12 asks to be the same in an update as in the build it updates ("Acceleration
+/// structure update constraints" of the DXR specification): the level, the number of
+/// descriptions, and for each geometry its type, flags, formats, counts and whether it has a
+/// transform. The addresses may differ.
+fn shape(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    top.hash(&mut h);
+    if top {
+        count.hash(&mut h);
+        return h.finish();
+    }
+    geometries.len().hash(&mut h);
+    for g in geometries {
+        // SAFETY: triangle descriptions (`describe` makes only those).
+        let t = unsafe { g.Anonymous.Triangles };
+        (g.Type.0, g.Flags.0, t.Transform3x4 != 0).hash(&mut h);
+        (t.IndexFormat.0, t.IndexCount, t.VertexFormat.0, t.VertexCount).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// What to do with an update the title asks for over a standing structure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refit {
+    /// In place, with these build flags (the standing structure's: they may not change).
+    Update(u32),
+    /// Another shape, and there is room: built again in full.
+    Build,
+    /// Another shape and no room for a full build: the standing structure stays as it is.
+    Leave,
+}
+
+/// Whether an update is compared with the structure it updates (`ROCKSTCHE_RT_REFIT_CHECK`).
+fn refits_checked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled("ROCKSTCHE_RT_REFIT_CHECK"))
+}
+
+/// [`Refit`] for an update of `shape` over a structure built with `built` and `standing`;
+/// `room` is whether a full build fits its memory and scratch.
+fn refit(shape: u64, built: u32, standing: u64, room: bool) -> Refit {
+    if shape == standing {
+        Refit::Update(built | 0x20)
+    } else if room {
+        Refit::Build
+    } else {
+        Refit::Leave
+    }
+}
+
+#[cfg(test)]
+mod refit_tests {
+    use super::*;
+
+    fn triangles(vertices: u32, indices: u32, transform: u64, at: u64) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+        let mut g = D3D12_RAYTRACING_GEOMETRY_DESC { Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, ..Default::default() };
+        g.Anonymous.Triangles = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+            Transform3x4: transform,
+            IndexFormat: DXGI_FORMAT_R16_UINT,
+            VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+            IndexCount: indices,
+            VertexCount: vertices,
+            IndexBuffer: at,
+            VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: at, StrideInBytes: 12 },
+        };
+        g
+    }
+
+    #[test]
+    fn the_shape_is_what_an_update_may_not_change() {
+        let base = shape(false, 1, &[triangles(30, 60, 16, 256)]);
+        assert_eq!(base, shape(false, 1, &[triangles(30, 60, 4096, 8192)]), "addresses may differ");
+        assert_ne!(base, shape(false, 1, &[triangles(31, 60, 16, 256)]));
+        assert_ne!(base, shape(false, 1, &[triangles(30, 63, 16, 256)]));
+        assert_ne!(base, shape(false, 1, &[triangles(30, 60, 0, 256)]));
+        assert_ne!(base, shape(false, 2, &[triangles(30, 60, 16, 256), triangles(30, 60, 16, 256)]));
+        assert_ne!(shape(true, 4, &[]), shape(true, 5, &[]));
+    }
+
+    #[test]
+    fn an_update_keeps_the_flags_its_structure_was_built_with() {
+        assert_eq!(refit(1, 0x07, 1, true), Refit::Update(0x27));
+        assert_eq!(refit(1, 0x05, 1, false), Refit::Update(0x25));
+        assert_eq!(refit(2, 0x07, 1, true), Refit::Build);
+        assert_eq!(refit(2, 0x07, 1, false), Refit::Leave);
+    }
+
+    #[test]
+    fn the_lone_instance_is_far_away_and_names_its_bottom_level() {
+        let d = lone_instance(0x1_2345_6700);
+        assert_eq!([d[14], d[15]], [0x2345_6700, 1]);
+        for axis in 0..3 {
+            assert_eq!(f32::from_bits(d[axis * 4 + axis]), 1.0);
+            assert_eq!(f32::from_bits(d[axis * 4 + 3]), FAR);
+        }
+        assert_eq!(d[12] >> 24, 0xff);
+    }
 }
 
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
@@ -868,6 +1075,9 @@ struct Structure {
     top: bool,
     /// Built with `ALLOW_UPDATE`.
     updatable: bool,
+    /// The flags it was built with (no update bit) and its [`shape`]: an update must match.
+    built: u32,
+    shape: u64,
     /// A top level: the bottom levels alive when it was built (what its instances may name).
     holds: Option<Arc<Holds>>,
     /// A bottom level's copy of its positions, a top level's instance
@@ -1288,6 +1498,12 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return Some((s.gpu, array));
     }
     list.keep(&ready.empty);
+    static NAMED: AtomicU64 = AtomicU64::new(0);
+    static NONE_NAMED: AtomicU64 = AtomicU64::new(0);
+    match title {
+        Some(t) => tell(&NAMED, "a dispatch names a top level that is not built yet; it gets the empty one", t),
+        None => tell(&NONE_NAMED, "a dispatch names no top level; it gets the empty one", 0),
+    }
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
 }
@@ -2331,6 +2547,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
+        let (from_built, from_shape) = (from.built, from.shape);
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
@@ -2394,6 +2611,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 span,
                 top,
                 updatable,
+                built: from_built,
+                shape: from_shape,
                 holds,
                 range,
                 ranges,
@@ -2512,6 +2731,11 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     Some(job)
 }
 
+/// The instances the host builds a top level of `count` with: [`Lone`]'s where it has none.
+fn instance_count(ready: &Ready, top: bool, count: u32) -> u32 {
+    if top && ready.lone.is_some() { count.max(1) } else { count }
+}
+
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
@@ -2527,8 +2751,9 @@ fn size_job(ready: &Ready, job: &mut Job) {
     for g in job.positions.iter().map(|p| p.0) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
-    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+    let count = instance_count(ready, job.top, job.count);
+    let instances = if job.top && count > 0 { stand_in } else { 0 };
+    let inputs = host_inputs(job.top, job.flags & !0x20, count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
 }
@@ -2732,8 +2957,9 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
                 geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
             }
         }
-        let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+        let count = instance_count(ready, h.top, h.count);
+        let instances = if h.top && count > 0 { stand_in } else { 0 };
+        let inputs = host_inputs(h.top, h.flags, count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
@@ -3241,17 +3467,62 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let mapped = map_read()
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.built, s.shape));
+            let mut info = job.info;
+            let count = instance_count(ready, job.top, job.count);
+            let formed = shape(job.top, count, &job.geometries);
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
             if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
+            } else if update
+                && let Some(s) = &mapped
+                && refits_checked()
+            {
+                let room = info.ResultDataMaxSizeInBytes <= s.2
+                    && job.scratch.is_none_or(|(_, range)| info.ScratchDataSizeInBytes <= range);
+                match refit(formed, s.6, s.7, room) {
+                    Refit::Update(f) => {
+                        if f != flags {
+                            static N: AtomicU64 = AtomicU64::new(0);
+                            tell(&N, "an update asked with other flags than its structure's, made with the structure's", job.dest);
+                            // (its scratch may be another size with them)
+                            let stand_in = if job.top { ready.empty_gpu } else { 0 };
+                            let inputs = host_inputs(job.top, f & !0x20, count, &job.geometries, stand_in);
+                            // SAFETY: inputs whose descriptions live through the call.
+                            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+                        }
+                        flags = f;
+                    }
+                    Refit::Build => {
+                        static N: AtomicU64 = AtomicU64::new(0);
+                        tell(&N, "an update of another shape than its structure, built again in full", job.dest);
+                        flags &= !0x20;
+                    }
+                    Refit::Leave => {
+                        static N: AtomicU64 = AtomicU64::new(0);
+                        tell(&N, "an update of another shape than its structure and no room to build it again: left as it stands", job.dest);
+                        continue;
+                    }
+                }
             }
-            // SAFETY: a live buffer.
-            let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
-            let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
-            let info = job.info;
+            let instance_descs = match (instances, &ready.lone) {
+                // SAFETY: a live buffer.
+                (Some(t), _) => unsafe { t.0.GetGPUVirtualAddress() },
+                (None, Some(lone)) if job.top => {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    tell(&N, "a top level with no instances, built with the one no ray reaches", job.dest);
+                    let Some(at) = place_lone(l, lone) else {
+                        C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
+                        map().as_mut().and_then(|m| gone(m, job.dest));
+                        continue;
+                    };
+                    at
+                }
+                _ => 0,
+            };
+            let inputs = host_inputs(job.top, flags, count, &job.geometries, instance_descs);
             let updating = flags & 0x20 != 0;
             let compactable = flags & ALLOW_COMPACTION != 0;
             // (buffer, address, the structure's range of a slab) it is built into. One the
@@ -3381,6 +3652,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     span,
                     top: job.top,
                     updatable: flags & 0x1 != 0,
+                    built: flags & !0x20,
+                    shape: formed,
                     holds,
                     range,
                     ranges,

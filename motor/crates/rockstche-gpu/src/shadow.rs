@@ -1708,6 +1708,18 @@ pub(crate) fn memory_line() {
         started.saturating_sub(finished),
         waiting,
     );
+    if let Some(f) = crate::cardmem::figures() {
+        let [used, budget] = crate::pager::pool();
+        tracing::info!(
+            "  the card's memory: {} MB in use of {} MB the system gives, {} MB left under the target; streamed pool {} MB \
+             of {} MB",
+            f.used >> 20,
+            f.budget >> 20,
+            f.target().saturating_sub(f.used) >> 20,
+            used >> 20,
+            budget >> 20,
+        );
+    }
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
          held beside their table, {} of them {} MB shown by a view slot, {} let go so far {} MB",

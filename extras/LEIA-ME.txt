@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.29.0 para Windows (15/12/2026)
+﻿ROCKSTCHE 1.30.0 para Windows (17/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -35,12 +35,15 @@ Se o jogo está rodando bem, você pode ficar na versão atual e atualizar quand
 SE O JOGO CAIR OU PISCAR DEPOIS DE ATUALIZAR
 Feche tudo e abra pelo ABRIR-MODO-SEGURO.cmd (nesta pasta). Ele desliga as novidades da 1.26.0
 (escrita direta na memória da placa e segunda fila) e da 1.29.0 (memória das cópias, carregamento
-do mundo e nitidez das texturas), e abre sem o mod menu. Se melhorar, mande o log.
+do mundo e nitidez das texturas), as contas rápidas da RX 9000 (1.30.0), e abre sem o mod menu. Se melhorar, mande o log.
 
 DENTRO DO JOGO
-- F10: configurações do motor.
+- F10: configurações do motor. As opções aparecem à direita e só muda a que você escolher.
+  A aba DUALSENSE ajusta gatilhos, vibração, zona morta, luz e botões do controle.
 - F3: painel de FPS, memória RAM e memória da placa.
 - Alt + Enter: troca entre janela e tela cheia.
+- A imagem treme só quando você se mexe, numa TV ou monitor de 60 Hz? No F10, ponha o Limite de
+  taxa de quadros em 30 e a Geração de quadros em 2x.
 Os controles de teclado e mouse estão em GUIA-TECLADO-E-MOUSE.txt.
 
 MOD MENU (KEROSENE)

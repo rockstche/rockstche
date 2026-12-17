@@ -2138,12 +2138,52 @@ fn create() -> windows::core::Result<Host> {
     }
 }
 
+/// Whether the card `name` is the one asked for: `wanted` is part of its name, whatever the case;
+/// with `=` in front, the whole name.
+fn card_is(name: &str, wanted: &str) -> bool {
+    let (name, wanted) = (name.trim().to_lowercase(), wanted.trim().to_lowercase());
+    match wanted.strip_prefix('=') {
+        Some(whole) => name == whole.trim(),
+        None => name.contains(&wanted),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_card_is_asked_for_by_part_of_its_name_or_all_of_it() {
+    assert!(card_is("AMD Radeon RX 7800 XT", "7800"));
+    assert!(!card_is("AMD Radeon(TM) Graphics", "7800"));
+    assert!(card_is("AMD Radeon(TM) Graphics", "=amd radeon(tm) graphics"));
+    assert!(!card_is("AMD Radeon RX 7800 XT", "=AMD Radeon"));
+}
+
+/// The vendor and device ids of the card [`create_host_device`] will try first, before any device
+/// is made: the first one of high performance, or the one `ROCKSTCHE_CARD` asks for.
+pub(crate) fn card_to_come() -> Option<(u32, u32)> {
+    let wanted = std::env::var("ROCKSTCHE_CARD").ok().filter(|w| !w.trim().is_empty());
+    // SAFETY: plain enumeration of the system's adapters.
+    unsafe {
+        let factory = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        (0..16u32)
+            .map_while(|i| factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).ok())
+            .filter_map(|a| a.GetDesc1().ok())
+            .filter(|d| (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) == 0)
+            .find(|d| {
+                let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                let name = String::from_utf16_lossy(&d.Description[..end]);
+                wanted.as_ref().is_none_or(|w| card_is(&name, w))
+            })
+            .map(|d| (d.VendorId, d.DeviceId))
+    }
+}
+
 /// Selects the first high-performance hardware D3D12 adapter that supports
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut last_err: Option<windows::core::Error> = None;
+    let wanted = std::env::var("ROCKSTCHE_CARD").ok().filter(|w| !w.trim().is_empty());
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
         while let Ok(adapter) = unsafe {
@@ -2163,6 +2203,10 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                     String::from_utf16_lossy(&d.Description[..end])
                 })
                 .unwrap_or_else(|| format!("adapter #{idx}"));
+            if wanted.as_ref().is_some_and(|w| !card_is(&name, w)) {
+                tracing::info!(adapter = %name, "host device: not the card asked for (ROCKSTCHE_CARD), passed over");
+                continue;
+            }
             let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
             let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
             let mut candidate: Option<ID3D12Device> = None;

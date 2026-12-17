@@ -347,6 +347,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // One of the option's own values, by its text.
+        Target::Pad(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // One of the title's sizes, by its text (`2560x1440`).
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
@@ -356,6 +358,17 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        // A choice's text or its number, 0 and 1 for a switch, or another
+        // number the variable takes.
+        Target::Variable(_) => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("jogo") => Some(0.0),
+            t => s
+                .choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value)
+                .or_else(|| t.parse::<f64>().ok().filter(|v| v.is_finite())),
         },
         Target::Language => {
             let trimmed = text.trim();
@@ -370,6 +383,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
+        // "auto" and the like: the variable's own default.
+        None if matches!(s.target, Target::Variable(d) if text.trim().is_empty() || d.eq_ignore_ascii_case(text.trim())) => None,
         None => {
             tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
             None
@@ -405,6 +420,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::MnkMouse => crate::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
         Target::Mouse(k) => crate::modules::gameinput::mnk::set_mouse_option(k, value),
+        Target::Pad(k) => crate::modules::gameinput::set_pad_option(k, value),
         Target::RayTracingOff => RT_OFF.store(value == Some(1.0), Ordering::Relaxed),
         Target::Language => {
             const LANG_TAGS: [&str; 8] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "pt-BR"];
@@ -416,7 +432,17 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
-        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale | Target::Variable(_) => {}
+    }
+}
+
+/// The text the variable of a [`Target::Variable`] takes for choice `i`.
+fn variable_text(def: &Setting, i: usize) -> String {
+    match def.choices[i].text {
+        "off" => "0".to_owned(),
+        "on" => "1".to_owned(),
+        "game" => "off".to_owned(),
+        text => text.to_owned(),
     }
 }
 
@@ -444,6 +470,21 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "game" => Some("menu.choice.game"),
+        "red" => Some("menu.choice.red"),
+        "amber" => Some("menu.choice.amber"),
+        "magenta" => Some("menu.choice.magenta"),
+        "white" => Some("menu.choice.white"),
+        "blue" => Some("menu.choice.blue"),
+        "green" => Some("menu.choice.green"),
+        "weak" => Some("menu.choice.weak"),
+        "strong" => Some("menu.choice.strong"),
+        "vibration" => Some("menu.choice.vibration"),
+        "resistance" => Some("menu.choice.resistance"),
+        "playstation" => Some("menu.choice.playstation"),
+        "xbox" => Some("menu.choice.xbox"),
+        "keyboard" => Some("menu.choice.keyboard"),
+        "the pad's own" => Some("menu.choice.pad_own"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| rockstche_core::i18n::text(k).to_owned())
@@ -465,7 +506,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => rockstche_gpu::cardmem::texture_drop_status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
-        Target::DrawScale | Target::Language | Target::FirstPerson | Target::Filter(_) | Target::MenuWindow | Target::MnkMouse | Target::Mouse(_) | Target::RayTracingOff | Target::Field { .. } | Target::OutputSize { .. } => {
+        Target::DrawScale | Target::Language | Target::FirstPerson | Target::Filter(_) | Target::MenuWindow | Target::MnkMouse | Target::Mouse(_) | Target::Pad(_) | Target::RayTracingOff | Target::Variable(_) | Target::Field { .. } | Target::OutputSize { .. } => {
             String::new()
         }
     }
@@ -568,6 +609,13 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
+        // Read by the layer from here on: `load` runs before it starts.
+        if let (Target::Variable(_), None, Some(i), Some(var)) = (o.def.target, &o.env, o.wanted, o.def.env)
+            && std::env::var_os(var).is_none()
+        {
+            // SAFETY: the run's setup, before the title and the layer's threads.
+            unsafe { std::env::set_var(var, variable_text(o.def, i)) };
+        }
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
@@ -785,8 +833,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Filter(_)
             | Target::MenuWindow
             | Target::Mouse(_)
+            | Target::Pad(_)
             | Target::MnkMouse
             | Target::RayTracingOff
+            | Target::Variable(_)
             | Target::Language => None,
         }
     }
@@ -835,8 +885,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Filter(_)
             | Target::MenuWindow
             | Target::Mouse(_)
+            | Target::Pad(_)
             | Target::MnkMouse
             | Target::RayTracingOff
+            | Target::Variable(_)
             | Target::Language => {}
         }
     }
@@ -1097,6 +1149,19 @@ mod tests {
         assert_eq!(effective_block_value("taa", None, true, true), None);
         // Other settings are unaffected.
         assert_eq!(effective_block_value("sharpen", None, true, false), None);
+    }
+
+    #[test]
+    fn a_variable_s_choice_goes_to_it_as_it_takes_it() {
+        let s = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect("an option of the layer's");
+        assert_eq!(variable_text(s("hdr"), 0), "0");
+        assert_eq!(variable_text(s("hdr"), 1), "1");
+        assert_eq!(variable_text(s("stream_budget"), 0), "off");
+        assert_eq!(variable_text(s("stream_budget"), 1), "1536");
+        assert_eq!(variable_text(s("fsr_version"), 1), "3.1");
+        for s in SETTINGS.iter().filter(|s| matches!(s.target, Target::Variable(_))) {
+            assert!(s.env.is_some() && matches!(s.when, When::Start(_)), "{}", s.key);
+        }
     }
 
     #[test]

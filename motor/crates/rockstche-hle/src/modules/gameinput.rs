@@ -26,6 +26,7 @@ use crate::{HleExport, HleModule};
 
 pub mod mnk;
 pub mod mouse;
+mod padopts;
 mod playstation;
 mod script;
 mod sdl;
@@ -217,6 +218,26 @@ trait Source: Send {
     /// left; high frequency, right). Apart from the source: the host's call
     /// can block, and must not hold up the readings.
     fn rumbler(&self) -> Rumbler;
+}
+
+/// `ROCKSTCHE_TEST_PRESS=<from>-<to>` (seconds since the first reading; unset: nothing): the first
+/// pad presses A for a sixth of a second every three, so that a test run goes through the start
+/// screens into the world with nobody at the PC and no focus taken.
+fn pressed_for_test(mut pads: [Option<PadState>; PADS]) -> [Option<PadState>; PADS] {
+    static SPAN: std::sync::OnceLock<Option<(Instant, u64, u64)>> = std::sync::OnceLock::new();
+    let span = SPAN.get_or_init(|| {
+        let asked = std::env::var("ROCKSTCHE_TEST_PRESS").ok()?;
+        let (from, to) = asked.trim().split_once('-')?;
+        Some((Instant::now(), from.trim().parse().ok()?, to.trim().parse().ok()?))
+    });
+    if let Some((start, from, to)) = span {
+        let at = start.elapsed().as_millis() as u64;
+        let pad = pads[0].get_or_insert_default();
+        if (from * 1000..to * 1000).contains(&at) && at % 3000 < 160 {
+            pad.buttons |= A;
+        }
+    }
+    pads
 }
 
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
@@ -700,7 +721,7 @@ impl Hub {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
-            let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot).map(padopts::sticks));
             // `ROCKSTCHE_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
@@ -716,6 +737,7 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
+        let pads = pressed_for_test(pads);
         let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
         let events = self.state().poll(&self.devices, pads, keys);
         stats::polled();
@@ -1267,6 +1289,11 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 // shortcut: trigger motors are dropped. XInput has none; SDL drives them
 // (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
 // The title sends trigger levels in slot 0x50.
+/// An option of the pad from the F10 menu ([`padopts`]).
+pub fn set_pad_option(k: u8, value: Option<f64>) {
+    padopts::set(k, value);
+}
+
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1282,7 +1309,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if playstation::enabled() {
         playstation::set_levels(left_trigger, right_trigger);
     }
-    let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    let speed = |level: f32| (padopts::vibration(level.clamp(0.0, 1.0)) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update; the host's call can block, and under the

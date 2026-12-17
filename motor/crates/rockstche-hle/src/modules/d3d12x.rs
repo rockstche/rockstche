@@ -38,6 +38,8 @@ fn host_gpu_failed(what: &str) -> ! {
 /// (`pipelines`).
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     rockstche_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
+    rockstche_gpu::fastfp::prepare();
+    rockstche_gpu::killsafe::prepare(&dir);
     rockstche_gpu::shader_cache::use_shader_cache(dir);
 }
 

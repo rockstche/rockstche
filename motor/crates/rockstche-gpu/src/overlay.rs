@@ -17,7 +17,7 @@ mod font;
 pub mod perf;
 mod screen;
 
-pub use screen::{Control, Dialog, Item, LIST_HEIGHT, Line, ROW_HEIGHT, SECTION_GAP, SECTION_HEIGHT, Screen, Tag};
+pub use screen::{Control, Dialog, Item, LIST_HEIGHT, Line, ROW_HEIGHT, SECTION_GAP, SECTION_HEIGHT, Screen, Tag, Values};
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

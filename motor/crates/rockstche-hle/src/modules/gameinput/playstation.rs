@@ -7,8 +7,8 @@
 //! sends the pad the motor speeds the title last asked for. By default XInput
 //! has priority over HID, since a remapper can present the same pad twice.
 //!
-//! `ROCKSTCHE_DS_TRIGGERS=1` also forwards the title's adaptive-trigger effects
-//! to a DualSense (off by default).
+//! `ROCKSTCHE_DS_TRIGGERS` (on by default) also forwards the title's adaptive-trigger effects
+//! to a DualSense.
 //!
 //! The DualShock 4 reading and the rumble reports (both pads, with the CRC
 //! that Bluetooth output reports carry) are ported from
@@ -111,10 +111,8 @@ pub(super) mod title_presets {
 /// `ROCKSTCHE_DS_TRIGGERS=3`: the title's PlayStation preset demo (left = brake curve, right = rifle break).
 pub(super) fn enabled() -> bool {
     static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        matches!(
-            std::env::var("ROCKSTCHE_DS_TRIGGERS").as_deref(),
-            Ok("1" | "2" | "3")
-        )
+        // On where nothing is said (the F10 menu's default).
+        !matches!(std::env::var("ROCKSTCHE_DS_TRIGGERS").as_deref(), Ok("0" | "off"))
     });
     *ENABLED
 }
@@ -303,10 +301,11 @@ pub(super) fn triggers() -> Triggers {
         _ => {}
     }
     let built = lock_triggers(&HOOKED);
-    if built != Triggers::default() {
-        return built;
+    let wanted = if built != Triggers::default() { built } else { lock_triggers(&LEVELS) };
+    Triggers {
+        left: super::padopts::trigger(0, wanted.left),
+        right: super::padopts::trigger(1, wanted.right),
     }
-    lock_triggers(&LEVELS)
 }
 
 /// Resolves the hardware report triggers from the previous sent state and the
@@ -348,7 +347,9 @@ fn vibration(level: f32) -> Trigger {
     }
     let clamped = level.clamp(0.0, 1.0);
     let force = (clamped * 7.0).round() as u8;
-    if std::env::var("ROCKSTCHE_DS_TRIGGER_RUMBLE").as_deref() == Ok("wall") {
+    let wall = super::padopts::resistance()
+        .unwrap_or_else(|| std::env::var("ROCKSTCHE_DS_TRIGGER_RUMBLE").as_deref() == Ok("wall"));
+    if wall {
         zone_effect(0x21, force, 0)
     } else {
         let freq = (28.0 + clamped * 52.0).round() as u8;
@@ -1245,15 +1246,15 @@ mod host {
         // motors are still) and the ones the title wants.
         let (mut sent, mut wanted) = ((0, 0), (0, 0));
         let mut sent_triggers = Triggers::default();
-        let lightbar = configured_lightbar();
-        let mut sent_lightbar = false;
+        let mut sent_lightbar = None;
         let mut write_failed = false;
         let why = 'pad: loop {
             if event.is_null() {
                 break 'pad "no event";
             }
             let wanted_triggers = triggers();
-            let need_lightbar = lightbar.is_some() && !sent_lightbar;
+            let lightbar = super::super::padopts::light().or_else(configured_lightbar);
+            let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
             if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
                 && reports.output > 0
                 && !wrote.is_null()
@@ -1261,7 +1262,7 @@ mod host {
                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
                 sent = wanted;
                 sent_triggers = wanted_triggers;
-                sent_lightbar = true;
+                sent_lightbar = lightbar;
                 let report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
