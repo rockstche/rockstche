@@ -251,9 +251,33 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
             unsafe { std::env::set_var(k, v) };
             // Another generator picked in F10 takes the place of XeSS's,
             // which the launcher asks for and which would go before it.
-            if k == "ROCKSTCHE_FRAME_GENERATOR" {
+            if k == "ROCKSTCHE_FRAME_GENERATOR" && !v.eq_ignore_ascii_case("xess") {
                 // SAFETY: nothing else runs yet.
                 unsafe { std::env::remove_var("ROCKSTCHE_XESS_FG") };
+            }
+        }
+    }
+    // Pads through SDL3 (F10 "sdl_pads", off unless asked): its SDL3.dll waits in the sdl folder,
+    // where nothing loads it unless this points there (with SDL the pads leave the direct DualSense).
+    if std::env::var("ROCKSTCHE_SDL").is_ok_and(|v| matches!(v.trim(), "on" | "1")) {
+        if let Some(sdl) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("sdl"))) {
+            if sdl.join("SDL3.dll").is_file() {
+                // SAFETY: nothing else runs yet.
+                unsafe { std::env::set_var("ROCKSTCHE_SDL_PATH", &sdl) };
+            }
+        }
+    }
+    // Intel XeSS picked in F10 (frame generator "xess"): it presents through a swap chain of its
+    // own, made at the start, so it is asked for here, with F10's count (2x to 4x; 2x unless set).
+    if std::env::var("ROCKSTCHE_FRAME_GENERATOR").is_ok_and(|g| g.trim().eq_ignore_ascii_case("xess")) {
+        let count = std::env::var("ROCKSTCHE_FRAME_GENERATION").unwrap_or_default();
+        let count = count.trim().trim_end_matches(['x', 'X']);
+        if count != "off" && count != "0" {
+            let n = count.parse::<u32>().ok().filter(|n| (2..=4).contains(n)).unwrap_or(2);
+            // SAFETY: nothing else runs yet.
+            unsafe {
+                std::env::set_var("ROCKSTCHE_XESS_FG", n.to_string());
+                std::env::set_var("ROCKSTCHE_FRAME_GENERATION", format!("{n}x"));
             }
         }
     }

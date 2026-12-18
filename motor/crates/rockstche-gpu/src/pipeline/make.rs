@@ -170,7 +170,7 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         // One a draw of an earlier run asked for is made and kept, as if
         // asked for already ([`drawn_before`]).
-        let drawn = !self.computes() && drawn_before(&self.key);
+        let drawn = !self.computes() && drawn_before(&self.key) && card_allows_keeping();
         let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
@@ -372,6 +372,62 @@ fn keep_drawn() -> bool {
 }
 
 /// Whether a draw of an earlier run asked for the graphics pipeline with
+/// The card's use, in tenths of its budget, past which no more pipelines of earlier runs' draws are
+/// kept as they are made: the rest are made again when a draw asks. Each kept pipeline's code lies
+/// in the card's memory, and the drawn list grows with every session (thousands after long ones);
+/// on 8-12 GB cards they took the room of the world's copies, which went to the PC's memory, and
+/// frame generation's context on top lost the card (0x887A0006) on a warm start. Six tenths
+/// leaves the copies a fifth of the budget under their own cap. Adapted from another port of the
+/// same code, GPL-3. `ROCKSTCHE_KEEP_DRAWN_CARD_TENTHS` (1 to 10) changes it.
+const KEEP_CARD_TENTHS: u64 = 6;
+
+fn keep_card_tenths() -> u64 {
+    static TENTHS: OnceLock<u64> = OnceLock::new();
+    *TENTHS.get_or_init(|| {
+        std::env::var("ROCKSTCHE_KEEP_DRAWN_CARD_TENTHS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|t| (1..=10).contains(t))
+            .unwrap_or(KEEP_CARD_TENTHS)
+    })
+}
+
+/// Whether the card's `(budget, used)` leaves room to keep another pipeline of an earlier run's
+/// draws ([`KEEP_CARD_TENTHS`]). With no figures, it does.
+fn card_allows(card: Option<(u64, u64)>, tenths: u64) -> bool {
+    card.is_none_or(|(budget, used)| used <= budget / 10 * tenths)
+}
+
+fn card_allows_keeping() -> bool {
+    let card = crate::cardmem::figures().map(|f| (f.budget, f.used));
+    let allows = card_allows(card, keep_card_tenths());
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if !allows {
+        SAID.call_once(|| {
+            let (budget, used) = card.map_or((0, 0), |(b, u)| (b >> 20, u >> 20));
+            tracing::info!(
+                card_used_mb = used,
+                card_budget_mb = budget,
+                ceiling_mb = budget / 10 * keep_card_tenths(),
+                "pipelines: card memory reached the ceiling for keeping earlier runs' pipelines; the rest are made when drawn"
+            );
+        });
+    }
+    allows
+}
+
+#[cfg(test)]
+#[test]
+fn earlier_runs_pipelines_stop_being_kept_at_six_tenths_of_the_card() {
+    const GIB: u64 = 1 << 30;
+    let budget = 71 * GIB / 10;
+    let ceiling = budget / 10 * KEEP_CARD_TENTHS;
+    assert!(card_allows(Some((budget, 2 * GIB)), KEEP_CARD_TENTHS));
+    assert!(card_allows(Some((budget, ceiling)), KEEP_CARD_TENTHS));
+    assert!(!card_allows(Some((budget, ceiling + 1)), KEEP_CARD_TENTHS));
+    assert!(card_allows(None, KEEP_CARD_TENTHS));
+}
+
 /// `key` (the list `super::created::drawn` reads once, at the first ask).
 fn drawn_before(key: &str) -> bool {
     drawn_list().contains(key)

@@ -1497,6 +1497,19 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
+    // A top level in the title's structure memory whose first build has not been recorded yet:
+    // on AMD the dispatch is dropped until it has been, not bound to the empty one. With a cold
+    // driver cache (shaders made again) the builds are recorded seconds after the first world
+    // frames, and a program tracing the empty top level there never ends (3592426e3e9142d8,
+    // Primary_GatherVBuffer_WithFar): device removed 0x887A0006 entering the city. A view of an
+    // address outside that memory still gets the empty one. Adapted from another port of the same code, GPL-3.
+    if drop_unbuilt()
+        && let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t))
+    {
+        count(hash, P_DROPPED);
+        dropped_unbuilt(hash, t, "a top level in the title's structure memory not built yet");
+        return None;
+    }
     list.keep(&ready.empty);
     static NAMED: AtomicU64 = AtomicU64::new(0);
     static NONE_NAMED: AtomicU64 = AtomicU64::new(0);
@@ -2234,8 +2247,16 @@ pub(crate) fn walks_bound(hash: &str) {
 /// nor replaced, whose walks read title memory where nothing
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
-pub(crate) fn walks_unbuilt(hash: &str) {
-    {
+///
+/// False: the dispatch is dropped ([`drop_unbuilt`]). Its walks read node memory that no build
+/// ever writes in the console's layout, and on AMD such a walk can run without end: device
+/// removed 0x887A0006 in 6d7fe7745ab9c6d8 (RaytraceVBuffer_..._WithFar). Its effect is lost
+/// either way: what it would have traced is not there. Adapted from another port of the same code, GPL-3.
+pub(crate) fn walks_unbuilt(hash: &str) -> bool {
+    let run = !drop_unbuilt();
+    if !run {
+        dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
+    } else {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
@@ -2254,6 +2275,7 @@ pub(crate) fn walks_unbuilt(hash: &str) {
             None => u.push((hash.to_owned(), 1)),
         }
     }
+    run
 }
 
 /// [`walks_unbuilt`]'s dispatches since the last report: program, count.
@@ -5514,5 +5536,59 @@ mod live_parts_tests {
         assert!(COUNTS_BYTES >= u64::from(COUNT_DWORDS) * 4);
         assert!(COUNTS_BYTES >= 34000 + u64::from(POSITION_COUNTS) * 4);
         assert_eq!(POSITION_COUNTS_AT * 4, 34000);
+    }
+}
+
+/// Whether `at` lies in a block of the title's structure memory ([`Block`], named by its card
+/// address): a top level the title allocated, built or not.
+fn in_structure_memory(at: u64) -> bool {
+    let b = blocks();
+    b.by_gpu.range(..=at).next_back().is_some_and(|(&gpu, block)| at - gpu < block.width)
+}
+
+/// Dispatches over structures nothing has built are dropped: on AMD by default (a Radeon can
+/// hang tracing a top level still waiting for its first build); `ROCKSTCHE_DROP_UNBUILT_RT`
+/// says otherwise (1/on, 0/off). Other cards keep the empty top level.
+fn drop_unbuilt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        drop_unbuilt_for(
+            rockstche_shader::emit::host_is_amd_now(),
+            std::env::var("ROCKSTCHE_DROP_UNBUILT_RT").ok().as_deref(),
+        )
+    })
+}
+
+fn drop_unbuilt_for(amd: bool, asked: Option<&str>) -> bool {
+    match asked.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => amd,
+    }
+}
+
+/// A dispatch of the program `hash` dropped by [`drop_unbuilt`]'s rule: said once per program.
+fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::warn!(
+            hash,
+            title = format_args!("{title:#x}"),
+            why,
+            "host ray tracing: a dispatch over structures nothing has built is dropped (ROCKSTCHE_DROP_UNBUILT_RT=0 runs it)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod drop_unbuilt_tests {
+    #[test]
+    fn amd_drops_unbuilt_unless_told() {
+        assert!(super::drop_unbuilt_for(true, None));
+        assert!(!super::drop_unbuilt_for(false, None));
+        assert!(!super::drop_unbuilt_for(true, Some(" 0 ")));
+        assert!(super::drop_unbuilt_for(false, Some("on")));
     }
 }

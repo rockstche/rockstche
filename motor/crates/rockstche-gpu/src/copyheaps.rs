@@ -82,6 +82,53 @@ static PLACED: AtomicU64 = AtomicU64::new(0);
 static HEAPS: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
+/// The heap being filled of card memory the CPU maps ([`mapped_buffer`]).
+static FILLING_MAPPED: Mutex<Option<Filling>> = Mutex::new(None);
+
+/// A place for a copy of `size` bytes in the heap `filling` is filling, or in a new one from
+/// `new_heap` where it has no room.
+fn place_in(
+    filling: &Mutex<Option<Filling>>,
+    size: u64,
+    new_heap: impl FnOnce() -> Option<ID3D12Heap>,
+) -> Option<(ID3D12Heap, u64)> {
+    let mut filling = filling.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = filling.as_mut()
+        && let Some(offset) = f.cutter.cut(size)
+    {
+        return Some((f.heap.clone(), offset));
+    }
+    let heap = new_heap()?;
+    let mut cutter = Cutter::default();
+    let offset = cutter.cut(size)?;
+    *filling = Some(Filling { heap: heap.clone(), cutter });
+    Some((heap, offset))
+}
+
+/// [`buffer`] in heaps of card memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`,
+/// `crate::host::Host::mapped_buffer_heap`), for the copies the CPU writes there (`crate::shadow`,
+/// `ROCKSTCHE_BUFOBJ_MAPPED`). `None` where it is too large or no such heap could be made: the
+/// caller makes it committed. Adapted from another port of the same code, GPL-3.
+pub(crate) fn mapped_buffer(
+    size: u64,
+    make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>,
+) -> Option<ID3D12Resource> {
+    if !packed(size) {
+        return None;
+    }
+    let placed = place_in(&FILLING_MAPPED, size, || {
+        let heap = crate::host::host()?.mapped_buffer_heap(Pool::Copies, SLAB)?;
+        crate::host::name(&heap, || "small host copies the CPU writes, a heap of them in card memory it maps".to_owned());
+        Some(heap)
+    })
+    .and_then(|(heap, offset)| make(&heap, offset).filter(|buffer| hold(buffer, &heap)));
+    match placed {
+        Some(_) => PLACED.fetch_add(1, Relaxed),
+        None => REFUSED.fetch_add(1, Relaxed),
+    };
+    placed
+}
+
 /// A place for a copy of `size` bytes: a heap and the offset in it. A new
 /// heap where the one being filled has no room.
 fn place(size: u64) -> Option<(ID3D12Heap, u64)> {

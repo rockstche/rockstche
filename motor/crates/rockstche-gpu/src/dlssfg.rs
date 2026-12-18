@@ -232,10 +232,15 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR; `None`: the default, DLSS where it
+/// Asks for a generator (1 DLSS, 2 FSR, 3 Chimas Gen; `None`: the default, DLSS where it
 /// can generate, else FSR), from any thread at any time; taken at the
-/// title's next present.
+/// title's next present. 4 is Intel XeSS, which presents through a swap chain of its own made at the
+/// start (`crate::xefg`, asked by the launcher's side at the next start): here, the default.
 pub fn ask_generator(which: Option<u32>) {
+    XESS_NEXT_START.store(which == Some(4), Relaxed);
+    // In a run where Intel's swap chain was made at the start, another generator picked pauses it, and XeSS
+    // picked again (or the default) lets it generate again.
+    crate::xefg::ask_yield(matches!(which, Some(1..=3)));
     ASKED_GENERATOR.store(
         match which {
             Some(n @ (1..=3)) => n,
@@ -245,11 +250,14 @@ pub fn ask_generator(which: Option<u32>) {
     );
 }
 
+/// Intel XeSS was picked in the menu ([`ask_generator`]): it generates from the next start on.
+static XESS_NEXT_START: AtomicBool = AtomicBool::new(false);
+
 /// For the F10 menu's frame generator entry: Intel's generator when it generates in this run
 /// (chosen in the launcher at the start, `crate::xefg`), so the entry does not name the
 /// settings file's generator, which waits for a run without it.
 pub fn xess_label() -> Option<String> {
-    crate::xefg::presents().then(|| match crate::xefg::status() {
+    crate::xefg::generates().then(|| match crate::xefg::status() {
         Some((version, shown)) => format!("Intel XeSS {version} {shown}x (launcher)"),
         None => "Intel XeSS (launcher)".to_owned(),
     })
@@ -260,7 +268,10 @@ pub fn xess_label() -> Option<String> {
 pub fn status() -> String {
     // Intel's swap chain generates in this run (`crate::xefg`, chosen in the launcher at the start): the F10 entries
     // for frame generation wait until a run without it.
-    if crate::xefg::presents() {
+    if XESS_NEXT_START.load(Relaxed) && !crate::xefg::presents() {
+        return "Intel XeSS gera quadros a partir da próxima abertura do jogo (até lá, nenhum gerador do menu gera).".to_owned();
+    }
+    if crate::xefg::generates() {
         return match crate::xefg::status() {
             Some((version, shown)) => {
                 format!("Intel XeSS {version} {shown}x generates (chosen in the launcher); these entries count in a run without it.")
@@ -333,6 +344,11 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
+    // Intel XeSS picked in the menu: it generates through its own swap chain (`crate::xefg`),
+    // from the next start on; until then, and while it runs, none of these takes its place.
+    if XESS_NEXT_START.load(Relaxed) || crate::xefg::generates() {
+        return (generator, 0);
+    }
     match OFFERED[generator.index()].get() {
         Some(Ok(most)) if can(generator) => (generator, asked().min(*most)),
         _ => (generator, 0),
@@ -547,6 +563,16 @@ static FAILED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
+/// Presents of the title while the camera moved fast ([`crate::fgspeed`]).
+static FAST: AtomicU64 = AtomicU64::new(0);
+/// Whether the last frame was presented as it is for a camera moving fast ([`crate::fgspeed`]):
+/// the counter says so, so that the lower rate shown is not taken for a drop.
+static PAUSED_FAST: AtomicBool = AtomicBool::new(false);
+
+/// Whether FSR's or Chimas Gen's generation is paused now for a camera moving fast.
+pub(crate) fn paused_for_speed() -> bool {
+    PAUSED_FAST.load(Relaxed)
+}
 static RESETS: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -1000,6 +1026,10 @@ enum Shown {
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
+    /// The camera's speed: generation is paused while it is fast ([`crate::fgspeed`]).
+    speed: crate::fgspeed::Speed,
+    /// When the speed was last reported.
+    speed_reported: Option<Instant>,
     swap_chain: IDXGISwapChain3,
     /// The size and format of the swap chain's buffers.
     window: ([u32; 2], DXGI_FORMAT),
@@ -1076,6 +1106,8 @@ impl Presenting {
             interval: Duration::from_micros(33_333),
             earlier: None,
             proxy_rect: None,
+            speed: crate::fgspeed::Speed::default(),
+            speed_reported: None,
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
@@ -1684,9 +1716,13 @@ fn queue_shown(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
-    if crate::xefg::presents() {
+    if crate::xefg::generates() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
         return false;
+    }
+    if crate::xefg::presents() && (wanted().1 > 0 || generated_each() > 0) {
+        // Intel's swap chain is paused for another generator, which presents through it.
+        crate::xefg::stand_aside();
     }
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
@@ -1754,6 +1790,25 @@ fn queue_shown(
         }
         return aside(p, &NO_CAMERA);
     };
+    // A camera moving fast (a driven vehicle): its own frames, as they are ([`crate::fgspeed`]).
+    if let Some(threshold) = crate::fgspeed::threshold() {
+        let fast = p.speed.observe(view.axes()[3], now, threshold);
+        if p.speed_reported.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(10)) {
+            p.speed_reported = Some(now);
+            if let Some((peak, paused)) = p.speed.take_report() {
+                tracing::info!(
+                    fastest = format_args!("{peak:.1}"),
+                    paused = format_args!("{:.0}%", paused * 100.0),
+                    threshold,
+                    "frame generation: the camera's speed, last ten seconds (units a second; ROCKSTCHE_FG_PAUSE_SPEED)"
+                );
+            }
+        }
+        PAUSED_FAST.store(fast, Relaxed);
+        if fast {
+            return aside(p, &FAST);
+        }
+    }
     {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {

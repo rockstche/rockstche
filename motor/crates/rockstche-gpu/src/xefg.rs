@@ -169,6 +169,28 @@ pub fn ask_paused(paused: bool) {
     PAUSED.store(paused, Relaxed);
 }
 
+/// Another generator picked in the F10 menu (FSR, DLSS, Chimas Gen): Intel's swap chain stays, generating nothing,
+/// and the other generates through it; XeSS picked again takes over at the next frame.
+static YIELDED: AtomicBool = AtomicBool::new(false);
+
+/// From the F10 menu's frame generator ([`crate::dlssfg::ask_generator`]): `true` gives way to another generator.
+pub fn ask_yield(other: bool) {
+    YIELDED.store(other, Relaxed);
+}
+
+/// Intel's swap chain presents and generates in this run: made at the start, not paused for another generator.
+pub(crate) fn generates() -> bool {
+    presents() && !YIELDED.load(Relaxed)
+}
+
+/// Another generator presents through Intel's swap chain this frame: XeSS generation off until it is asked again.
+pub(crate) fn stand_aside() {
+    let mut running = held();
+    if let (Some(r), Some(api)) = (running.as_mut(), api()) {
+        set_enabled(api, r, false);
+    }
+}
+
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
@@ -456,6 +478,11 @@ pub(crate) fn tag(
         }
     }
     r.tagged = false;
+    if YIELDED.load(Relaxed) {
+        // Another generator's turn: its inputs are left to it.
+        set_enabled(api, r, false);
+        return None;
+    }
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         r.meter.untagged += 1;
         set_enabled(api, r, false);

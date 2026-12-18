@@ -116,6 +116,7 @@ const TABS: [Tab; 11] = [
             ("GATILHOS", &["ds_triggers", "ds_strength_left", "ds_strength_right", "ds_trigger_feel"]),
             ("VIBRAÇÃO E ANALÓGICOS (QUALQUER CONTROLE)", &["pad_vibration", "pad_dead_left", "pad_dead_right"]),
             ("LUZ, LEITURA E BOTÕES", &["ds_lightbar", "ds_reading", "button_pictures"]),
+            ("OUTROS CONTROLES (VALE AO ABRIR O JOGO)", &["sdl_pads"]),
         ],
     },
     Tab {

@@ -701,7 +701,7 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 
 /// The least free physical RAM, in MiB, for making new host copies
 /// (`ROCKSTCHE_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
-/// Ported from Kelvaroq's 0091 host RAM floor: a run there died
+/// Adapted from another port of the same code, GPL-3 (its host RAM floor): a run there died
 /// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
 /// 147 MB of RAM resident — commit charge is not the resource that ran
 /// out.
@@ -721,7 +721,7 @@ fn host_ram_floor_from(value: Option<&str>) -> u64 {
 
 /// Whether new host copies may be made with `avail` bytes of free
 /// physical RAM: always when the floor is off or RAM could not be asked
-/// (an unanswerable host counts as room, as in Kelvaroq's gate).
+/// (an unanswerable host counts as room, as in that port's gate).
 fn host_ram_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
     floor_mb == 0 || avail.map_or(true, |a| (a >> 20) >= floor_mb)
 }
@@ -2046,6 +2046,11 @@ fn create() -> windows::core::Result<Host> {
         let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
         let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
         rockstche_shader::emit::set_host_amd(is_amd);
+        // NVIDIA (VendorId 0x10DE): graphics stages read user data at rows the driver cannot know
+        // (`rockstche_shader::emit::USER_ZERO`: black or flashing objects otherwise).
+        rockstche_shader::emit::set_host_nvidia(ids.is_some_and(|(vendor, _)| vendor == 0x10DE));
+        // AMD outside Wine: empty join edges are left out of the translations (`rockstche_shader::emit::join_edges`).
+        rockstche_shader::emit::set_join_edges_default(is_amd && !on_wine());
         // Under Wine (Proton, vkd3d-proton on RADV) an AMD card's lists of `ROCKSTCHE_NO_LIVE_QUADS`
         // (the default one and the learned one) work around Windows' driver compiler, which is
         // not there; their form shows coloured spots on lights and glass (issue 632; upstream
@@ -14747,6 +14752,42 @@ impl Host {
     /// buffers placed in it by its maker ([`Host::uav_buffer_from`],
     /// [`Host::owned_title_buffer`]).
     #[track_caller]
+    /// [`Host::buffer_heap`] in card memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`, where the
+    /// host has it: a large BAR), for buffers placed in it that the CPU writes and does not read
+    /// (`crate::copyheaps::mapped_buffer`). `None` where the host has no such heaps or one could not
+    /// be made.
+    pub(crate) fn mapped_buffer_heap(&self, pool: Pool, bytes: u64) -> Option<ID3D12Heap> {
+        if !self.card_mapped_supported() {
+            return None;
+        }
+        crate::made::at("card heap", bytes);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(bytes, Ordering::Relaxed);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: bytes.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        match made.as_ref().ok().and(heap) {
+            Some(heap) => {
+                crate::hostmem::heap(pool, &heap);
+                crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+                Some(heap)
+            }
+            None => {
+                tracing::warn!(error = ?made.err(), bytes, "host buffers: no heap in card memory the CPU maps");
+                None
+            }
+        }
+    }
+
     pub(crate) fn buffer_heap(&self, pool: Pool, bytes: u64) -> Option<ID3D12Heap> {
         crate::made::at("card heap", bytes);
         MADE[4].fetch_add(1, Ordering::Relaxed);

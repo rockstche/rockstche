@@ -363,10 +363,33 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
-        // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
-            .then_some((4, 480)),
+        // The shadow and raster classifiers access packed tile flags through R32_UINT (AMD).
+        uint_buffer: classifier_flags(h, classifier_uint()),
     }
+}
+
+/// Whether the classifiers use R32_UINT for packed tile flags. This loses tiled shadows on
+/// NVIDIA (RTX 5060), so only AMD uses it unless `ROCKSTCHE_CLASSIFIER_UINT` says (1/on, 0/off).
+/// Adapted from another port of the same code, GPL-3.
+pub fn classifier_uint() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| match std::env::var("ROCKSTCHE_CLASSIFIER_UINT").ok().as_deref().map(str::trim) {
+        Some("1" | "on") => Some(true),
+        Some("0" | "off") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(super::lower::host_is_amd)
+}
+
+fn classifier_flags(hash: u64, enabled: bool) -> Option<(u8, u32)> {
+    (enabled && matches!(hash, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)).then_some((4, 480))
+}
+
+#[test]
+fn only_amd_types_the_three_classifier_flag_buffers() {
+    assert_eq!(classifier_flags(0x9991e29feaa26e3e, true), Some((4, 480)));
+    assert_eq!(classifier_flags(0x9991e29feaa26e3e, false), None);
+    assert_eq!(classifier_flags(0x1234, true), None);
 }
 
 thread_local! {

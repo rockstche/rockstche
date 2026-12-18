@@ -47,6 +47,7 @@ pub use rockstche_gpu::dlss;
 pub use rockstche_gpu::dlssfg;
 pub use rockstche_gpu::ffx;
 pub use rockstche_gpu::fsr;
+pub use rockstche_gpu::xess;
 pub use rockstche_gpu::sharpen;
 pub use rockstche_gpu::console;
 pub use rockstche_gpu::copyback;

@@ -222,6 +222,8 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // After the other hooks, whose checks read the title's own bytes.
+    zero_loops(&image);
     // Mouse and keyboard (`ROCKSTCHE_MNK=1`): the mouse camera hook, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { rockstche_hle::mousehook::install(image.base()) };
@@ -291,6 +293,32 @@ fn bvh_builder(image: &rockstche_loader::LoadedImage, hash: &str) -> Result<()> 
 /// detoured to the FidelityFX path. Everything is checked first (the build's
 /// hooks, the imports, NGX and AMD's runtime on the host device); each of
 /// the two missing is said, and with neither the title is left as it is.
+/// The title's `clzero` zeroing loops done by stores of ours where the processor has no `clzero`
+/// and `ROCKSTCHE_ZERO_LOOPS` asks (`rockstche_loader::zeroloops`): one exception a loop otherwise.
+fn zero_loops(image: &rockstche_loader::LoadedImage) {
+    if !rockstche_loader::zeroloops::wanted() {
+        return;
+    }
+    const EXECUTE: u32 = 0x2000_0000;
+    let base = image.base();
+    let info = image.info();
+    let ranges: Vec<(usize, usize)> = info
+        .sections
+        .iter()
+        .filter(|s| s.characteristics & EXECUTE != 0)
+        .map(|s| (base + s.rva as usize, s.virtual_size as usize))
+        .collect();
+    // SAFETY: the image's executable sections, mapped at `base`; no title code runs yet.
+    match unsafe { rockstche_loader::zeroloops::patch(base, info.size_of_image as usize, &ranges) } {
+        Ok((patched, refused)) => tracing::info!(
+            patched,
+            refused,
+            "console instructions: the title's clzero loops done by stores of ours (ROCKSTCHE_ZERO_LOOPS)"
+        ),
+        Err(e) => tracing::warn!("console instructions: clzero loops not patched: {e}"),
+    }
+}
+
 fn dlss(hash: &str, image: &rockstche_loader::LoadedImage) -> Result<()> {
     use rockstche_hle::dlss;
     if !dlss::wanted() {
@@ -318,7 +346,11 @@ fn dlss(hash: &str, image: &rockstche_loader::LoadedImage) -> Result<()> {
     }
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
-    for (upscaler, name, prepared) in [(dlss::DLSS, "DLSS", dlss::prepare()), (dlss::FSR, "FSR", rockstche_hle::fsr::prepare())] {
+    for (upscaler, name, prepared) in [
+        (dlss::DLSS, "DLSS", dlss::prepare()),
+        (dlss::FSR, "FSR", rockstche_hle::fsr::prepare()),
+        (dlss::XESS, "XeSS", rockstche_hle::xess::prepare()),
+    ] {
         match prepared {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
@@ -333,7 +365,7 @@ fn dlss(hash: &str, image: &rockstche_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
-        not_used("neither DLSS nor FSR is there");
+        not_used("none of DLSS, FSR and XeSS is there");
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not

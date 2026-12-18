@@ -38,6 +38,7 @@ mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
 mod windows;
+pub mod zeroloops;
 
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,

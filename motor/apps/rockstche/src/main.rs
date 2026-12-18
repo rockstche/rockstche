@@ -349,6 +349,18 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 /// the game (panics: `rockstche_loader::crash`) would leave nothing behind: it goes to the log and to
 /// a message on the screen too.
 fn main() -> Result<()> {
+    // A panic's message and place into the log (the console is not seen when the launcher opens
+    // the engine; code 0x65 alone says nothing of where). Then as before.
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        tracing::error!(
+            thread = thread.name().unwrap_or("?"),
+            "the engine panicked: {info}\n{}",
+            std::backtrace::Backtrace::force_capture()
+        );
+        before(info);
+    }));
     let command = std::env::args().nth(1);
     let launched = command.as_deref() == Some("play");
     // The Agility SDK's runtime (D3D12\ beside this exe, `agility.rs`): without

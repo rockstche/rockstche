@@ -22,7 +22,8 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -71,8 +72,94 @@ const READABLE: usize = 100;
 /// Every save operation, so none sees another's half-made version.
 static SAVES: Mutex<()> = Mutex::new(());
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+/// The lock for a save operation of the title's: after the writes it submitted before
+/// ([`wait_written`]), so it sees them.
+fn saves_lock() -> MutexGuard<'static, ()> {
+    wait_written(None);
+    disk_lock()
+}
+
+fn disk_lock() -> MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Updates the title submits asynchronously are written by threads of ours, one at a time in the
+/// order submitted, so the title's thread does not wait for the disk (autosave hitches of 0.3 to
+/// 1.4 s). `ROCKSTCHE_SAVE_THREAD=0` writes them on the title's thread, as before. Adapted from
+/// another port of the same code, GPL-3.
+struct Queued {
+    submitted: u64,
+    done: u64,
+}
+
+static QUEUED: Mutex<Queued> = Mutex::new(Queued { submitted: 0, done: 0 });
+static WRITTEN: Condvar = Condvar::new();
+
+fn queued() -> MutexGuard<'static, Queued> {
+    QUEUED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn save_thread() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("ROCKSTCHE_SAVE_THREAD").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+        tracing::info!(on, "game saves: written by a thread of ours in the order submitted (ROCKSTCHE_SAVE_THREAD=0: on the title's)");
+        on
+    })
+}
+
+/// Waits (at most `timeout`) until every write submitted so far is done; whether they are.
+fn wait_written(timeout: Option<Duration>) -> bool {
+    let start = Instant::now();
+    let mut q = queued();
+    let target = q.submitted;
+    while q.done < target {
+        q = match timeout {
+            None => WRITTEN.wait(q).unwrap_or_else(|e| e.into_inner()),
+            Some(t) => {
+                let left = t.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    return false;
+                }
+                WRITTEN.wait_timeout(q, left).unwrap_or_else(|e| e.into_inner()).0
+            }
+        };
+    }
+    true
+}
+
+/// Before the process ends: the submitted writes finish (at most 5 s).
+pub(super) fn drain_on_exit() {
+    if !wait_written(Some(Duration::from_secs(5))) {
+        tracing::warn!("game saves: still writing after 5 s at the end; the last one may be lost");
+    }
+}
+
+/// A write's turn in the queue: [`Turn::wait`] waits for the ones before it; dropped, it is done
+/// (written, failed or never run), after the ones before it.
+struct Turn(u64);
+
+impl Turn {
+    fn take() -> Turn {
+        let mut q = queued();
+        q.submitted += 1;
+        Turn(q.submitted - 1)
+    }
+
+    fn wait(&self) {
+        let mut q = queued();
+        while q.done != self.0 {
+            q = WRITTEN.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.wait();
+        queued().done += 1;
+        WRITTEN.notify_all();
+    }
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -351,6 +438,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -437,7 +525,7 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
-        let _saves = saves_lock();
+        let _saves = disk_lock();
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -937,8 +1025,22 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let identity = (&raw const SUBMIT).cast();
+    let Some(update) = get(update) else {
+        return xasync::finished(block, identity, E_INVALIDARG);
+    };
+    if !save_thread() {
+        return xasync::finished(block, identity, update.submit());
+    }
+    // The title may close the update as soon as this returns: the write has its own copy.
+    let update = update.clone();
+    let turn = Turn::take();
+    xasync::pending_with(block, identity, move || {
+        turn.wait();
+        let hr = update.submit();
+        drop(turn);
+        if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+    })
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -977,3 +1079,27 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+#[test]
+fn queued_submits_are_written_in_order_before_a_read() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("rockstche-fifo-{}-{unique}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let c = Container { dir: container_dir(&root, "slot"), name: "slot".into() };
+    let block = || Box::new(AsyncBlock { queue: std::ptr::null(), context: std::ptr::null_mut(), callback: None, internal: [0; 4] });
+    let mut blocks: Vec<Box<AsyncBlock>> = (0..8).map(|_| block()).collect();
+    for (i, b) in blocks.iter_mut().enumerate() {
+        let update = Update { dir: c.dir.clone(), name: c.name.clone(), display: None,
+            changes: vec![("checkpoint".into(), Some(vec![i as u8]))] };
+        let handle = give(update);
+        assert_eq!(submit_async(&OBJECT, handle, &raw mut **b), S_OK);
+        close_update(&OBJECT, handle);
+    }
+    assert_eq!(read(&c, None).unwrap(), vec![("checkpoint".into(), vec![7])]);
+    for b in &mut blocks {
+        assert_eq!(xasync::XAsyncGetStatus(&raw mut **b, true), S_OK);
+    }
+    assert!(wait_written(Some(Duration::from_secs(5))));
+    std::fs::remove_dir_all(root).unwrap();
+}

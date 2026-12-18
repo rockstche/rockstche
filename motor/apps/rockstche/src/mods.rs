@@ -51,8 +51,11 @@ fn find_mfg_dll() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
+            // The Universal MFG-Unlocker (1.7.3 on, MIT) names its file MFGUnlocker.dll; older ones winmm.dll.
+            candidates.push(bin_dir.join("mfg").join("MFGUnlocker.dll"));
             candidates.push(bin_dir.join("mfg").join("winmm.dll"));
             if let Some(root) = bin_dir.parent() {
+                candidates.push(root.join("mfg").join("MFGUnlocker.dll"));
                 candidates.push(root.join("mfg").join("winmm.dll"));
             }
         }

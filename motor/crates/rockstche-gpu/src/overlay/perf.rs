@@ -522,7 +522,13 @@ mod sampler {
                 let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
                 let mut after = rate.chars().count() as u16 * 2 + 1;
                 head.push(span(0, rate, Tone::Heading));
-                if let Some(shown) = shown {
+                if each > 0 && crate::dlssfg::paused_for_speed() && xess.is_none() {
+                    // Paused at speed: the title's own frames only, said so (not a drop).
+                    let paused = format!("({})", rockstche_core::i18n::text("perf.fg_paused_speed"));
+                    let width = paused.chars().count() as u16;
+                    head.push(span(after, paused, Tone::Dim));
+                    after += width + 1;
+                } else if let Some(shown) = shown {
                     let shown = format!("({shown:.0})");
                     let width = shown.chars().count() as u16;
                     head.push(span(after, shown, Tone::Rgb(GENERATED)));
@@ -677,6 +683,11 @@ mod sampler {
                 }
                 _ if crate::xefg::presents() => ("XeSS (waiting)".to_owned(), Tone::Dim),
                 Some(crate::dlssfg::Generator::Dlss) if each > 0 => (format!("DLSS {}x", each + 1), Tone::Rgb(GENERATED)),
+                Some(crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Chimas)
+                    if each > 0 && crate::dlssfg::paused_for_speed() =>
+                {
+                    (rockstche_core::i18n::text("perf.fg_paused_speed").to_owned(), Tone::Dim)
+                }
                 Some(crate::dlssfg::Generator::Fsr) if each > 0 => {
                     (format!("{} {}x", fsr(crate::dlssfg::fsr_version_made()), each + 1), Tone::Rgb(GENERATED))
                 }

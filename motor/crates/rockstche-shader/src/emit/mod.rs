@@ -128,13 +128,13 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_max_wave, host_uses_wave32, set_host_amd,
-    set_host_max_wave, set_host_rdna2,
+    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_max_wave, host_nvidia, host_uses_wave32, set_host_amd,
+    set_host_max_wave, set_host_nvidia, set_host_rdna2,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -179,6 +179,34 @@ pub fn loop_report() -> bool {
     *ON.get_or_init(|| {
         cfg!(feature = "diagnostics") && std::env::var_os("ROCKSTCHE_LOOP_REPORT").is_some_and(|v| v != "0")
     })
+}
+
+static JOIN_EDGES_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The host's default for [`join_edges`]: an AMD card outside Wine (`rockstche-gpu` says so once the device is made).
+pub fn set_join_edges_default(on: bool) {
+    JOIN_EDGES_HOST.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether empty join edges are left out before loops get one latch (`bitcode::Module::skip_empty_edges`):
+/// `ROCKSTCHE_JOIN_EDGES` (1/on, 0/off), else the host's default ([`set_join_edges_default`]). Part of
+/// the translation, so the shader cache keys on it. Adapted from another port of the same code, GPL-3.
+pub fn join_edges() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| match std::env::var("ROCKSTCHE_JOIN_EDGES").ok().as_deref().map(str::trim) {
+        Some("1" | "on") => Some(true),
+        Some("0" | "off") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| JOIN_EDGES_HOST.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether a loop's iteration count is tested on the branch ahead of a latch that only leads back
+/// (`ROCKSTCHE_LOOP_EXIT=1`, opt-in, adapted from another port of the same code, GPL-3: a limit exit through the other arm continues with
+/// partial state). Part of the translation, so the shader cache keys on it.
+pub fn loop_exit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ROCKSTCHE_LOOP_EXIT").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
 }
 
 /// The clean-up passes that run over a translated program before it is

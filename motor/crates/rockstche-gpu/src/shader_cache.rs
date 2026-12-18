@@ -95,6 +95,12 @@ fn host_values(hash: &mut blake3::Hasher) {
     // And the widest waves the host runs: a host of 64-lane waves retries
     // with the 32-lane forms what does not translate for 64.
     hash.update(&rockstche_shader::emit::host_max_wave().to_le_bytes());
+    // And whether the host is NVIDIA's, whose graphics stages read user data at rows the
+    // driver cannot know (`rockstche_shader::emit::USER_ZERO`).
+    hash.update(&[u8::from(rockstche_shader::emit::host_nvidia())]);
+    // And the loop shaping the translations take on this host (`rockstche_shader::emit::join_edges`,
+    // `loop_exit`).
+    hash.update(&[u8::from(rockstche_shader::emit::join_edges()), u8::from(rockstche_shader::emit::loop_exit())]);
     // And the programs whose heap indices are marked non-uniform: their default list
     // depends on the host (RDNA 2), not only on ROCKSTCHE_HEAP_NONUNIFORM.
     for program in rockstche_shader::emit::heap_nonuniform_programs() {
