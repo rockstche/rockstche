@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.33.0** (19/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.33.1** (19/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -263,6 +263,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.33.1** (19/12/2026): Corrige o erro 0x00000065 ao abrir o jogo, em que ele fechava na primeira tentativa e só abria na segunda. O motor escrevia avisos num console que já tinha sido fechado. Ninguém precisa preparar os shaders de novo.
 - **1.33.0** (19/12/2026): Menos travadas na cidade: na mesma máquina, duas partidas de 29 minutos foram de 20 travadas para 7. Novo: o motor mede se quem está no limite é a placa ou o processador e, se a placa estiver no limite e sobrar processador, liga sozinho na próxima abertura um modo em que os dois trabalham em paralelo (cerca de 2% mais FPS numa RX 7800 XT; nas outras placas ainda em teste, e se uma partida cair ele volta ao normal sozinho; para ligar já na primeira partida ou desligar: Configurações → Renderização). Limite de FPS com 120 e Ilimitado, no launcher e no F10 (o jogo parava em 60; para passar disso, o monitor precisa ter mais de 60 Hz ou a sincronização vertical ficar desligada; conferido só no menu). Perfis Xbox Series S, Xbox Series X e PlayStation 5 Pro (Series S e PS5 Pro em teste). Botão "Configurar para este PC", que sugere as opções para a sua placa. Pequenos ganhos de processador nas texturas. Ninguém precisa preparar os shaders de novo.
 - **1.32.2** (19/12/2026): Placas de 12 e 16 GB: o motor deixa menos memória da placa vazia e parada, sem mexer na imagem. Numa RX 7800 XT de 16 GB, depois de umas 2 horas de jogo a memória enchia e o FPS despencava de 32 para 12. Com a correção, numa partida de quase 30 minutos a memória ficou abaixo do limite e isso não voltou; ainda falta confirmar em partidas mais longas. Também protege melhor partes do ray tracing e da imagem para não saírem da placa, em todas as placas. Ainda podem acontecer travadas curtas ao carregar partes novas da cidade. Quem já usa a 1.31.0 ou mais nova não precisa preparar os shaders de novo. Para atualizar: botão Atualizar jogo no launcher.
 - **1.32.1** (18/12/2026): No launcher, a opção de upscaler que se chamava FSR (AMD e outras) agora se chama FSR 4, para não confundir com a nova FSR 3.1. Só o nome mudou: o motor é o mesmo da 1.32.0 e não é preciso preparar os shaders de novo.

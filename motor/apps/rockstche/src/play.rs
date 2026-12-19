@@ -350,13 +350,63 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Leaves the console window Windows made for this process when the
 /// launcher started it (nothing else shares it): the log is in its file.
+///
+/// What is printed then goes nowhere. The standard handles that named the
+/// console are closed with it, and the next file or thread opened may get
+/// the same number: a print went to that, was refused ("failed printing to
+/// stderr: access denied") and ended the game at its start, now and then.
 pub(crate) fn hide_console() {
-    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    use windows_sys::Win32::System::Console::{
+        FreeConsole, GetConsoleMode, GetConsoleProcessList, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE, SetStdHandle,
+    };
     let mut ids = [0u32; 4];
     // SAFETY: a buffer of that many ids.
     let sharing = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
-    if sharing == 1 {
-        // SAFETY: no handle of the console is held.
-        unsafe { FreeConsole() };
+    if sharing != 1 {
+        return;
+    }
+    // (One sent to a file or a pipe is not the console's, and stays.)
+    let ours = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|which| {
+        let mut mode = 0;
+        // SAFETY: a query of this process's own handle.
+        (which, unsafe { GetConsoleMode(GetStdHandle(which), &mut mode) } != 0)
+    });
+    for (which, _) in ours.into_iter().filter(|o| o.1) {
+        // Before the console goes: no moment with a handle of another thing.
+        // Null, which prints take as nowhere, if there is no NUL.
+        let nowhere = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open("NUL")
+            .map_or(std::ptr::null_mut(), std::os::windows::io::IntoRawHandle::into_raw_handle);
+        // SAFETY: a handle of our own, left open for as long as the process runs.
+        unsafe { SetStdHandle(which, nowhere) };
+    }
+    // SAFETY: no standard handle names the console any more.
+    unsafe { FreeConsole() };
+}
+
+#[cfg(test)]
+mod tests {
+    /// Run by `teste-console.ps1` in a process with a console of its own, as
+    /// the launcher starts the engine: files opened after the console is gone
+    /// take its handles' numbers, and the prints must not reach them.
+    #[test]
+    #[ignore = "needs a console of its own"]
+    fn a_print_after_the_console_is_gone_goes_nowhere() {
+        use std::io::Write;
+        let out = std::env::var("ROCKSTCHE_TEST_CONSOLE_OUT").unwrap();
+        if std::env::var_os("ROCKSTCHE_TEST_CONSOLE_OLD").is_some() {
+            // SAFETY: what the engine did before, for comparison.
+            unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+        } else {
+            super::hide_console();
+        }
+        let me = std::env::current_exe().unwrap();
+        let files: Vec<_> = (0..500).map(|_| std::fs::File::open(&me).unwrap()).collect();
+        let said = (std::io::stdout().write_all(b"x\n"), std::io::stdout().flush(), std::io::stderr().write_all(b"x\n"));
+        std::fs::write(out, format!("{said:?}")).unwrap();
+        drop(files);
     }
 }
