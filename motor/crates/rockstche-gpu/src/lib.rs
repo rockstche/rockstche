@@ -35,6 +35,7 @@ mod pix;
 mod made;
 mod heaps;
 mod sparse;
+pub mod balance;
 pub mod cardmem;
 mod hostmem;
 pub mod fastfp;

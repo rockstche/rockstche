@@ -456,3 +456,28 @@ fn compute_lists_run_on_the_compute_queue() {
         }
     }
 }
+
+/// What the title set goes onto the next part of a list that is cut
+/// (`crate::draw::State::replay`): a compute list closes after it, and a
+/// direct one still takes all of it.
+#[test]
+#[ignore = "requires hardware D3D12 with the debug layer, ROCKSTCHE_ASYNC_COMPUTE=1 and ROCKSTCHE_D3D12_DEBUG=1; run alone"]
+fn the_state_of_draws_is_not_set_on_a_compute_list() {
+    let host = crate::host::host().expect("D3D12 host");
+    assert!(crate::queues::async_compute(), "run with ROCKSTCHE_ASYNC_COMPUTE=1 on cards it is off for");
+    let mut wrong = Vec::new();
+    for kind in [2, 0] {
+        for (what, mut state) in
+            [("nothing set", crate::draw::State::default()), ("all set", crate::draw::State::drawn_for_test())]
+        {
+            let list = crate::list::host_list(crate::list::list_for_test(kind)).expect("host side");
+            state.replay(list);
+            // SAFETY: an open list of ours, submitted nowhere.
+            let closed = unsafe { list.list.Close() };
+            if let (Err(e), said) = (closed, host.log_messages()) {
+                wrong.push(format!("kind {kind}, {what}: {e}; {said:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

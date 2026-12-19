@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.32.2 para Windows (19/12/2026)
+﻿ROCKSTCHE 1.33.0 para Windows (19/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -35,10 +35,14 @@ Se o jogo está rodando bem, você pode ficar na versão atual e atualizar quand
 SE O JOGO CAIR OU PISCAR DEPOIS DE ATUALIZAR
 Feche tudo e abra pelo ABRIR-MODO-SEGURO.cmd (nesta pasta). Ele desliga as novidades da 1.26.0
 (escrita direta na memória da placa e segunda fila) e da 1.29.0 (memória das cópias, carregamento
-do mundo e nitidez das texturas), as contas rápidas da RX 9000 (1.30.0) e a economia de
-memória das placas de 8 GB (1.32.0), e abre sem o mod menu. Se melhorar, mande o log.
+do mundo e nitidez das texturas), as contas rápidas da RX 9000 (1.30.0), a economia de
+memória das placas de 8 GB (1.32.0) e a placa em paralelo (1.33.0), e abre sem o mod menu. Se melhorar, mande o log.
 
 PLACA DE 8 GB OU POUCO FPS
+- Botão "Configurar para este PC" (aba Configurações): olha o seu PC e sugere as opções. Só muda se você confirmar.
+- "Placa e processador em paralelo" (Configurações → Renderização): no Padrão o jogo mede quem tem
+  folga e, se a placa estiver no limite, liga sozinho na próxima abertura. Em teste. Se uma partida
+  assim cair, ele volta ao normal sozinho.
 - Placas com menos de 10 GB: o motor já economiza memória da placa sozinho. Prefira 1080p, e feche
   o navegador e o Discord antes de jogar. Se o FPS cair muito depois de um tempo, escolha 2500 MB em
   Configurações → Renderização → Memória de texturas.

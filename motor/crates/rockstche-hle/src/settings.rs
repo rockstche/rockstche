@@ -20,6 +20,7 @@
 
 mod file;
 mod menu;
+mod profile;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -54,6 +55,8 @@ struct Opt {
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+    /// The console profile's value ([`profile`]), where nothing else says one.
+    profile: Pick,
 }
 
 impl Opt {
@@ -62,7 +65,7 @@ impl Opt {
         self.env
             .as_ref()
             .map(|e| e.1)
-            .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or_else(|| self.running.or(self.profile).map(|i| self.def.choices[i].value))
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -82,6 +85,7 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
+            None if let Some(i) = self.profile => format!("PS5 Pro ({})", self.def.choices[i].text),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
             None if self.def.key == "taa" && rockstche_gpu::dlss::external_active() && !keep_game_taa() => {
                 "default (0)".to_owned()
@@ -103,6 +107,9 @@ impl Opt {
         }
         match pick {
             Some(i) => display_choice(self.def.target, self.def.choices[i].text),
+            None if let Some(i) = self.profile => {
+                format!("PS5 Pro ({})", display_choice(self.def.target, self.def.choices[i].text))
+            }
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = rockstche_core::i18n::text("menu.value.default");
                 let ours_label = match self.def.target {
@@ -451,6 +458,9 @@ fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return rockstche_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
+    if text == "unlimited" {
+        return "Ilimitado".to_owned();
+    }
     if text == "chimasnet" {
         return "Chimas Gen (teste)".to_owned();
     }
@@ -581,6 +591,7 @@ pub fn load(path: PathBuf) {
             queued: None,
             title: None,
             env: env(def),
+            profile: profile::value(def.key).and_then(|v| parse(def, v).flatten()),
         })
         .collect();
     for line in file.strays() {
@@ -629,6 +640,19 @@ pub fn load(path: PathBuf) {
         .filter(|o| o.wanted.is_some())
         .map(|o| format!("{}={}", o.def.key, o.text(o.wanted)))
         .collect();
+    let of_profile = opts.iter().filter(|o| o.profile.is_some()).count();
+    if of_profile > 0 {
+        let own: Vec<String> = opts
+            .iter()
+            .filter(|o| o.profile.is_some() && (o.env.is_some() || o.wanted.is_some()))
+            .map(|o| format!("{}={}", o.def.key, o.env.as_ref().map_or_else(|| o.text(o.wanted), |(t, _)| t.clone())))
+            .collect();
+        println!(
+            "settings       PlayStation 5 Pro profile: {} of its {of_profile} options in use; the player's own kept: {}",
+            of_profile - own.len(),
+            if own.is_empty() { "none".to_owned() } else { own.join(", ") }
+        );
+    }
     let fixed: Vec<String> = opts
         .iter()
         .filter_map(|o| {
@@ -957,7 +981,11 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa) {
+        let ours_now = effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa);
+        if o.def.key == "frame_rate" {
+            rockstche_gpu::frame::cap(ours_now.unwrap_or(was) as u32);
+        }
+        match ours_now {
             // (a field the draw scale changed holds our value, not the title's)
             None => {
                 if first || o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
@@ -1084,7 +1112,7 @@ pub unsafe fn asking(manager: usize) {
         if o.def.target.in_block()
             && let Some(v) = effective_block_value(
                 o.def.key,
-                pick.map(|i| o.def.choices[i].value),
+                pick.or(o.profile).map(|i| o.def.choices[i].value),
                 external_upscaler,
                 keep_taa,
             )

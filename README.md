@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.32.2** (19/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.33.0** (19/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -146,17 +146,25 @@ Cada opção começa em **Padrão**, que deixa a escolha do motor (ou a que voc�
 
 | Seção | Opção | Escolhas |
 |---|---|---|
-| **Tela e saída** | **Janela** | Tela cheia sem borda · Janela |
-| | **Limite de FPS na tela** | 30 · 40 · 50 · 60 FPS |
+| **Tela e saída** | **Perfil do console** | Xbox Series X (padrão) · Xbox Series S (mais leve) · PlayStation 5 Pro (mais detalhes) |
+| | **Janela** | Tela cheia sem borda · Janela |
+| | **Limite de FPS na tela** | 30 · 40 · 50 · 60 (padrão) · 120 FPS · Ilimitado |
 | | **Painel F3 ao abrir** | Ligado · Desligado |
 | **Renderização** | **Renderização** | Nativo AA (1440p) · Qualidade (1080p → 1440p) · Equilíbrio (960p → 1440p) · Desempenho (720p → 1440p) · 1080p nativo (sem upscale) · FSR (720p → 1080p) · Qualidade 4K (1440p → 4K) · Desempenho 4K (1080p → 4K) |
 | | **Upscaler** | FSR (padrão nas AMD) · FSR 3.1 (mais FPS, imagem menos limpa) · DLSS (NVIDIA RTX, em teste) |
-| | **Geração de quadros** | FSR 3 FG (2×) · FSR 4 FG (só RX 9000) · Desligada |
+| | **Geração de quadros** | FSR 3 FG (2×) · FSR 4 FG (só RX 9000) · XeSS FG (2× a 4×) · DLSS FG (RTX 40/50, em teste) · Desligada |
+| | **Placa e processador em paralelo** | Padrão (automático) · Ligado (teste) · Desligado |
 | **Controles** | **Sensibilidade do mouse** | 1.0 · 1.5 · 2.0 · 2.5 · 3.0 · 4.0 |
 | | **Inverter mouse Y** | Não · Sim |
 | **Jogo e cache** | | Pasta do jogo, pré-carregar shaders e abrir a pasta de logs (os registros de cada partida, que servem para achar a causa de travadas). |
 
 A geração de quadros é escolhida à parte. Nas opções em 1080p ela fica desligada se você não escolher.
+
+**Configurar para este PC:** o botão olha a placa, a memória, o processador e a tela e sugere as opções do launcher e do F10, com a meta de chegar perto de 30 FPS sem geração de quadros. Ele mostra tudo antes, só muda se você confirmar e dá para voltar atrás. Para placas mais fracas as sugestões ainda são estimativas.
+
+**Placa e processador em paralelo:** no **Padrão**, o motor mede durante a partida quem tem folga. Se a placa estiver no limite e sobrar processador, na próxima abertura ele usa essa sobra para a placa fazer duas coisas ao mesmo tempo. Se uma partida assim cair, ele volta sozinho ao modo normal. **Ligado** já começa na primeira partida. Só foi jogado numa RX 7800 XT (cerca de 2% mais FPS); nas outras placas está em teste.
+
+**Limite acima de 60:** só aparece em monitor de mais de 60 Hz, ou com a sincronização vertical desligada no F10. No **Ilimitado** a placa trabalha e esquenta mais.
 
 ### Mod menu (Kerosene)
 
@@ -255,6 +263,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.33.0** (19/12/2026): Menos travadas na cidade: na mesma máquina, duas partidas de 29 minutos foram de 20 travadas para 7. Novo: o motor mede se quem está no limite é a placa ou o processador e, se a placa estiver no limite e sobrar processador, liga sozinho na próxima abertura um modo em que os dois trabalham em paralelo (cerca de 2% mais FPS numa RX 7800 XT; nas outras placas ainda em teste, e se uma partida cair ele volta ao normal sozinho; para ligar já na primeira partida ou desligar: Configurações → Renderização). Limite de FPS com 120 e Ilimitado, no launcher e no F10 (o jogo parava em 60; para passar disso, o monitor precisa ter mais de 60 Hz ou a sincronização vertical ficar desligada; conferido só no menu). Perfis Xbox Series S, Xbox Series X e PlayStation 5 Pro (Series S e PS5 Pro em teste). Botão "Configurar para este PC", que sugere as opções para a sua placa. Pequenos ganhos de processador nas texturas. Ninguém precisa preparar os shaders de novo.
 - **1.32.2** (19/12/2026): Placas de 12 e 16 GB: o motor deixa menos memória da placa vazia e parada, sem mexer na imagem. Numa RX 7800 XT de 16 GB, depois de umas 2 horas de jogo a memória enchia e o FPS despencava de 32 para 12. Com a correção, numa partida de quase 30 minutos a memória ficou abaixo do limite e isso não voltou; ainda falta confirmar em partidas mais longas. Também protege melhor partes do ray tracing e da imagem para não saírem da placa, em todas as placas. Ainda podem acontecer travadas curtas ao carregar partes novas da cidade. Quem já usa a 1.31.0 ou mais nova não precisa preparar os shaders de novo. Para atualizar: botão Atualizar jogo no launcher.
 - **1.32.1** (18/12/2026): No launcher, a opção de upscaler que se chamava FSR (AMD e outras) agora se chama FSR 4, para não confundir com a nova FSR 3.1. Só o nome mudou: o motor é o mesmo da 1.32.0 e não é preciso preparar os shaders de novo.
 - **1.32.0** (18/12/2026): Placas com menos de 10 GB de memória (RX 7600, RX 6600 e parecidas): o motor deixa bem menos memória da placa vazia e parada, sem mexer na imagem. No teste, simulando 8 GB numa placa maior em 1080p, foram cerca de 450 MB a menos. A ideia é evitar que o FPS despenque depois de um tempo de jogo, mas ainda falta confirmar em placas de 8 GB de verdade: se a sua é assim, conte como ficou e mande o log. Liga sozinho, não precisa escolher nada. Novo no launcher: em Configurações > Renderização > Upscaler, a opção "FSR 3.1 (mais FPS, imagem menos limpa)". Num teste em 4K Desempenho numa RX 7800 XT, o FPS foi de 32 para 36. O padrão continua o FSR de antes. Launcher: corrigido o aviso de atualização, que às vezes dizia que não conseguiu verificar. Quem já estava na 1.31.0 não precisa preparar os shaders de novo. Se algo piorar, abra pelo ABRIR-MODO-SEGURO.cmd, que também desliga a novidade das placas de 8 GB, e mande o log. AMD funcionando, NVIDIA em ajustes e teste.

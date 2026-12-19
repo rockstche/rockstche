@@ -1765,6 +1765,11 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+    let [wide, wide_kept, past, past_kept, ready, waited] = crate::ownedslab::figures();
+    tracing::info!(
+        "  copies placed in shared heaps: {wide} MB in {wide_kept} MB of heaps, and {past} MB in {past_kept} MB of small \
+         ones past their bound; small heaps taken ready {ready}, made while a copy waited {waited}",
+    );
     let [shapes, shapes_most, entries, room, free, ownerless, cap, entry_bytes] = crate::descriptor::views_counts();
     tracing::info!(
         "  placed views' shapes {shapes} of {shapes_most}; views table {entries} entries ({} MB of room for {room},          {free} free for reuse), {ownerless} of them views without a resource (at most {cap}, ROCKSTCHE_OWNERLESS_VIEWS)",

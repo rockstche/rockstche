@@ -10714,7 +10714,8 @@ impl HostList {
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "a host command list did not close ({e}): a command recorded into it was invalid ({} list)",
+                if self.compute { "compute" } else { "graphics" }
             ));
         }
         self.closed_side(LEASE_LIST);
@@ -13713,6 +13714,7 @@ impl Meter {
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::threadcpu::report(fps);
+            crate::balance::frame_line(fps, draws);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -14630,6 +14632,7 @@ impl Host {
             )
         };
         crate::streamload::committed(began.elapsed());
+        crate::streamload::slow("a buffer of its own", size, began.elapsed(), std::panic::Location::caller());
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);

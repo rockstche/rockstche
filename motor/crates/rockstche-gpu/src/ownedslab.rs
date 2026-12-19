@@ -59,6 +59,13 @@ const WIDE: Shape = Shape { heap: 16 << 20, largest: 1 << 20, slack: 64 << 20 };
 /// On a card short of memory. The largest copy is half a heap: past that a
 /// heap would hold one copy, and save no call.
 const TIGHT: Shape = Shape { heap: 1 << 20, largest: 512 << 10, slack: 16 << 20 };
+/// For what the wide heaps refuse, on an AMD card: a committed buffer of 64 KiB takes 256 KiB there
+/// (`crate::copyheaps`), so a heap of 256 KiB kept by one copy takes no more than that copy
+/// committed, and no bound is needed. With one, copies that live on pinned the heaps at it and the
+/// rest were committed all the same (the tests below: 96 of 100).
+const PACKED: Shape = Shape { heap: crate::copyheaps::SLAB, largest: crate::copyheaps::MOST, slack: u64::MAX };
+/// The same where a committed buffer takes its own bytes alone: bounded.
+const PACKED_BOUND: Shape = Shape { slack: 64 << 20, ..PACKED };
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
 
@@ -192,61 +199,120 @@ static SMALL_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     now: None,
 });
 
-/// Heaps of [`TIGHT`] made ahead, and the most there are: copies of 64 KiB
-/// for 256 views. Their bytes are the card's, so no more than that.
+/// The same on a card with room, for the copies the wide heaps refuse ([`may_grow`]): a few copies
+/// that live on pin those heaps at their bound, and every copy after was committed in the frame that
+/// asked for it (121,000 in two hours on an RX 7800 XT, up to 0.9 s of one frame in the driver with
+/// the card near full). Counted apart, so the wide heaps' bound does not hold these too.
+static PAST_COUNTS: Counts = Counts { live: AtomicU64::new(0), kept: AtomicU64::new(0) };
+static PAST_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    shape: &PACKED_BOUND,
+    counts: &PAST_COUNTS,
+    now: None,
+});
+
+/// Heaps made ahead and the most there are: of [`TIGHT`] on a card short of memory, copies of 64 KiB
+/// for 256 views; of [`PACKED`] on one with room, for 512 (a burst of the world's loading asks for
+/// some 700). Their bytes are the card's (16 and 32 MiB), so no more than that.
 static SPARE: Mutex<Vec<ID3D12Heap>> = Mutex::new(Vec::new());
 static SPARE_TAKEN: std::sync::Condvar = std::sync::Condvar::new();
 const SPARES: usize = 16;
+const SPARES_ROOMY: usize = 128;
 
-/// A heap of [`TIGHT`] made ahead by a thread of ours, or made here where
-/// none is ready.
-fn spare() -> Option<ID3D12Heap> {
+/// Heaps taken ready, and made by the copy that asked since none was.
+static SPARE_COUNT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The measures of the heaps made ahead on this card, and how many.
+fn ahead() -> (&'static Shape, usize) {
+    if crate::cardmem::roomy() { (&PACKED, SPARES_ROOMY) } else { (&TIGHT, SPARES) }
+}
+
+/// The thread that makes heaps ahead ([`ahead`]), started at the first call; whether it runs.
+fn maker() -> bool {
     static MAKER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let maker = *MAKER.get_or_init(|| {
+    *MAKER.get_or_init(|| {
+        let (shape, most) = ahead();
         std::thread::Builder::new()
             .name("rockstche spare heaps".to_owned())
-            .spawn(|| {
+            .spawn(move || {
                 loop {
                     let mut ready = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-                    while ready.len() >= SPARES {
+                    while ready.len() >= most {
                         ready = SPARE_TAKEN.wait(ready).unwrap_or_else(|e| e.into_inner());
                     }
                     drop(ready);
                     // Not under the lock: a copy then never waits for this.
-                    match make(&TIGHT) {
+                    match make(shape) {
                         Some(heap) => SPARE.lock().unwrap_or_else(|e| e.into_inner()).push(heap),
                         None => std::thread::sleep(std::time::Duration::from_secs(1)),
                     }
                 }
             })
             .is_ok()
-    });
-    if maker {
+    })
+}
+
+/// A heap made ahead ([`ahead`]) by a thread of ours, or made here where
+/// none is ready.
+fn spare() -> Option<ID3D12Heap> {
+    if maker() {
         let heap = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
         SPARE_TAKEN.notify_one();
         if heap.is_some() {
+            SPARE_COUNT[0].fetch_add(1, Relaxed);
             return heap;
         }
     }
-    make(&TIGHT)
+    SPARE_COUNT[1].fetch_add(1, Relaxed);
+    make(ahead().0)
 }
 
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
-/// commit on its own.
+/// commit on its own. `ROCKSTCHE_OWNED_SLAB_PAST=0` leaves what the wide
+/// heaps refuse committed, as before.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| {
-        !matches!(std::env::var("ROCKSTCHE_OWNED_SLAB").as_deref().map(str::trim), Ok("0" | "off" | "false"))
+    static ON: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
+    let [on, past] = *ON.get_or_init(|| {
+        ["ROCKSTCHE_OWNED_SLAB", "ROCKSTCHE_OWNED_SLAB_PAST"]
+            .map(|name| !matches!(std::env::var(name).as_deref().map(str::trim), Ok("0" | "off" | "false")))
     });
     if !on {
         return None;
     }
-    if crate::cardmem::roomy() {
-        SLABS.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(&WIDE))
-    } else {
-        SMALL_SLABS.lock().unwrap_or_else(|e| e.into_inner()).place(size, spare)
+    if !crate::cardmem::roomy() {
+        return SMALL_SLABS.lock().unwrap_or_else(|e| e.into_inner()).place(size, spare);
     }
+    if past {
+        maker();
+    }
+    let wide = SLABS.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(&WIDE));
+    if wide.is_some() || !past {
+        return wide;
+    }
+    let mut slabs = PAST_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::host::host().is_some_and(|h| amd(h)) {
+        slabs.shape = &PACKED;
+    }
+    slabs.place(size, spare)
+}
+
+/// Whether the card is an AMD one (asked of the adapter once).
+fn amd(host: &crate::host::Host) -> bool {
+    static AMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AMD.get_or_init(|| host.is_amd())
+}
+
+/// The memory line's part: MB alive and kept in the wide heaps (the small ones on a card short of
+/// memory) and in those past their bound; heaps taken ready, and made while a copy waited.
+pub(crate) fn figures() -> [u64; 6] {
+    [
+        COUNTS.live.load(Relaxed) >> 20,
+        COUNTS.kept.load(Relaxed) >> 20,
+        PAST_COUNTS.live.load(Relaxed) >> 20,
+        PAST_COUNTS.kept.load(Relaxed) >> 20,
+        SPARE_COUNT[0].load(Relaxed),
+        SPARE_COUNT[1].load(Relaxed),
+    ]
 }
 
 /// The buffer of a buffer object's copy of `size` bytes, placed with the
@@ -283,8 +349,10 @@ fn make(shape: &Shape) -> Option<ID3D12Heap> {
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
+    let began = std::time::Instant::now();
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+    crate::streamload::slow("a heap of copies", shape.heap, began.elapsed(), std::panic::Location::caller());
     let Some(heap) = made.as_ref().ok().and(heap) else {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -293,6 +361,8 @@ fn make(shape: &Shape) -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    // As the committed copies (`Host::uav_buffer`).
+    crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,
@@ -428,6 +498,43 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    /// What the wide heaps refuse goes in heaps of 256 KiB: on an AMD card none is left to commit,
+    /// however many copies live on, and the heaps take no more than the copies committed would
+    /// (256 KiB each); elsewhere they stay within their bound.
+    #[test]
+    fn copies_past_the_wide_heaps_bound_go_in_small_heaps() {
+        for (every, life) in [(7, 300), (16, 3000), (97, 300), (400, 3000)] {
+            for shape in [&PACKED, &PACKED_BOUND] {
+                let (w, t) = (counts(), counts());
+                let mut wide = Slabs::<u32> { shape: &WIDE, counts: w, now: None };
+                let mut small = Slabs::<u32> { shape, counts: t, now: None };
+                let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
+                let mut forever = Vec::new();
+                let (mut past, mut committed, mut most) = (0, 0, 0);
+                for n in 0..100_000u32 {
+                    alive.remove(&n);
+                    let placed = wide.place(ALIGN, || Some(n)).or_else(|| {
+                        past += 1;
+                        small.place(ALIGN, || Some(n))
+                    });
+                    match placed {
+                        Some((_, _, p)) if n % every == 0 => forever.push(p),
+                        Some((_, _, p)) => alive.entry(n + life).or_default().push(p),
+                        None => committed += 1,
+                    }
+                    let (live, kept) = (t.live.load(Relaxed), t.kept.load(Relaxed));
+                    most = most.max(live);
+                    assert!(kept <= 4 * live + shape.heap, "kept {kept} alive {live} at {n}");
+                    assert!(kept <= (2 * most).saturating_add(shape.slack).saturating_add(shape.heap), "kept {kept} at {n}");
+                }
+                assert!(past > 0, "the wide heaps refused none");
+                if shape.slack == u64::MAX {
+                    assert_eq!(committed, 0, "of {past}, one in {every} for good");
+                }
+            }
+        }
     }
 
     /// On a card short of memory: two of the largest copies to a heap, a

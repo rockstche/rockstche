@@ -385,9 +385,10 @@ pub const SETTINGS: &[Setting] = &[
         about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
-        // every apply.
+        // every apply (over 60: `rockstche_gpu::frame::cap`). "unlimited": more
+        // than any frame of the world reaches, and a menu does not run hot.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[c("30", 30.0), c("40", 40.0), c("50", 50.0), c("60", 60.0), c("120", 120.0), c("unlimited", 300.0)],
         when: When::Now,
         env: Some("ROCKSTCHE_FRAME_RATE"),
     },

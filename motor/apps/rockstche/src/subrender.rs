@@ -1,5 +1,7 @@
 //! More recording threads than the title's build has: eight, or what
-//! `ROCKSTCHE_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! `ROCKSTCHE_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is);
+//! the title's own five where the card is what holds the frame rate
+//! (`rockstche_gpu::balance`).
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -620,13 +622,17 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `ROCKSTCHE_SUBRENDER_WORKERS` asks for, else `most`.
+/// `ROCKSTCHE_SUBRENDER_WORKERS` asks for, else `most`, or none more where the
+/// title's asynchronous compute does more for the card that is there.
 fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("ROCKSTCHE_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+    let Some(text) = std::env::var("ROCKSTCHE_SUBRENDER_WORKERS").ok().filter(|t| !t.trim().is_empty()) else {
+        return (most > BUILT && !rockstche_gpu::balance::at_start()).then_some(most);
     };
     match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
+        Ok(n) if n == BUILT => {
+            tracing::info!("recording threads: the title's {BUILT}, as asked; its async compute stays on");
+            None
+        }
         Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
         _ => {
             tracing::warn!("recording threads: ROCKSTCHE_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");

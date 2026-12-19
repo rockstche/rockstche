@@ -104,7 +104,8 @@ pub(crate) fn async_compute() -> bool {
     // Before the card is known nothing of a queue is made, and the answer is not kept.
     let Some(&tried) = TRIED.get() else { return false };
     *ON.get_or_init(|| {
-        let asked = asked_for(std::env::var("ROCKSTCHE_ASYNC_COMPUTE").ok().as_deref(), tried);
+        // Also where the title's own compute was chosen to run beside its graphics.
+        let asked = asked_for(std::env::var("ROCKSTCHE_ASYNC_COMPUTE").ok().as_deref(), tried || crate::balance::together());
         let on = asked && !one() && crate::host::late();
         if on {
             tracing::info!("host queues: the title's compute queues run on a compute queue of the card (ROCKSTCHE_ASYNC_COMPUTE=0 turns it off)");
@@ -113,6 +114,14 @@ pub(crate) fn async_compute() -> bool {
         }
         on
     })
+}
+
+/// Whether nothing asked for keeps the compute queue of any card off.
+pub(crate) fn may_compute() -> bool {
+    asked_for(std::env::var("ROCKSTCHE_ASYNC_COMPUTE").ok().as_deref(), true)
+        && !one()
+        && crate::host::late()
+        && !crate::host::on_wine()
 }
 
 fn asked_for(value: Option<&str>, tried: bool) -> bool {

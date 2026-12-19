@@ -9,7 +9,7 @@
 //! 75.9 ms with their bytes, and under Wine each one also takes the lock
 //! over the process's memory map.
 //!
-//! Here the bytes are copied by one `rep movsb`, only where the source is
+//! Here the bytes are copied by one routine, only where the source is
 //! known readable from our own notes, decided before the copy
 //! (`crate::watch::read_only_why`): every 64 KiB block of the range is
 //! view memory we made read-only ourselves and the runtime has not remapped
@@ -35,11 +35,12 @@
 //!   every reader ([`read`] says why such a view is readable).
 //!
 //! A vectored handler stays as a backstop: an access violation or in-page
-//! error at the routine's one copy instruction sends the thread to the
+//! error inside the routine sends the thread to the
 //! failure return, and the kernel then reads the range. The reads above
 //! expect none; one reader relies on it ([`copy_known`] of memory that
 //! may be gone). Guard pages and stack overflows are not taken.
 
+// (The copy by vectors is adapted from another port of the same code, GPL-3.)
 #[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     ".section .text,\"xr\"",
@@ -48,26 +49,175 @@ std::arch::global_asm!(
     ".def rockstche_read_in_place; .scl 2; .type 32; .endef",
     ".seh_proc rockstche_read_in_place",
     "rockstche_read_in_place:",
-    "push rdi",
-    ".seh_pushreg rdi",
-    "push rsi",
-    ".seh_pushreg rsi",
     ".seh_endprologue",
-    "mov rdi, rcx",
-    "mov rsi, rdx",
-    "mov rcx, r8",
     ".globl rockstche_read_in_place_at",
     "rockstche_read_in_place_at:",
-    "rep movsb",
+    // Only volatile Windows x64 registers. No AVX state on this path.
+    "cmp r8, 64",
+    "jb 8f",
+    "2:",
+    "movdqu xmm0, [rdx]",
+    "movdqu xmm1, [rdx + 16]",
+    "movdqu xmm2, [rdx + 32]",
+    "movdqu xmm3, [rdx + 48]",
+    "movdqu [rcx], xmm0",
+    "movdqu [rcx + 16], xmm1",
+    "movdqu [rcx + 32], xmm2",
+    "movdqu [rcx + 48], xmm3",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "jz 7f",
+    "cmp r8, 64",
+    "jae 2b",
+    "8:",
+    "cmp r8, 32",
+    "jb 3f",
+    // Head and overlapping tail stay inside the remaining 32..63 bytes.
+    "lea r9, [rdx + r8 - 32]",
+    "lea r10, [rcx + r8 - 32]",
+    "movdqu xmm0, [rdx]",
+    "movdqu xmm1, [rdx + 16]",
+    "movdqu [rcx], xmm0",
+    "movdqu [rcx + 16], xmm1",
+    "movdqu xmm0, [r9]",
+    "movdqu xmm1, [r9 + 16]",
+    "movdqu [r10], xmm0",
+    "movdqu [r10 + 16], xmm1",
+    "jmp 7f",
+    "3:",
+    "cmp r8, 16",
+    "jb 4f",
+    "movdqu xmm0, [rdx]",
+    "movdqu xmm1, [rdx + r8 - 16]",
+    "movdqu [rcx], xmm0",
+    "movdqu [rcx + r8 - 16], xmm1",
+    "jmp 7f",
+    "4:",
+    "cmp r8, 8",
+    "jb 5f",
+    "mov rax, [rdx]",
+    "mov r9, [rdx + r8 - 8]",
+    "mov [rcx], rax",
+    "mov [rcx + r8 - 8], r9",
+    "jmp 7f",
+    "5:",
+    "cmp r8, 4",
+    "jb 6f",
+    "mov eax, [rdx]",
+    "mov r9d, [rdx + r8 - 4]",
+    "mov [rcx], eax",
+    "mov [rcx + r8 - 4], r9d",
+    "jmp 7f",
+    "6:",
+    "test r8, r8",
+    "jz 7f",
+    // First, middle and last are all in range even for a single byte.
+    "mov r9, r8",
+    "shr r9, 1",
+    "mov al, [rdx]",
+    "mov r10b, [rdx + r9]",
+    "mov r11b, [rdx + r8 - 1]",
+    "mov [rcx], al",
+    "mov [rcx + r9], r10b",
+    "mov [rcx + r8 - 1], r11b",
+    "7:",
+    ".globl rockstche_read_in_place_end",
+    "rockstche_read_in_place_end:",
     "xor eax, eax",
-    "pop rsi",
-    "pop rdi",
     "ret",
     ".globl rockstche_read_in_place_fault",
     "rockstche_read_in_place_fault:",
     "mov eax, 1",
-    "pop rsi",
-    "pop rdi",
+    "ret",
+    ".seh_endproc",
+    ".p2align 4",
+    ".globl rockstche_read_in_place_avx2",
+    ".def rockstche_read_in_place_avx2; .scl 2; .type 32; .endef",
+    ".seh_proc rockstche_read_in_place_avx2",
+    "rockstche_read_in_place_avx2:",
+    ".seh_endprologue",
+    ".globl rockstche_read_in_place_avx2_at",
+    "rockstche_read_in_place_avx2_at:",
+    // Keep the Windows x64 arguments in volatile registers, including on
+    // the fault exit. Two cache-line pairs per iteration, in store order.
+    "cmp r8, 256",
+    "jb 3f",
+    "2:",
+    "cmp r8, 512",
+    "jb 8f",
+    "prefetcht0 [rdx + 256]",
+    "prefetcht0 [rdx + 384]",
+    "8:",
+    "vmovdqu ymm0, [rdx]",
+    "vmovdqu ymm1, [rdx + 32]",
+    "vmovdqu ymm2, [rdx + 64]",
+    "vmovdqu ymm3, [rdx + 96]",
+    "vmovdqu [rcx], ymm0",
+    "vmovdqu [rcx + 32], ymm1",
+    "vmovdqu [rcx + 64], ymm2",
+    "vmovdqu [rcx + 96], ymm3",
+    "vmovdqu ymm0, [rdx + 128]",
+    "vmovdqu ymm1, [rdx + 160]",
+    "vmovdqu ymm2, [rdx + 192]",
+    "vmovdqu ymm3, [rdx + 224]",
+    "vmovdqu [rcx + 128], ymm0",
+    "vmovdqu [rcx + 160], ymm1",
+    "vmovdqu [rcx + 192], ymm2",
+    "vmovdqu [rcx + 224], ymm3",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "cmp r8, 256",
+    "jae 2b",
+    "test r8, r8",
+    "jz 6f",
+    "3:",
+    "test r8b, 128",
+    "jz 4f",
+    "vmovdqu ymm0, [rdx]",
+    "vmovdqu ymm1, [rdx + 32]",
+    "vmovdqu ymm2, [rdx + 64]",
+    "vmovdqu ymm3, [rdx + 96]",
+    "vmovdqu [rcx], ymm0",
+    "vmovdqu [rcx + 32], ymm1",
+    "vmovdqu [rcx + 64], ymm2",
+    "vmovdqu [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "4:",
+    "test r8b, 64",
+    "jz 5f",
+    "vmovdqu ymm0, [rdx]",
+    "vmovdqu ymm1, [rdx + 32]",
+    "vmovdqu [rcx], ymm0",
+    "vmovdqu [rcx + 32], ymm1",
+    "add rdx, 64",
+    "add rcx, 64",
+    "5:",
+    "test r8b, 32",
+    "jz 7f",
+    "vmovdqu ymm0, [rdx]",
+    "vmovdqu [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "7:",
+    // Entry is at least 64 bytes, so even a one-byte remainder has a
+    // complete final vector inside the original range.
+    "and r8, 31",
+    "jz 6f",
+    "vmovdqu ymm0, [rdx + r8 - 32]",
+    "vmovdqu [rcx + r8 - 32], ymm0",
+    "6:",
+    "vzeroupper",
+    ".globl rockstche_read_in_place_avx2_end",
+    "rockstche_read_in_place_avx2_end:",
+    "xor eax, eax",
+    "ret",
+    ".globl rockstche_read_in_place_avx2_fault",
+    "rockstche_read_in_place_avx2_fault:",
+    "vzeroupper",
+    "mov eax, 1",
     "ret",
     ".seh_endproc",
 );
@@ -77,9 +227,40 @@ unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn rockstche_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// The copy instruction, and where a fault in it goes on.
+    fn rockstche_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// The copy instruction range `[at, end)`, and where a fault in it goes on.
     static rockstche_read_in_place_at: u8;
+    static rockstche_read_in_place_end: u8;
     static rockstche_read_in_place_fault: u8;
+    static rockstche_read_in_place_avx2_at: u8;
+    static rockstche_read_in_place_avx2_end: u8;
+    static rockstche_read_in_place_avx2_fault: u8;
+}
+
+#[cfg(target_arch = "x86_64")]
+fn sse2_cutoff(value: Option<&str>, avx2: bool) -> usize {
+    if !avx2 {
+        return usize::MAX;
+    }
+    // The AVX2 tail backs up into a previous vector. Never send tiny
+    // copies there, even with an out-of-range override.
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(64)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
+    static CUTOFF: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cutoff = *CUTOFF.get_or_init(|| {
+        sse2_cutoff(std::env::var("ROCKSTCHE_SAFECOPY_SSE2_CUTOFF").ok().as_deref(), std::arch::is_x86_feature_detected!("avx2"))
+    });
+    // SAFETY: caller guarantees a writable destination and an installed VEH.
+    // A valid copy cannot span usize::MAX bytes.
+    if len >= cutoff {
+        unsafe { rockstche_read_in_place_avx2(dst, src, len) }
+    } else {
+        unsafe { rockstche_read_in_place(dst, src, len) }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -98,13 +279,20 @@ fn install() {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
-            if context.Rip as usize != std::ptr::addr_of!(rockstche_read_in_place_at) as usize {
-                return EXCEPTION_CONTINUE_SEARCH;
+            let rip = context.Rip as usize;
+            let at = std::ptr::addr_of!(rockstche_read_in_place_at) as usize;
+            let end = std::ptr::addr_of!(rockstche_read_in_place_end) as usize;
+            let avx2_at = std::ptr::addr_of!(rockstche_read_in_place_avx2_at) as usize;
+            let avx2_end = std::ptr::addr_of!(rockstche_read_in_place_avx2_end) as usize;
+            if rip >= at && rip < end {
+                context.Rip = std::ptr::addr_of!(rockstche_read_in_place_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
-            // Not expected (the source is known readable, the destination
-            // is ours): the kernel reads the range, as it would have.
-            context.Rip = std::ptr::addr_of!(rockstche_read_in_place_fault) as u64;
-            EXCEPTION_CONTINUE_EXECUTION
+            if rip >= avx2_at && rip < avx2_end {
+                context.Rip = std::ptr::addr_of!(rockstche_read_in_place_avx2_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            EXCEPTION_CONTINUE_SEARCH
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -276,7 +464,7 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
         install();
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
-        unsafe { rockstche_read_in_place(dst, src, len) == 0 }
+        unsafe { read_in_place(dst, src, len) == 0 }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -321,7 +509,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // bytes; the source is committed readable memory of the
             // title's for the run (a fault goes to the failure return).
             let done = crate::vmcalls::timed(
-                || unsafe { rockstche_read_in_place(dst, src, len) } == 0,
+                || unsafe { read_in_place(dst, src, len) } == 0,
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });
@@ -354,7 +542,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // hand, or shown by views the runtime mapped committed, and stay
         // committed while `_held` is held.
         let done = crate::vmcalls::timed(
-            || unsafe { rockstche_read_in_place(dst, src, len) } == 0,
+            || unsafe { read_in_place(dst, src, len) } == 0,
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
         step_read(if done { taken } else { how::FAULTED });
@@ -364,5 +552,101 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    type Copy = unsafe extern "C" fn(*mut u8, *const u8, usize) -> u32;
+
+    fn routines() -> Vec<(Copy, usize)> {
+        let mut all: Vec<(Copy, usize)> = vec![(rockstche_read_in_place, 0)];
+        if std::arch::is_x86_feature_detected!("avx2") {
+            all.push((rockstche_read_in_place_avx2, 64));
+        }
+        all
+    }
+
+    #[test]
+    fn every_length_is_copied_exactly_and_nothing_beside_it() {
+        install();
+        let src: Vec<u8> = (0..4096).map(|i: usize| (i ^ (i >> 7)) as u8).collect();
+        let mut dst = vec![0xcc_u8; 4096];
+        for (copy, least) in routines() {
+            for len in (least..=1600).chain([2047, 2048, 3000]) {
+                let (from, to) = (len % 31, 1 + len % 37);
+                dst.fill(0xcc);
+                // SAFETY: both buffers have room for the range.
+                assert_eq!(unsafe { copy(dst[to..].as_mut_ptr(), src[from..].as_ptr(), len) }, 0);
+                assert_eq!(&dst[to..to + len], &src[from..from + len], "{len}");
+                assert!(dst[..to].iter().chain(&dst[to + len..]).all(|&b| b == 0xcc), "{len}");
+            }
+        }
+    }
+
+    /// Two pages, the second not readable: a range that ends at the border
+    /// is copied, one that crosses it says so and does not fault the process.
+    #[test]
+    fn a_page_that_is_not_there_is_told_and_no_byte_past_the_range_is_read() {
+        use windows_sys::Win32::System::Memory::*;
+        install();
+        // SAFETY: plain allocation; the second page stays reserved only.
+        let base = unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(!at.is_null() && !VirtualAlloc(at.cast(), 4096, MEM_COMMIT, PAGE_READWRITE).is_null());
+            std::slice::from_raw_parts_mut(at, 4096).iter_mut().enumerate().for_each(|(i, b)| *b = i as u8);
+            at
+        };
+        let mut dst = vec![0u8; 8192];
+        for (copy, least) in routines() {
+            for len in least.max(1)..=1100 {
+                // SAFETY: the destination has room; a fault is the answer asked for.
+                unsafe {
+                    assert_eq!(copy(dst.as_mut_ptr(), base.add(4096 - len), len), 0, "{len}");
+                    assert_eq!(&dst[..len], std::slice::from_raw_parts(base.add(4096 - len), len));
+                    assert_eq!(copy(dst.as_mut_ptr(), base.add(4097 - len), len), 1, "{len}");
+                }
+            }
+        }
+        // SAFETY: allocated above.
+        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+    }
+
+    /// `cargo test --release -- --ignored --nocapture copies_timed`: the
+    /// single instruction this replaced, and the routine, by length.
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn copies_timed() {
+        install();
+        let src = vec![7u8; 1 << 20];
+        let mut dst = vec![0u8; 1 << 20];
+        let one = |dst: *mut u8, src: *const u8, len: usize| {
+            // SAFETY: `len` bytes of both buffers.
+            unsafe {
+                std::arch::asm!("rep movsb", inout("rcx") len => _, inout("rdi") dst => _, inout("rsi") src => _,
+                    options(nostack, preserves_flags))
+            }
+        };
+        for len in [32usize, 64, 128, 256, 512, 1024, 4096, 16384, 65536] {
+            let n = (256 << 20) / len.max(256);
+            let mut time = |f: &dyn Fn(*mut u8, *const u8, usize)| {
+                (0..5)
+                    .map(|_| {
+                        let t = std::time::Instant::now();
+                        for i in 0..n {
+                            let at = (i * 4160) % ((1 << 20) - len);
+                            f(dst[at..].as_mut_ptr(), src[at..].as_ptr(), len);
+                        }
+                        t.elapsed().as_nanos() as f64 / n as f64
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            let before = time(&one);
+            // SAFETY: `len` bytes of both buffers.
+            let now = time(&|d, s, l| unsafe { _ = read_in_place(d, s, l) });
+            println!("{len:6} bytes: {before:8.1} ns before, {now:8.1} ns now");
+        }
     }
 }

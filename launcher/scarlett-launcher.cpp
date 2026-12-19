@@ -1,4 +1,4 @@
-﻿#define UNICODE
+#define UNICODE
 #define _UNICODE
 #include <cmath>
 #include <windows.h>
@@ -33,6 +33,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "recomendado.h"
 
 namespace {
 // Controls. Text, cards and panels are painted by the window itself
@@ -53,6 +54,7 @@ constexpr int ShaderDiskCombo = 121;
 constexpr int ScanButton = 122;
 constexpr int FetchAllButton = 123;
 constexpr int UpdateButton = 124;
+constexpr int AdviseButton = 125;
 // The Componentes page's rows: one button each.
 constexpr int PartFirst = 431;
 constexpr int PartCount = 8;
@@ -127,10 +129,14 @@ struct GraphicSetting {
 // changed by F10 in the game). The first entry of each list, "Padrão", leaves
 // the profile without the line: the engine's own value.
 constexpr GraphicSetting Settings[] = {
+    // "play" reads it: the console the title sees, or (PlayStation 5 Pro) the detail
+    // of that console's profile over the Series X. "Padrão" is the Series X.
+    {L"Perfil do console", L"Os gráficos de qual console o jogo usa. Series S é o mais leve; PlayStation 5 Pro tem mais detalhes e pede placa de 12 GB ou mais.",
+     "RTCHE_CONSOLE", 0, {{L"Xbox Series S (mais leve)", "series-s"}, {L"PlayStation 5 Pro (mais detalhes)", "ps5-pro"}}},
     {L"Janela", L"Tela cheia sem borda ocupa o monitor todo. Em janela dá para ver a área de trabalho.",
      "RTCHE_WINDOW", 0, {{L"Tela cheia sem borda", "borderless"}, {L"Janela", "windowed"}}},
-    {L"Limite de FPS na tela", L"O máximo de quadros por segundo que o jogo mostra. Também muda pelo F10.",
-     "RTCHE_FPS", 0, {{L"30 FPS", "30"}, {L"40 FPS", "40"}, {L"50 FPS", "50"}, {L"60 FPS", "60"}}},
+    {L"Limite de FPS na tela", L"O máximo de quadros por segundo. Acima de 60, só com monitor de mais de 60 Hz ou sincronização vertical desligada (F10).",
+     "RTCHE_FPS", 0, {{L"30 FPS", "30"}, {L"40 FPS", "40"}, {L"50 FPS", "50"}, {L"60 FPS", "60"}, {L"120 FPS", "120"}, {L"Ilimitado", "300"}}},
     {L"Painel F3 ao abrir", L"FPS, memória e processador no canto da tela. F3 liga e desliga no jogo.",
      "RTCHE_PANEL", 0, {{L"Ligado", "1"}, {L"Desligado", "0"}}},
     {L"Renderização", L"Em que resolução a cena é desenhada. Nativo dá a melhor imagem; os outros ganham FPS com o FSR ou o DLSS.",
@@ -145,6 +151,10 @@ constexpr GraphicSetting Settings[] = {
      "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"DLSS FG (RTX 40/50, teste)", "dlss"}, {L"XeSS FG 2× (com XeLL)", "xess2"}, {L"XeSS FG 3× (com XeLL)", "xess3"}, {L"XeSS FG 4× (com XeLL)", "xess4"},
         {L"Chimas Gen (teste, IA própria)", "chimas"},
         {L"Desligada", "0"}}},
+    // The engine's ROCKSTCHE_SUBRENDER_WORKERS ("play" reads RTCHE_PARALELO). "Padrão": the engine
+    // measures while playing and chooses at the next start.
+    {L"Placa e processador em paralelo", L"Padrão: mede quem tem folga e liga sozinho na próxima abertura. Ligado: já começa agora (teste).",
+     "RTCHE_PARALELO", 1, {{L"Ligado (teste)", "1"}, {L"Desligado", "0"}}},
     // The same line the engine's F10 switch keeps (RTCHE_JOGO_ROCKSTCHE_MNK): the
     // engine reads it at start. "Padrão" (no line) starts with the controller.
     {L"Começar com", L"Como o jogo abre: com mouse e teclado ligados ou com controle. Sem controle, escolha Mouse e teclado. No jogo dá para trocar pelo F10.",
@@ -162,8 +172,8 @@ constexpr int SettingCount = static_cast<int>(ARRAYSIZE(Settings));
 
 struct Section { const wchar_t* name; const wchar_t* title; const wchar_t* subtitle; int count; };
 constexpr Section Sections[SideCount] = {
-    {L"Tela e saída", L"TELA E SAÍDA", L"Janela, limite de FPS e painel de desempenho", 3},
-    {L"Renderização", L"RENDERIZAÇÃO", L"Resolução, upscaler, memória da placa e geração de quadros", 4},
+    {L"Tela e saída", L"TELA E SAÍDA", L"Perfil do console, janela, limite de FPS e painel", 4},
+    {L"Renderização", L"RENDERIZAÇÃO", L"Resolução, upscaler, memória da placa, geração de quadros e paralelo", 5},
     {L"Controles", L"CONTROLES", L"Mouse e teclado ou controle, mouse e mod menu", 4},
     {L"Jogo e cache", L"JOGO E CACHE", L"Pasta do jogo, shaders, registros, arquivos e disco dos shaders", 5},
 };
@@ -411,7 +421,8 @@ void TakeGameChoices()
         taken("ROCKSTCHE_BORDERLESS");
     }
     // The frame cap.
-    if (const auto fps = game("ROCKSTCHE_FRAME_RATE"); fps == "30" || fps == "40" || fps == "50" || fps == "60") {
+    if (const auto fps = game("ROCKSTCHE_FRAME_RATE"); fps == "30" || fps == "40" || fps == "50" || fps == "60" ||
+        fps == "120" || fps == "300") {
         set["RTCHE_FPS"] = fps;
         taken("ROCKSTCHE_FRAME_RATE");
     }
@@ -2858,6 +2869,7 @@ void Accent(Gdiplus::Graphics& g, float x, float y, float w, float h)
 std::wstring DefaultLabel(const char* key)
 {
     if (strcmp(key, "RTCHE_MODMENU") == 0) return L"Kerosene (padrão)";
+    if (strcmp(key, "RTCHE_CONSOLE") == 0) return L"Xbox Series X (padrão)";
     if (strcmp(key, "RTCHE_TEXTURAS") != 0) return L"Padrão";
     static const unsigned long long vram = CardMemoryMB();
     if (vram == 0) return L"Automático";
@@ -2966,6 +2978,7 @@ void PaintPlay(HWND window, Gdiplus::Graphics& g)
     Txt(g, L"Geração de quadros: " + Chosen(window, SettingIndex("RTCHE_FG")), Gdiplus::RectF(x, top + 78, column - 48, 18), 12.5f, 0, Grey);
     Txt(g, L"Limite: " + Chosen(window, SettingIndex("RTCHE_FPS")) + L"  ·  Janela: " + Chosen(window, SettingIndex("RTCHE_WINDOW")),
         Gdiplus::RectF(x, top + 98, column - 48, 18), 12.5f, 0, Grey);
+    Txt(g, L"Perfil: " + Chosen(window, SettingIndex("RTCHE_CONSOLE")), Gdiplus::RectF(x, top + 118, column - 48, 18), 12.5f, 0, Grey);
     // Shaders.
     x = column * 2 + 24;
     Txt(g, L"Pré-carregar antes de jogar", Gdiplus::RectF(x, top + 46, column - 48, 26), 18.0f, 1, Foreground);
@@ -3016,6 +3029,7 @@ void PaintSettings(HWND window, Gdiplus::Graphics& g)
         for (int i = 0; i < SettingCount; ++i) {
             if (Settings[i].section == currentSection) row(r++, Settings[i].label, Settings[i].help);
         }
+        if (r > 4) return; // five rows fill the page, as in the section above
     }
 
     // What the game opens with.
@@ -3148,6 +3162,254 @@ void SetStatus(HWND window, const std::wstring& text, const std::wstring& title)
     statusTitle = title;
     RECT bar{0, BottomY, ClientW, ClientH};
     InvalidateRect(window, &bar, FALSE);
+}
+
+// ---------------------------------------------------------------------------
+// "Configurar para este PC": looks at the card, its memory, the processor, the RAM
+// and the screen, and sets what `recomendado.h` advises for them, in the launcher's
+// profile and in the F10 menu's file. Shown first, done only on a yes, and what
+// stood before is kept, to go back to. Everything stays free to change afterwards.
+
+std::filesystem::path BeforeAdvice() { return ProfileFolder() / L"antes-do-recomendado.txt"; }
+std::filesystem::path GameMenuFile() { return TitleFolder() / L"settings.ini"; }
+
+recomendado::Pc ThisPc()
+{
+    recomendado::Pc pc;
+    IDXGIFactory1* factory = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) {
+        IDXGIAdapter1* adapter = nullptr;
+        for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+            DXGI_ADAPTER_DESC1 desc{};
+            const bool read = SUCCEEDED(adapter->GetDesc1(&desc));
+            adapter->Release();
+            if (!read || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) continue;
+            const unsigned long long mb = static_cast<unsigned long long>(desc.DedicatedVideoMemory) >> 20;
+            if (pc.card.empty() || mb > pc.cardMB) {
+                pc.card = desc.Description;
+                pc.cardMB = mb;
+            }
+        }
+        factory->Release();
+    }
+    wchar_t name[128]{};
+    DWORD size = sizeof(name) - sizeof(wchar_t);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"ProcessorNameString",
+                     RRF_RT_REG_SZ, nullptr, name, &size) == ERROR_SUCCESS) {
+        pc.processor = name;
+        while (!pc.processor.empty() && pc.processor.back() == L' ') pc.processor.pop_back();
+    }
+    pc.threads = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    MEMORYSTATUSEX memory{sizeof(memory)};
+    if (GlobalMemoryStatusEx(&memory)) pc.ramMB = memory.ullTotalPhys >> 20;
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode)) {
+        pc.width = static_cast<int>(mode.dmPelsWidth);
+        pc.height = static_cast<int>(mode.dmPelsHeight);
+        pc.hz = static_cast<int>(mode.dmDisplayFrequency);
+    }
+    return pc;
+}
+
+// The key and the value of a line of the F10 menu's file ("key = value", "; comment").
+bool GameMenuLine(const std::string& line, std::string& key, std::string& value)
+{
+    const auto trim = [](std::string text) {
+        const auto first = text.find_first_not_of(" \t\r");
+        return first == std::string::npos ? std::string() : text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
+    };
+    const std::string whole = trim(line);
+    const auto equals = whole.find('=');
+    if (whole.empty() || whole[0] == ';' || whole[0] == '#' || whole[0] == '[' || equals == std::string::npos) return false;
+    key = trim(whole.substr(0, equals));
+    value = trim(whole.substr(equals + 1, whole.find_first_of(";#", equals) - equals - 1));
+    return true;
+}
+
+std::vector<std::string> LinesOf(const std::filesystem::path& path)
+{
+    std::vector<std::string> lines;
+    std::ifstream input(path, std::ios::binary);
+    for (std::string line; std::getline(input, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(line);
+    }
+    return lines;
+}
+
+void WriteLines(const std::filesystem::path& path, const std::vector<std::string>& lines, const char* end)
+{
+    std::filesystem::create_directories(path.parent_path());
+    wchar_t temporary[MAX_PATH]{};
+    if (!GetTempFileNameW(path.parent_path().c_str(), L"rec", 0, temporary)) throw std::runtime_error("temporary file unavailable");
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    for (const auto& line : lines) output << line << end;
+    output.close();
+    if (!output || !MoveFileExW(temporary, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temporary);
+        throw std::runtime_error("settings save failed");
+    }
+}
+
+// What each of `picks` stands at now, in the same order.
+std::vector<recomendado::Pick> StandingAt(const std::vector<recomendado::Pick>& picks)
+{
+    std::map<std::string, std::string> profile, game;
+    for (const auto& line : LinesOf(ProfileFolder() / L"scarlett-pc-settings.txt")) {
+        if (const auto equals = line.find('='); equals != std::string::npos) profile[line.substr(0, equals)] = line.substr(equals + 1);
+    }
+    std::string key, value;
+    for (const auto& line : LinesOf(GameMenuFile())) {
+        if (GameMenuLine(line, key, value)) game[key] = value;
+    }
+    std::vector<recomendado::Pick> now;
+    for (const auto& pick : picks) {
+        const auto& from = pick.f10 ? game : profile;
+        const auto at = from.find(pick.key);
+        now.push_back({pick.key, at != from.end() ? at->second : pick.f10 ? "default" : "", pick.f10});
+    }
+    return now;
+}
+
+void SetPicks(const std::vector<recomendado::Pick>& picks)
+{
+    const auto profile = ProfileFolder() / L"scarlett-pc-settings.txt";
+    std::vector<std::string> kept;
+    for (const auto& line : LinesOf(profile)) {
+        if (std::none_of(picks.begin(), picks.end(), [&](const auto& pick) { return !pick.f10 && IsSettingLine(line, pick.key); })) kept.push_back(line);
+    }
+    for (const auto& pick : picks) {
+        if (!pick.f10 && !pick.value.empty()) kept.push_back(pick.key + "=" + pick.value);
+    }
+    auto menu = LinesOf(GameMenuFile());
+    bool changed = false;
+    for (const auto& pick : picks) {
+        if (!pick.f10) continue;
+        std::string key, value;
+        bool found = false;
+        for (auto& line : menu) {
+            if (!GameMenuLine(line, key, value) || key != pick.key) continue;
+            found = true;
+            if (value == pick.value) continue;
+            line = pick.key + " = " + pick.value;
+            changed = true;
+        }
+        if (!found && pick.value != "default") {
+            if (menu.empty()) menu.push_back("[untested]");
+            menu.push_back(pick.key + " = " + pick.value);
+            changed = true;
+        }
+    }
+    if (changed) WriteLines(GameMenuFile(), menu, "\n");
+    WriteLines(profile, kept, "\r\n");
+}
+
+int AskAdvice(HWND window, const std::wstring& text, UINT kind)
+{
+    return MessageBoxW(window, text.c_str(), L"ROCKSTCHE - configurar para este PC", kind);
+}
+
+// A choice in the words of the lists.
+std::wstring AdviceWord(const recomendado::Pick& pick)
+{
+    for (const auto& setting : Settings) {
+        if (pick.key != setting.key) continue;
+        for (const auto& option : setting.options) {
+            if (option.label && pick.value == option.value) return option.label;
+        }
+        return DefaultLabel(setting.key);
+    }
+    static const std::map<std::string, std::wstring> words = {
+        {"default", L"do jogo"}, {"low", L"baixo"}, {"medium", L"médio"}, {"high", L"alto"}, {"ultra", L"ultra"},
+        {"1 level down", L"um nível abaixo"}, {"2 levels down", L"dois níveis abaixo"}, {"full", L"completo"}};
+    if (const auto at = words.find(pick.value); at != words.end()) return at->second;
+    if (pick.key == "RTCHE_JOGO_ROCKSTCHE_TEXTURE_DETAIL" && pick.value.empty()) return L"completo";
+    return pick.value.empty() ? L"100%" : std::wstring(pick.value.begin(), pick.value.end());
+}
+
+void ConfigureForThisPc(HWND window)
+{
+    if (VictoryIsRunning()) {
+        AskAdvice(window, L"Feche o jogo antes de configurar.", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    SaveGraphics(window, ProfileFolder());
+    FillSettings(window); // F10's choices taken in, so that both say the same
+    const auto pc = ThisPc();
+    const auto tier = recomendado::TierOf(pc.card);
+    const auto picks = recomendado::For(pc, ProfileValue("RTCHE_FG"));
+    const auto now = StandingAt(picks);
+    static const std::map<std::string, std::wstring> names = {
+        {"RTCHE_UPSCALER", L"Upscaler"}, {"RTCHE_CONSOLE", L"Perfil do console"}, {"RTCHE_TEXTURAS", L"Memória de texturas"},
+        {"RTCHE_FG", L"Geração de quadros"}, {"RTCHE_JOGO_ROCKSTCHE_TEXTURE_DETAIL", L"Detalhe das texturas (F10)"},
+        {"RTCHE_JOGO_ROCKSTCHE_CROWD_DENSITY", L"Pessoas na rua (F10)"}, {"RTCHE_JOGO_ROCKSTCHE_TRAFFIC_DENSITY", L"Carros na rua (F10)"},
+        {"RTCHE_JOGO_ROCKSTCHE_DRAW_SCALE", L"Distância dos objetos (F10)"}, {"directional_shadow_quality", L"Sombras do sol (F10)"},
+        {"local_shadow_quality", L"Sombras das luzes (F10)"}, {"shadow_grass_shadows", L"Sombras da grama (F10)"}};
+    std::vector<recomendado::Pick> set, before;
+    std::wstring list, scene;
+    bool sceneChanges = false;
+    for (size_t i = 0; i < picks.size(); ++i) {
+        const auto& pick = picks[i];
+        if (pick.key == "RTCHE_FSR") scene = AdviceWord(pick);
+        if (pick.key == "RTCHE_JOGO_ROCKSTCHE_UPSCALER_SCALE" && !pick.value.empty()) {
+            scene = pick.value == "0.5" ? L"1920 × 1080 Desempenho (540p)" : L"1920 × 1080 Equilíbrio (626p)";
+        }
+        if (pick.value == now[i].value) continue;
+        set.push_back(pick);
+        before.push_back(now[i]);
+        const auto name = names.find(pick.key);
+        if (name != names.end()) list += L"\n• " + name->second + L": " + AdviceWord(now[i]) + L" → " + AdviceWord(pick);
+        else sceneChanges = true; // the size, the scene and their F10 lines: one line for all
+    }
+    if (sceneChanges) list = L"\n• Renderização: " + Chosen(window, SettingIndex("RTCHE_FSR")) + L" → " + scene + list;
+
+    const auto gb = [](unsigned long long mb) { return std::to_wstring((mb + 512) / 1024) + L" GB"; };
+    const std::wstring facts = L"ESTE PC\nPlaca: " + pc.card + L" (" + gb(pc.cardMB) + L")\nProcessador: " + pc.processor + L" (" +
+                               std::to_wstring(pc.threads) + L" threads)\nMemória: " + gb(pc.ramMB) + L"\nTela: " + std::to_wstring(pc.width) +
+                               L" × " + std::to_wstring(pc.height) + L", " + std::to_wstring(pc.hz) + L" Hz";
+    if (set.empty()) {
+        std::vector<recomendado::Pick> old;
+        for (const auto& line : LinesOf(BeforeAdvice())) {
+            const auto equals = line.find('=');
+            if (line.size() < 3 || line[1] != ' ' || equals == std::string::npos) continue;
+            old.push_back({line.substr(2, equals - 2), line.substr(equals + 1), line[0] == 'F'});
+        }
+        if (old.empty()) {
+            AskAdvice(window, facts + L"\n\nJá está tudo no recomendado para este PC.", MB_OK | MB_ICONINFORMATION);
+            SetStatus(window, L"Já está tudo no recomendado para este PC.", {});
+        } else if (AskAdvice(window, facts + L"\n\nJá está tudo no recomendado para este PC.\n\nQuer voltar para a configuração que você tinha antes?",
+                             MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES) {
+            SetPicks(old);
+            std::error_code error;
+            std::filesystem::remove(BeforeAdvice(), error);
+            FillSettings(window);
+            InvalidateRect(window, nullptr, FALSE);
+            SetStatus(window, L"Voltou a configuração que você tinha antes.", {});
+        }
+        return;
+    }
+    std::wstring text = facts + L"\n\nO RECOMENDADO MUDA" + list +
+                        L"\n\nA ideia é chegar perto de 30 FPS sem contar a geração de quadros. Depois você pode trocar qualquer opção, aqui ou no F10.";
+    if (tier <= recomendado::Tier::Entry) text += L"\n\nNesta placa, cenas pesadas ainda podem ficar abaixo de 30 FPS.";
+    if (AskAdvice(window, text + L"\n\nAplicar agora?", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+        SetStatus(window, L"Nada foi mudado.", {});
+        return;
+    }
+    std::vector<std::string> kept;
+    for (const auto& pick : before) kept.push_back(std::string(pick.f10 ? "F " : "P ") + pick.key + "=" + pick.value);
+    WriteLines(BeforeAdvice(), kept, "\r\n");
+    SetPicks(set);
+    FillSettings(window);
+    InvalidateRect(window, nullptr, FALSE);
+    SetStatus(window, L"Configurado para este PC. Clique de novo no botão se quiser voltar ao que era.", {});
+}
+
+// Whether the launcher has no choice kept yet: its first opening on this PC.
+bool NothingChosenYet()
+{
+    const auto lines = LinesOf(ProfileFolder() / L"scarlett-pc-settings.txt");
+    return std::none_of(lines.begin(), lines.end(), [](const std::string& line) { return line.find('=') != std::string::npos; });
 }
 
 // ---------------------------------------------------------------------------
@@ -3415,7 +3677,7 @@ void DrawButton(const DRAWITEMSTRUCT& item)
 bool IsButton(int id)
 {
     return id == PlayButton || id == PreloadButton || id == ImportSaveButton || id == BrowseButton ||
-           id == NewProfileButton || id == LogsButton || id == SavesFolderButton || id == ErrorLogsButton || id == UpdateButton || id == VerifyButton ||
+           id == NewProfileButton || id == LogsButton || id == SavesFolderButton || id == ErrorLogsButton || id == UpdateButton || id == VerifyButton || id == AdviseButton ||
            id == ScanButton || id == FetchAllButton || (id >= PartFirst && id < PartFirst + PartCount) ||
            (id >= TabFirst && id < TabFirst + TabCount) || (id >= SideFirst && id < SideFirst + SideCount) ||
            (id >= LinkProfiles && id <= LinkFolder);
@@ -3429,6 +3691,7 @@ void GoTo(HWND window, int page, int section)
     auto show = [&](int id, bool on) { ShowWindow(GetDlgItem(window, id), on ? SW_SHOW : SW_HIDE); };
     for (int id : {SaveProfileCombo, LinkProfiles, LinkSettings, LinkShaders, LinkFolder}) show(id, page == 0);
     for (int i = 0; i < SideCount; ++i) show(SideFirst + i, page == 1);
+    show(AdviseButton, page == 1);
     for (int i = 0; i < SettingCount; ++i) show(GraphicsFirst + i, page == 1 && Settings[i].section == currentSection);
     for (int id : {PathField, BrowseButton, PreloadButton, LogsButton, VerifyButton, ShaderDiskCombo}) show(id, page == 1 && currentSection == 3);
     for (int id : {ProfilesCombo, NewProfileButton, ImportSaveButton, SavesFolderButton}) show(id, page == 2);
@@ -3627,6 +3890,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         for (int i = 0; i < SideCount; ++i) {
             SetUnder(AddControl(window, L"BUTTON", Sections[i].name, BS_OWNERDRAW, 0, TopH + 50 + i * 46, SideW - 1, 44, SideFirst + i), SideBack);
         }
+        SetUnder(AddControl(window, L"BUTTON", L"Configurar para este PC", WS_TABSTOP | BS_OWNERDRAW,
+                            16, TopH + 50 + SideCount * 46 + 20, SideW - 33, 42, AdviseButton), SideBack);
         const int controlX = ClientW - 36 - 330;
         for (int i = 0; i < SettingCount; ++i) {
             const int y = TopH + 62 + SettingRow(i) * 76 + 22;
@@ -3710,6 +3975,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 }
             }
         }
+        const bool firstOpening = NothingChosenYet();
         // What this version asks of the player (aviso-atualizacao.txt, UTF-8), shown
         // once: the profile keeps the version it was shown for.
         try {
@@ -3724,6 +3990,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 MessageBoxW(window, wide.c_str(), (L"ROCKSTCHE " + appVersion + L": novidades").c_str(), MB_OK | MB_ICONINFORMATION);
                 SetProfileValue(NoticeSeenKey, version);
             }
+        } catch (const std::exception&) {}
+        // A new player: the advice for their PC, offered once.
+        try {
+            if (firstOpening) ConfigureForThisPc(window);
         } catch (const std::exception&) {}
         return 0;
     }
@@ -3978,6 +4248,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 NewProfile(window);
             } else if (id == VerifyButton) {
                 CheckAndFix(window, VerifyButton);
+            } else if (id == AdviseButton) {
+                ConfigureForThisPc(window);
             } else if (id == ScanButton) {
                 ShowParts(window);
                 SetStatus(window, L"Componentes conferidos agora.", {});

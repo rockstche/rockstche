@@ -186,6 +186,23 @@ pub(crate) fn committed(took: std::time::Duration) {
     COMMITTED[1].fetch_add(took.as_micros() as u64, Relaxed);
 }
 
+/// Says a creation in the card's memory the driver held for long (50 ms or more), with who asked:
+/// where a long frame's time went. `on`: the thread's name, ours or the title's.
+pub(crate) fn slow(what: &str, bytes: u64, took: std::time::Duration, at: &std::panic::Location) {
+    if took.as_millis() < 50 {
+        return;
+    }
+    let file = at.file().rsplit(['/', '\\']).next().unwrap_or("?");
+    tracing::info!(
+        ms = took.as_millis() as u64,
+        kib = bytes >> 10,
+        left_mb = crate::cardmem::room().min(u64::MAX >> 1) >> 20,
+        by = %format_args!("{file}:{}", at.line()),
+        on = std::thread::current().name().unwrap_or("a thread of the title"),
+        "slow creation in the card's memory: {what}"
+    );
+}
+
 /// A buffer object's copy was placed in a shared heap.
 pub(crate) fn placed() {
     PLACED.fetch_add(1, Relaxed);

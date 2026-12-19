@@ -50,6 +50,36 @@ fn even_pacing() -> bool {
     })
 }
 
+/// The frame-rate cap the title's settings hold ([`cap`]).
+static CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60);
+
+/// The title's settings are applied with this frame-rate cap. The title then
+/// asks for its display's modes and for a frame interval, so this goes first.
+pub fn cap(frames_a_second: u32) {
+    CAP.store(frames_a_second, Ordering::Relaxed);
+}
+
+/// The refresh rate reported to the title. It holds every cap to its
+/// display's rate, for which it knows 60 Hz and (of a mode of that rate in
+/// the list) 120 Hz.
+pub(crate) fn display_rate() -> u32 {
+    rate_for(CAP.load(Ordering::Relaxed))
+}
+
+fn rate_for(cap: u32) -> u32 {
+    if cap > 60 { 120 } else { 60 }
+}
+
+/// The interval for the one the title asks, in microseconds: a cap over the
+/// 120 of its fastest mode comes as that mode's 8333. (Its game clock's
+/// least step is made from the cap itself, so it keeps to real time.)
+fn interval_for(asked: u32, cap: u32) -> Duration {
+    Duration::from_micros(match asked {
+        8333 if cap > 120 => u64::from(1_000_000 / cap),
+        us => u64::from(us),
+    })
+}
+
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -66,7 +96,7 @@ pub(crate) extern "system" fn set_interval(
 ) -> HRESULT {
     let interval = match length {
         0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
+        us => interval_for(us, CAP.load(Ordering::Relaxed)),
     };
     tracing::info!(?interval, "frame interval: asked by the title");
     // A new interval starts from now, after the last tick handed out.
@@ -84,7 +114,7 @@ pub(crate) extern "system" fn set_interval(
 }
 
 /// The clock's interval now (a sixtieth before the title set one).
-fn clock_interval() -> Duration {
+pub(crate) fn clock_interval() -> Duration {
     clock().as_ref().map_or(SIXTIETH, |c| c.interval)
 }
 
@@ -240,4 +270,19 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cap_over_sixty_needs_the_display_of_120_hz() {
+        assert_eq!([0, 30, 40, 50, 60, 120, 300].map(rate_for), [60, 60, 60, 60, 60, 120, 120]);
+        let us = |asked, cap| interval_for(asked, cap).as_micros();
+        assert_eq!([us(33333, 30), us(16667, 60), us(8333, 120)], [33333, 16667, 8333]);
+        assert_eq!(us(8333, 300), 3333);
+        // What else the title asks for with such a cap stays.
+        assert_eq!(us(16667, 300), 16667);
+    }
 }

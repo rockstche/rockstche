@@ -98,6 +98,13 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
             _ => {}
         }
     }
+    // The launcher's "Perfil do console": Series S is the console the title
+    // sees (below, `--console`); PlayStation 5 Pro, that profile's detail over
+    // the Series X (`rockstche_hle::settings`).
+    let console = get("RTCHE_CONSOLE");
+    if console.as_deref() == Some("ps5-pro") {
+        set("ROCKSTCHE_CONSOLE_PROFILE", "ps5-pro");
+    }
     set("ROCKSTCHE_RESOLUTION", output);
     set("ROCKSTCHE_UPSCALER", upscaler);
     if !scale.is_empty() {
@@ -140,8 +147,18 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
         }
         _ => set("ROCKSTCHE_FRAME_GENERATION", "off"),
     }
-    let fps = get("RTCHE_FPS").filter(|v| matches!(v.as_str(), "30" | "40" | "50" | "60"));
+    let fps = get("RTCHE_FPS").filter(|v| matches!(v.as_str(), "30" | "40" | "50" | "60" | "120" | "300"));
     set("ROCKSTCHE_FRAME_RATE", fps.as_deref().unwrap_or("60"));
+    // The launcher's "Placa e processador": without it the engine measures and
+    // chooses (`rockstche_gpu::balance`).
+    match get("RTCHE_PARALELO").as_deref() {
+        Some("1") => {
+            set("ROCKSTCHE_SUBRENDER_WORKERS", "5");
+            set("ROCKSTCHE_ASYNC_COMPUTE", "1");
+        }
+        Some("0") => set("ROCKSTCHE_SUBRENDER_WORKERS", "8"),
+        _ => {}
+    }
     let windowed = get("RTCHE_WINDOW").as_deref() == Some("windowed");
     set("ROCKSTCHE_DISPLAY_MODE", if windowed { "windowed" } else { "borderless" });
     // The picture fills a wider screen, as the ROCKSTCHE engine's does.
@@ -311,7 +328,9 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
         // Every pipeline of earlier runs made, with no game running.
         vec![me, "preload".to_owned()]
     } else {
-        vec![me, "run".to_owned(), game.to_string_lossy().into_owned(), "--execute".to_owned(), "--".to_owned(), "-skipToIIS".to_owned()]
+        let console = if console.as_deref() == Some("series-s") { "series-s" } else { "series-x" };
+        let game = game.to_string_lossy().into_owned();
+        [me.as_str(), "run", &game, "--execute", "--console", console, "--", "-skipToIIS"].map(str::to_owned).to_vec()
     })
 }
 

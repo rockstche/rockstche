@@ -313,7 +313,7 @@ fn is_switch(opt: &Opt) -> bool {
 
 /// Whether a switch is on as things stand.
 fn switch_on(opt: &Opt) -> bool {
-    match (&opt.env, opt.wanted) {
+    match (&opt.env, opt.wanted.or(opt.profile)) {
         (Some((_, v)), _) => *v >= 0.5,
         (None, Some(i)) => opt.def.choices[i].value >= 0.5,
         (None, None) => opt.title.map(|v| v >= 0.5).unwrap_or_else(|| opt.def.target.layer_default() == Some("on")),
@@ -581,7 +581,8 @@ fn change(s: &mut State, o: usize, to: Pick) {
     if let Some(var) = opt.def.env {
         let def = opt.def;
         let text = to.map(|i| match def.target {
-            Target::UpscalerScale => format!("{}", def.choices[i].value),
+            // (A title field's variable takes the number alone: 300 for "unlimited".)
+            Target::UpscalerScale | Target::Field { .. } => format!("{}", def.choices[i].value),
             Target::Variable(_) => super::variable_text(def, i),
             _ => def.choices[i].text.to_owned(),
         });
@@ -831,6 +832,17 @@ fn rewrite_profile(drop: impl Fn(&str) -> bool, add: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_frame_cap_goes_up_to_none_and_its_variable_takes_every_choice() {
+        let def = rockstche_game::settings::SETTINGS.iter().find(|s| s.key == "frame_rate").unwrap();
+        let shown: Vec<_> = def.choices.iter().map(|c| super::super::display_choice(def.target, c.text)).collect();
+        assert_eq!(shown, ["30", "40", "50", "60", "120", "Ilimitado"]);
+        // As `change` writes it for the launcher, and the variable is read back.
+        for c in def.choices {
+            assert!(format!("{}", c.value).parse::<u32>().is_ok_and(|v| (1..=1000).contains(&v)), "{}", c.text);
+        }
+    }
 
     #[test]
     fn every_tab_names_options_there_are_and_none_twice() {
