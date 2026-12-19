@@ -136,7 +136,7 @@ constexpr GraphicSetting Settings[] = {
     {L"Renderização", L"Em que resolução a cena é desenhada. Nativo dá a melhor imagem; os outros ganham FPS com o FSR ou o DLSS.",
      "RTCHE_FSR", 1, {{L"2560 × 1440 nativo", "nativo"}, {L"2560 × 1440 Qualidade (1080p)", "qualidade"}, {L"2560 × 1440 Equilíbrio (960p)", "equilibrio"}, {L"2560 × 1440 Desempenho (720p)", "desempenho"}, {L"1920 × 1080 nativo", "1080nativo"}, {L"1920 × 1080 FSR (720p)", "720p1080"}, {L"3840 × 2160 Qualidade (1440p)", "4kqualidade"}, {L"3840 × 2160 Desempenho (1080p)", "4kdesempenho"}, {L"3440 × 1440 nativo (ultrawide)", "uw1440"}, {L"3440 × 1440 Qualidade (960p, ultrawide)", "uw1440qualidade"}}},
     {L"Upscaler", L"Padrão: DLSS nas placas NVIDIA RTX, FSR nas AMD. O DLSS é o do próprio driver da NVIDIA (em teste).",
-     "RTCHE_UPSCALER", 1, {{L"FSR (AMD e outras)", "fsr"}, {L"FSR 3.1 (mais FPS, imagem menos limpa)", "fsr31"}, {L"DLSS (NVIDIA RTX, teste)", "dlss"}}},
+     "RTCHE_UPSCALER", 1, {{L"FSR 4", "fsr"}, {L"FSR 3.1 (mais FPS, imagem menos limpa)", "fsr31"}, {L"DLSS (NVIDIA RTX, teste)", "dlss"}}},
     // The engine's ROCKSTCHE_STREAM_BUDGET ("play" reads RTCHE_TEXTURAS). "Padrão" is
     // automatic by the card's memory, in the engine; its list item says how much.
     {L"Memória de texturas", L"Automático pela sua placa: 12 GB ou mais usa o do jogo; 8 GB, metade da memória. Texturas borradas ou sem carregar: suba. Se o jogo cair: desça.",
