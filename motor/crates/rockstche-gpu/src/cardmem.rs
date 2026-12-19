@@ -323,6 +323,19 @@ pub(crate) fn roomy() -> bool {
     }
 }
 
+/// Whether the layer's heaps of pieces are small ones (`crate::texheap`, `crate::heaps`): on a card
+/// under [`SHARE_UNDER`]. Their free space is the card's all the same: with heaps of 64 and 128 MiB
+/// some 900 MB of it lay free in them in a run held to the budget of an 8 GB card, 600 MB past it;
+/// with the small ones the same scene took some 450 MB less. `ROCKSTCHE_SMALL_HEAPS=1` or `0` says it for the run, whatever the card.
+pub(crate) fn small_heaps() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SMALL.get_or_init(|| match std::env::var("ROCKSTCHE_SMALL_HEAPS").as_deref().map(str::trim) {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => figures().is_some_and(|f| f.budget < SHARE_UNDER),
+    })
+}
+
 /// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
 /// [`SHARE_UNDER`].
 fn packs_on(amd: bool, budget: u64) -> bool {
@@ -387,7 +400,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block()),
             mb(all.saturating_sub(pooled))
         )
     });

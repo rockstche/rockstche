@@ -92,6 +92,8 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
         match get("RTCHE_UPSCALER").as_deref() {
             Some("dlss") => upscaler = "dlss",
             Some("fsr") => {}
+            // FSR 3.1: lighter than FSR 4 on the cards without its hardware (RX 6000, 7000), less clean.
+            Some("fsr31") => set("ROCKSTCHE_FSR_VERSION", "3.1"),
             _ if nvidia => upscaler = "dlss",
             _ => {}
         }

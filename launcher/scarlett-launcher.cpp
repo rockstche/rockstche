@@ -15,6 +15,7 @@
 #pragma comment(lib, "uxtheme.lib")
 #include <windowsx.h>
 #include <urlmon.h>
+#include <winhttp.h>
 #include <wincrypt.h>
 #include <softpub.h>
 #include <wintrust.h>
@@ -135,13 +136,15 @@ constexpr GraphicSetting Settings[] = {
     {L"Renderização", L"Em que resolução a cena é desenhada. Nativo dá a melhor imagem; os outros ganham FPS com o FSR ou o DLSS.",
      "RTCHE_FSR", 1, {{L"2560 × 1440 nativo", "nativo"}, {L"2560 × 1440 Qualidade (1080p)", "qualidade"}, {L"2560 × 1440 Equilíbrio (960p)", "equilibrio"}, {L"2560 × 1440 Desempenho (720p)", "desempenho"}, {L"1920 × 1080 nativo", "1080nativo"}, {L"1920 × 1080 FSR (720p)", "720p1080"}, {L"3840 × 2160 Qualidade (1440p)", "4kqualidade"}, {L"3840 × 2160 Desempenho (1080p)", "4kdesempenho"}, {L"3440 × 1440 nativo (ultrawide)", "uw1440"}, {L"3440 × 1440 Qualidade (960p, ultrawide)", "uw1440qualidade"}}},
     {L"Upscaler", L"Padrão: DLSS nas placas NVIDIA RTX, FSR nas AMD. O DLSS é o do próprio driver da NVIDIA (em teste).",
-     "RTCHE_UPSCALER", 1, {{L"FSR (AMD e outras)", "fsr"}, {L"DLSS (NVIDIA RTX, teste)", "dlss"}}},
+     "RTCHE_UPSCALER", 1, {{L"FSR (AMD e outras)", "fsr"}, {L"FSR 3.1 (mais FPS, imagem menos limpa)", "fsr31"}, {L"DLSS (NVIDIA RTX, teste)", "dlss"}}},
     // The engine's ROCKSTCHE_STREAM_BUDGET ("play" reads RTCHE_TEXTURAS). "Padrão" is
     // automatic by the card's memory, in the engine; its list item says how much.
     {L"Memória de texturas", L"Automático pela sua placa: 12 GB ou mais usa o do jogo; 8 GB, metade da memória. Texturas borradas ou sem carregar: suba. Se o jogo cair: desça.",
      "RTCHE_TEXTURAS", 1, {{L"2500 MB (mais leve)", "2500"}, {L"3000 MB", "3000"}, {L"3500 MB", "3500"}, {L"4000 MB", "4000"}, {L"4500 MB", "4500"}, {L"5000 MB", "5000"}, {L"Do jogo (6 GB, placas de 12 GB ou mais)", "jogo"}}},
     {L"Geração de quadros", L"Cria quadros entre os reais: mais FPS na tela, um pouco mais de atraso. FSR 4 FG só nas RX 9000. XeSS FG (a do Xbox) funciona em qualquer placa e usa o XeLL para reduzir o atraso.",
-     "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"DLSS FG (RTX 40/50, teste)", "dlss"}, {L"XeSS FG 2× (com XeLL)", "xess2"}, {L"XeSS FG 3× (com XeLL)", "xess3"}, {L"XeSS FG 4× (com XeLL)", "xess4"}, {L"Chimas Gen (teste, IA própria)", "chimas"}, {L"Desligada", "0"}}},
+     "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"DLSS FG (RTX 40/50, teste)", "dlss"}, {L"XeSS FG 2× (com XeLL)", "xess2"}, {L"XeSS FG 3× (com XeLL)", "xess3"}, {L"XeSS FG 4× (com XeLL)", "xess4"},
+        {L"Chimas Gen (teste, IA própria)", "chimas"},
+        {L"Desligada", "0"}}},
     // The same line the engine's F10 switch keeps (RTCHE_JOGO_ROCKSTCHE_MNK): the
     // engine reads it at start. "Padrão" (no line) starts with the controller.
     {L"Começar com", L"Como o jogo abre: com mouse e teclado ligados ou com controle. Sem controle, escolha Mouse e teclado. No jogo dá para trocar pelo F10.",
@@ -226,7 +229,7 @@ void SaveGraphics(HWND window, const std::filesystem::path& folder)
                 // (RTCHE_JOGO_<engine variable>, written by the engine's menu).
                 static const std::map<std::string, std::vector<std::string>> fromGame = {
                     {"RTCHE_FSR", {"ROCKSTCHE_RESOLUTION", "ROCKSTCHE_UPSCALER", "ROCKSTCHE_UPSCALER_SCALE"}},
-                    {"RTCHE_UPSCALER", {"ROCKSTCHE_UPSCALER"}},
+                    {"RTCHE_UPSCALER", {"ROCKSTCHE_UPSCALER", "ROCKSTCHE_FSR_VERSION"}},
                     {"RTCHE_FG", {"ROCKSTCHE_FRAME_GENERATION", "ROCKSTCHE_FRAME_GENERATOR", "ROCKSTCHE_XESS_FG"}},
                     {"RTCHE_FPS", {"ROCKSTCHE_FRAME_RATE"}},
                     {"RTCHE_WINDOW", {"ROCKSTCHE_BORDERLESS"}},
@@ -423,7 +426,10 @@ void TakeGameChoices()
     const auto upscaler = game("ROCKSTCHE_UPSCALER");
     const auto output = ownSize ? std::string("3840x2160") : game("ROCKSTCHE_RESOLUTION");
     const auto scale = ownScale ? std::string("0.5") : game("ROCKSTCHE_UPSCALER_SCALE");
-    if (upscaler == "fsr" || upscaler == "dlss") set["RTCHE_UPSCALER"] = upscaler;
+    // (FSR 3.1 chosen here stays while F10 only says "fsr", without a version of its own.)
+    const auto fsrVersion = game("ROCKSTCHE_FSR_VERSION");
+    const bool older = fsrVersion == "3.1" || (fsrVersion.empty() && own("RTCHE_UPSCALER") == "fsr31");
+    if (upscaler == "fsr" || upscaler == "dlss") set["RTCHE_UPSCALER"] = upscaler == "fsr" && older ? "fsr31" : upscaler;
     if (!output.empty() || !upscaler.empty() || !scale.empty()) {
         const Preset* base = &presets[0];
         for (const auto& preset : presets) {
@@ -469,7 +475,11 @@ void TakeGameChoices()
             // A maker picked with generation off: still off.
             taken("ROCKSTCHE_FRAME_GENERATOR");
         } else {
-            const std::string now = maker == "dlss" ? "dlss" : maker == "chimasnet" ? "chimas"
+            // XeSS picked in F10: the launcher's XeSS entry, with F10's count (2x unless 3x or 4x), so the
+            // next opening makes its swap chain (before, it became FSR 3 here).
+            const std::string xess = each == "3x" ? "xess3" : each == "4x" ? "xess4"
+                                   : before.rfind("xess", 0) == 0 && each.empty() ? before : "xess2";
+            const std::string now = maker == "dlss" ? "dlss" : maker == "chimasnet" ? "chimas" : maker == "xess" ? xess
                                   : maker == "fsr" ? (before == "fsr4" ? "fsr4" : "fsr3") : was ? before : "fsr3";
             set["RTCHE_FG"] = now;
             taken("ROCKSTCHE_FRAME_GENERATOR");
@@ -625,68 +635,150 @@ std::wstring JsonValue(const std::string& text, const std::string& key, size_t f
     return std::wstring(text.begin() + open + 1, text.begin() + close);
 }
 
-DWORD WINAPI CheckForUpdate(LPVOID parameter)
+// What github.com answers a request for a page's headers: the status (0: no
+// answer) and, of a redirect (not followed), where to. Its pages have no
+// limit of requests per address, as its API has (60 an hour, shared by all
+// of an internet provider's clients behind one address).
+DWORD GitHubHead(const std::wstring& path, std::wstring& location)
 {
-    const HWND window = static_cast<HWND>(parameter);
+    location.clear();
+    DWORD status = 0;
+    const HINTERNET session = WinHttpOpen(L"ROCKSTCHE", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) return 0;
+    WinHttpSetTimeouts(session, 10000, 10000, 10000, 15000);
+    // (Asked for by name: an old Windows setting may leave TLS 1.2 out.)
+    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    if (!WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols))) {
+        protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+    }
+    const HINTERNET host = WinHttpConnect(session, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    const HINTERNET request = host ? WinHttpOpenRequest(host, L"HEAD", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                                        WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                        WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH)
+                                   : nullptr;
+    if (request) {
+        DWORD off = WINHTTP_DISABLE_REDIRECTS;
+        WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof(off));
+        if (WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            WinHttpReceiveResponse(request, nullptr)) {
+            DWORD size = sizeof(status);
+            WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
+            wchar_t to[2048]{};
+            size = sizeof(to) - sizeof(wchar_t);
+            if (WinHttpQueryHeaders(request, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, to, &size,
+                                    WINHTTP_NO_HEADER_INDEX)) {
+                location = to;
+            }
+        }
+        WinHttpCloseHandle(request);
+    }
+    if (host) WinHttpCloseHandle(host);
+    WinHttpCloseHandle(session);
+    return status;
+}
+
+// The latest release's tag, from where its page leads; empty without an answer.
+std::wstring LatestTagOfPage()
+{
+    std::wstring to;
+    GitHubHead(L"/rockstche/rockstche/releases/latest", to);
+    const std::wstring mark = L"/releases/tag/";
+    const auto at = to.find(mark);
+    std::wstring tag = at == std::wstring::npos ? std::wstring() : to.substr(at + mark.size());
+    // (It goes into an address: a version's letters only.)
+    const bool plain = tag.size() < 32 && tag.find_first_not_of(L"vV0123456789.") == std::wstring::npos;
+    return plain && !VersionParts(tag).empty() ? tag : std::wstring();
+}
+
+// The stars: the repository's public page of facts.
+void LookForStars(HWND window, const std::filesystem::path& temp)
+{
+    const auto repo = temp / L"rockstche-repo.json";
+    const std::wstring url = L"https://api.github.com/repos/rockstche/rockstche?t=" + std::to_wstring(GetTickCount64());
+    if (FAILED(URLDownloadToFileW(nullptr, url.c_str(), repo.c_str(), 0, nullptr))) return;
+    std::ifstream input(repo, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    input.close();
+    DeleteFileW(repo.c_str());
+    const auto at = text.find("\"stargazers_count\"");
+    if (at == std::string::npos) return;
+    const auto digits = text.find_first_of("0123456789", text.find(':', at));
+    if (digits == std::string::npos) return;
+    PostMessageW(window, StarsFound, static_cast<WPARAM>(std::strtoul(text.c_str() + digits, nullptr, 10)), 0);
+}
+
+void LookForUpdate(HWND window, const std::filesystem::path& temp)
+{
     std::wstring local;
     {
         std::ifstream file(LauncherFolder() / L"versao.txt", std::ios::binary);
         std::string line;
         std::getline(file, line);
+        // (Saved again by a text editor, it may begin with a mark.)
+        if (line.rfind("\xEF\xBB\xBF", 0) == 0) line.erase(0, 3);
         local.assign(line.begin(), line.end());
     }
-    wchar_t temp[MAX_PATH]{};
-    GetTempPathW(MAX_PATH, temp);
-    // The stars: the repository's public page of facts.
-    {
-        const auto repo = std::filesystem::path(temp) / L"rockstche-repo.json";
-        const std::wstring url = L"https://api.github.com/repos/rockstche/rockstche?t=" + std::to_wstring(GetTickCount64());
-        if (SUCCEEDED(URLDownloadToFileW(nullptr, url.c_str(), repo.c_str(), 0, nullptr))) {
-            std::ifstream input(repo, std::ios::binary);
-            const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-            input.close();
-            DeleteFileW(repo.c_str());
-            const auto at = text.find("\"stargazers_count\"");
-            if (at != std::string::npos) {
-                const auto digits = text.find_first_of("0123456789", text.find(':', at));
-                if (digits != std::string::npos) {
-                    PostMessageW(window, StarsFound, static_cast<WPARAM>(std::strtoul(text.c_str() + digits, nullptr, 10)), 0);
-                }
-            }
+    // Without the file every version is newer: the update puts it back.
+    const auto mine = VersionParts(local);
+    const auto shown = [](const std::wstring& tag) {
+        return tag.size() > 1 && (tag[0] == L'v' || tag[0] == L'V') ? tag.substr(1) : tag;
+    };
+    // First the page of the latest version, which has no limit of requests.
+    if (const std::wstring tag = LatestTagOfPage(); !tag.empty()) {
+        if (!(mine < VersionParts(tag))) {
+            PostMessageW(window, UpdateNone, 1, 0);
+            return;
+        }
+        const std::wstring package = L"/rockstche/rockstche/releases/download/" + tag + L"/rockstche-atualizacao-" + tag + L".zip";
+        std::wstring to;
+        const DWORD status = GitHubHead(package, to);
+        if (status == 200 || (status >= 300 && status < 400)) {
+            PostMessageW(window, UpdateFound, 0,
+                         reinterpret_cast<LPARAM>(new UpdateInfo{shown(tag), L"https://github.com" + package}));
+            return;
         }
     }
-    if (VersionParts(local).empty()) {
-        PostMessageW(window, UpdateNone, 0, 0);
-        return 0;
-    }
-    const auto json = std::filesystem::path(temp) / L"rockstche-versoes.json";
+    // Else GitHub's API.
+    const auto json = temp / L"rockstche-versoes.json";
     // A fresh answer each time (the query keeps a cached one from being used).
     const std::wstring url = L"https://api.github.com/repos/rockstche/rockstche/releases/latest?t=" +
                              std::to_wstring(GetTickCount64());
     if (FAILED(URLDownloadToFileW(nullptr, url.c_str(), json.c_str(), 0, nullptr))) {
         PostMessageW(window, UpdateNone, 0, 0);
-        return 0;
+        return;
     }
     std::ifstream input(json, std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
     input.close();
     DeleteFileW(json.c_str());
     const std::wstring remote = JsonValue(text, "tag_name");
-    if (!(VersionParts(local) < VersionParts(remote))) {
+    if (VersionParts(remote).empty() || !(mine < VersionParts(remote))) {
         PostMessageW(window, UpdateNone, VersionParts(remote).empty() ? 0 : 1, 0);
-        return 0;
+        return;
     }
     for (size_t at = text.find("\"browser_download_url\""); at != std::string::npos;
          at = text.find("\"browser_download_url\"", at + 1)) {
         const std::wstring asset = JsonValue(text, "browser_download_url", at);
         if (asset.find(L"rockstche-atualizacao-") != std::wstring::npos) {
-            const std::wstring shown = remote.size() > 1 && (remote[0] == L'v' || remote[0] == L'V') ? remote.substr(1) : remote;
-            PostMessageW(window, UpdateFound, 0, reinterpret_cast<LPARAM>(new UpdateInfo{shown, asset}));
-            return 0;
+            PostMessageW(window, UpdateFound, 0, reinterpret_cast<LPARAM>(new UpdateInfo{shown(remote), asset}));
+            return;
         }
     }
     // A newer version with no update package (yet).
     PostMessageW(window, UpdateNone, 0, 0);
+}
+
+DWORD WINAPI CheckForUpdate(LPVOID parameter)
+{
+    const HWND window = static_cast<HWND>(parameter);
+    wchar_t temp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temp);
+    LookForUpdate(window, temp);
+    // After it: the stars never keep the version from being seen.
+    LookForStars(window, temp);
     return 0;
 }
 
@@ -947,6 +1039,10 @@ DWORD WINAPI RepairFiles(LPVOID parameter)
     DownloadProgress progress(job->window, PartProgress);
     // No versao.txt (a download of only part of the package): the newest
     // version on GitHub.
+    if (job->version.empty()) {
+        job->version = LatestTagOfPage();
+        if (!job->version.empty() && (job->version[0] == L'v' || job->version[0] == L'V')) job->version.erase(0, 1);
+    }
     if (job->version.empty()) {
         const auto json = std::filesystem::path(temp) / L"rockstche-verificar.json";
         const std::wstring api = L"https://api.github.com/repos/rockstche/rockstche/releases/latest?t=" +
@@ -3658,7 +3754,15 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         ShowUpdateState(window, wParam ? UpdateState::Current : UpdateState::Unknown);
         if (!updateAsked) PostMessageW(window, AskStar, 0, 0);
         else if (wParam) SetStatus(window, L"Você já tem a versão mais nova" + (appVersion.empty() ? std::wstring() : L" (" + appVersion + L")") + L".", {});
-        else SetStatus(window, L"Não consegui ver se há atualização. Confira a internet e tente de novo.", {});
+        else {
+            SetStatus(window, L"Não consegui ver se há atualização. Confira a internet e tente de novo.", {});
+            updateAsked = false;
+            if (MessageBoxW(window, L"Não consegui falar com o GitHub para ver se há versão nova.\n\n"
+                            L"Quer abrir a página de download no navegador? Lá você vê a versão mais nova e pode baixar o pacote completo.",
+                            L"ROCKSTCHE - atualização", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                ShellExecuteW(window, L"open", (std::wstring(RepoUrl) + L"/releases/latest").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        }
         updateAsked = false;
         return 0;
     case UpdateProgress:
@@ -3953,7 +4057,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     RECT frame{0, 0, ClientW, ClientH};
     AdjustWindowRectEx(&frame, style, FALSE, 0);
-    HWND window = CreateWindowW(windowClass.lpszClassName, L"ROCKSTCHE", style,
+    constexpr wchar_t windowTitle[] = L"ROCKSTCHE";
+    HWND window = CreateWindowW(windowClass.lpszClassName, windowTitle, style,
         CW_USEDEFAULT, CW_USEDEFAULT, frame.right - frame.left, frame.bottom - frame.top, nullptr, nullptr, instance, nullptr);
     if (!window) {
         return 1;

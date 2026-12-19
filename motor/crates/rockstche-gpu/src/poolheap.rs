@@ -405,6 +405,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        // The title's render targets lie in it: a heap that may hold anything starts at the
+        // priority of a streamed texture's, and a full card then gave it up like one, for every
+        // later frame to read the targets from the PC's memory (`ROCKSTCHE_RESIDENCY_ALIAS_POOL=0`
+        // leaves it there). Adapted from another port of the same code, GPL-3.
+        if std::env::var("ROCKSTCHE_RESIDENCY_ALIAS_POOL").map_or(true, |v| v.trim() != "0") {
+            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+        }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
         heaps.push(heap);

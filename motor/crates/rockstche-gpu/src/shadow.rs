@@ -1739,6 +1739,7 @@ pub(crate) fn memory_line() {
             used >> 20,
             budget >> 20,
         );
+        tracing::info!("  the card's memory by what it is for, MB: {}", crate::hostmem::brief(f.used));
     }
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \

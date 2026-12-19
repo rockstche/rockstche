@@ -394,6 +394,20 @@ pub(crate) fn second() {
     line(groups, passed);
 }
 
+/// The card's pools, largest first, with the heaps' free space and what no pool names of the `used`
+/// bytes the system counts: for the memory line every build writes once a minute
+/// (`crate::shadow::memory_line`).
+pub(crate) fn brief(used: u64) -> String {
+    let a = now();
+    let mut out: Vec<String> =
+        a.largest(Place::Card).iter().map(|&(p, b)| format!("{} {}", p.name(), b >> 20)).collect();
+    out.push(format!("free in the streamed textures' heaps {}", a.streamed_free >> 20));
+    out.push(format!("free in the other heaps {}", a.free[Place::Card as usize].saturating_sub(a.streamed_free) >> 20));
+    out.push(format!("kept mip textures (of the streamed) {}", crate::mips::kept_bytes() >> 20));
+    out.push(format!("in no pool (pipelines, driver, swap chain) {}", (used as i64 - a.total(Place::Card) as i64) >> 20));
+    out.join(", ")
+}
+
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
