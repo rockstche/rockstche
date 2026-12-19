@@ -843,6 +843,8 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     match r {
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
+            // As the heaps the smaller ones are cut from: every ray reads them.
+            crate::residency::set_resource(&host.device, b, crate::residency::Priority::Critical);
             crate::host::note_buffer(what, b, size);
         }),
         Err(e) => {

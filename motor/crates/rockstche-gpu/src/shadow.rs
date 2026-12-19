@@ -1732,12 +1732,13 @@ pub(crate) fn memory_line() {
         let [used, budget] = crate::pager::pool();
         tracing::info!(
             "  the card's memory: {} MB in use of {} MB the system gives, {} MB left under the target; streamed pool {} MB \
-             of {} MB",
+             of {} MB; {} MB of the PC's memory in use by the card",
             f.used >> 20,
             f.budget >> 20,
             f.target().saturating_sub(f.used) >> 20,
             used >> 20,
             budget >> 20,
+            crate::host::host().and_then(|h| h.video_memory()).map_or(0, |m| m[3] >> 20),
         );
         tracing::info!("  the card's memory by what it is for, MB: {}", crate::hostmem::brief(f.used));
     }

@@ -38,7 +38,7 @@ static D3D12_HEAP_FLAGS holds(int target) {
 }
 
 // The allocator and its pools of heaps of `block` bytes.
-extern "C" HRESULT rockstche_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
+extern "C" HRESULT rockstche_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, BOOL priorities, Heaps** heaps) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
@@ -53,6 +53,9 @@ extern "C" HRESULT rockstche_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* 
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = block;
+        // The targets' heaps above the sampled textures', as the committed targets
+        // (src/residency.rs): the system moves the others out of the card first.
+        if (priorities && i == 1) pool.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {

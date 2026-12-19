@@ -323,18 +323,41 @@ pub(crate) fn roomy() -> bool {
     }
 }
 
-/// Whether the layer's heaps of pieces are small ones (`crate::texheap`, `crate::heaps`): on a card
-/// under [`SHARE_UNDER`]. Their free space is the card's all the same: with heaps of 64 and 128 MiB
-/// some 900 MB of it lay free in them in a run held to the budget of an 8 GB card, 600 MB past it;
-/// with the small ones the same scene took some 450 MB less. `ROCKSTCHE_SMALL_HEAPS=1` or `0` says it for the run, whatever the card.
-pub(crate) fn small_heaps() -> bool {
-    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SMALL.get_or_init(|| match std::env::var("ROCKSTCHE_SMALL_HEAPS").as_deref().map(str::trim) {
-        Ok("1") => true,
-        Ok("0") => false,
-        _ => figures().is_some_and(|f| f.budget < SHARE_UNDER),
+/// How large the layer's heaps of pieces are (`crate::texheap`, `crate::heaps`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Heaps {
+    Small,
+    Middle,
+    Large,
+}
+
+/// The size of the layer's heaps of pieces: their free space is the card's all the same. Small ones
+/// on a card under [`SHARE_UNDER`]: with heaps of 64 and 128 MiB some 900 MB lay free in them in a
+/// run held to the budget of an 8 GB card, 600 MB past it; with the small ones the same scene took
+/// some 450 MB less. Middle ones under [`MIDDLE_UNDER`]: a card of 16 GB had 2.3 GB free in the
+/// large ones while its use was past the target, and the system moved what a frame needs to the
+/// PC's memory (12 ms of a frame on the card became 55). `ROCKSTCHE_SMALL_HEAPS=1` (small), `2`
+/// (middle) or `0` (large) says it for the run, whatever the card.
+pub(crate) fn heaps() -> Heaps {
+    static HEAPS: std::sync::OnceLock<Heaps> = std::sync::OnceLock::new();
+    *HEAPS.get_or_init(|| match std::env::var("ROCKSTCHE_SMALL_HEAPS").as_deref().map(str::trim) {
+        Ok("1") => Heaps::Small,
+        Ok("2") => Heaps::Middle,
+        Ok("0") => Heaps::Large,
+        _ => figures().map_or(Heaps::Large, |f| heaps_by(f.budget)),
     })
 }
+
+fn heaps_by(budget: u64) -> Heaps {
+    match budget {
+        b if b < SHARE_UNDER => Heaps::Small,
+        b if b < MIDDLE_UNDER => Heaps::Middle,
+        _ => Heaps::Large,
+    }
+}
+
+/// The budget under which [`heaps`] are middle ones: cards of up to 16 GB.
+const MIDDLE_UNDER: u64 = 17 << 30;
 
 /// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
 /// [`SHARE_UNDER`].
@@ -429,6 +452,14 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod placement_budget_tests {
     use super::*;
+
+    #[test]
+    fn the_heaps_are_sized_by_the_budget() {
+        assert_eq!(heaps_by(7 << 30), Heaps::Small);
+        assert_eq!(heaps_by(11 << 30), Heaps::Middle);
+        assert_eq!(heaps_by(15_408 << 20), Heaps::Middle);
+        assert_eq!(heaps_by(23 << 30), Heaps::Large);
+    }
 
     #[test]
     fn only_one_racing_request_can_take_the_last_bytes() {

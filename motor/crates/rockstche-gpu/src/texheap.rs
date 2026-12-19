@@ -45,7 +45,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn rockstche_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn rockstche_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, priorities: i32, heaps: *mut *mut c_void) -> HRESULT;
     fn rockstche_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -64,12 +64,17 @@ unsafe extern "C" {
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
 const BLOCK: u64 = 64 << 20;
-/// The same on a card short of memory (`crate::cardmem::small_heaps`).
+/// The same on smaller cards (`crate::cardmem::heaps`).
+const BLOCK_MIDDLE: u64 = 16 << 20;
 const BLOCK_SMALL: u64 = 8 << 20;
 
 /// The size of a heap of the pools' in this run.
 pub(crate) fn block() -> u64 {
-    if crate::cardmem::small_heaps() { BLOCK_SMALL } else { BLOCK }
+    match crate::cardmem::heaps() {
+        crate::cardmem::Heaps::Small => BLOCK_SMALL,
+        crate::cardmem::Heaps::Middle => BLOCK_MIDDLE,
+        crate::cardmem::Heaps::Large => BLOCK,
+    }
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
@@ -92,7 +97,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    rockstche_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), &mut allocator).ok()?;
+                    rockstche_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), crate::residency::enabled().into(), &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
