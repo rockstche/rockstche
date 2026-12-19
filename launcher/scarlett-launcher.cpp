@@ -55,6 +55,7 @@ constexpr int ScanButton = 122;
 constexpr int FetchAllButton = 123;
 constexpr int UpdateButton = 124;
 constexpr int AdviseButton = 125;
+constexpr int AdviseHomeButton = 126; // the same, over the banner of "Jogar"
 // The Componentes page's rows: one button each.
 constexpr int PartFirst = 431;
 constexpr int PartCount = 8;
@@ -96,6 +97,9 @@ constexpr int ClientW = 1180;
 constexpr int ClientH = 690;
 constexpr int TopH = 56;
 constexpr int BannerH = 380;
+constexpr int AdviseHomeW = 290;
+constexpr int AdviseHomeX = (ClientW - AdviseHomeW) / 2;
+constexpr int AdviseHomeY = BannerH - 52; // under the name, from the banner's top
 constexpr int BottomY = 600;
 constexpr int SideW = 250;
 
@@ -3617,6 +3621,10 @@ void DrawButton(const DRAWITEMSTRUCT& item)
         case Kind::Primary:
         case Kind::Secondary: {
             const float x = 1.5f, y = 1.5f, w = fw - 3, h = fh - 3;
+            if (id == AdviseHomeButton && banner && banner->GetLastStatus() == Gdiplus::Ok) {
+                // Its corners show the picture it lies on.
+                canvas.DrawImage(banner.get(), Gdiplus::Rect(-AdviseHomeX, -AdviseHomeY, ClientW, BannerH));
+            }
             Gdiplus::GraphicsPath shape;
             RoundedRect(shape, x, y, w, h, kind == Kind::Primary ? 16.0f : 14.0f);
             const Gdiplus::Color white(255, 255, 255), black(0, 0, 0);
@@ -3677,7 +3685,7 @@ void DrawButton(const DRAWITEMSTRUCT& item)
 bool IsButton(int id)
 {
     return id == PlayButton || id == PreloadButton || id == ImportSaveButton || id == BrowseButton ||
-           id == NewProfileButton || id == LogsButton || id == SavesFolderButton || id == ErrorLogsButton || id == UpdateButton || id == VerifyButton || id == AdviseButton ||
+           id == NewProfileButton || id == LogsButton || id == SavesFolderButton || id == ErrorLogsButton || id == UpdateButton || id == VerifyButton || id == AdviseButton || id == AdviseHomeButton ||
            id == ScanButton || id == FetchAllButton || (id >= PartFirst && id < PartFirst + PartCount) ||
            (id >= TabFirst && id < TabFirst + TabCount) || (id >= SideFirst && id < SideFirst + SideCount) ||
            (id >= LinkProfiles && id <= LinkFolder);
@@ -3692,6 +3700,7 @@ void GoTo(HWND window, int page, int section)
     for (int id : {SaveProfileCombo, LinkProfiles, LinkSettings, LinkShaders, LinkFolder}) show(id, page == 0);
     for (int i = 0; i < SideCount; ++i) show(SideFirst + i, page == 1);
     show(AdviseButton, page == 1);
+    show(AdviseHomeButton, page == 0);
     for (int i = 0; i < SettingCount; ++i) show(GraphicsFirst + i, page == 1 && Settings[i].section == currentSection);
     for (int id : {PathField, BrowseButton, PreloadButton, LogsButton, VerifyButton, ShaderDiskCombo}) show(id, page == 1 && currentSection == 3);
     for (int id : {ProfilesCombo, NewProfileButton, ImportSaveButton, SavesFolderButton}) show(id, page == 2);
@@ -3886,6 +3895,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         for (int k = 0; k < 4; ++k) {
             SetUnder(AddControl(window, L"BUTTON", links[k], BS_OWNERDRAW, column * (k + 1) - 140, strip + 14, 116, 24, LinkProfiles + k), StripBack);
         }
+        SetUnder(AddControl(window, L"BUTTON", L"Configurar para este PC", WS_TABSTOP | BS_OWNERDRAW,
+                            AdviseHomeX, TopH + AdviseHomeY, AdviseHomeW, 44, AdviseHomeButton), RGB(30, 22, 48));
         // Configurações: the sections and their settings.
         for (int i = 0; i < SideCount; ++i) {
             SetUnder(AddControl(window, L"BUTTON", Sections[i].name, BS_OWNERDRAW, 0, TopH + 50 + i * 46, SideW - 1, 44, SideFirst + i), SideBack);
@@ -4248,7 +4259,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 NewProfile(window);
             } else if (id == VerifyButton) {
                 CheckAndFix(window, VerifyButton);
-            } else if (id == AdviseButton) {
+            } else if (id == AdviseButton || id == AdviseHomeButton) {
                 ConfigureForThisPc(window);
             } else if (id == ScanButton) {
                 ShowParts(window);

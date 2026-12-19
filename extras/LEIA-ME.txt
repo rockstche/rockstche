@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.33.1 para Windows (19/12/2026)
+﻿ROCKSTCHE 1.33.2 para Windows (19/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -39,7 +39,7 @@ do mundo e nitidez das texturas), as contas rápidas da RX 9000 (1.30.0), a econ
 memória das placas de 8 GB (1.32.0) e a placa em paralelo (1.33.0), e abre sem o mod menu. Se melhorar, mande o log.
 
 PLACA DE 8 GB OU POUCO FPS
-- Botão "Configurar para este PC" (aba Configurações): olha o seu PC e sugere as opções. Só muda se você confirmar.
+- Botão "Configurar para este PC" (aba Jogar): olha o seu PC e sugere as opções. Só muda se você confirmar.
 - "Placa e processador em paralelo" (Configurações → Renderização): no Padrão o jogo mede quem tem
   folga e, se a placa estiver no limite, liga sozinho na próxima abertura. Em teste. Se uma partida
   assim cair, ele volta ao normal sozinho.
