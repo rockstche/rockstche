@@ -4,6 +4,19 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[cfg(feature = "pgo-flush")]
+fn pgo_flusher() {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+    }
+    let _ = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        // SAFETY: the profiling runtime is linked with -Cprofile-generate.
+        let rc = unsafe { __llvm_profile_write_file() };
+        tracing::info!(rc, "pgo: counters written");
+    });
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -17,6 +30,9 @@ pub fn run(
     use std::sync::Arc;
     use rockstche_hle::{HleResolver, HostPolicy};
     use rockstche_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+
+    #[cfg(feature = "pgo-flush")]
+    pgo_flusher();
 
     // A title that relaunched itself: the old process must be gone first.
     rockstche_hle::modules::lifecycle::wait_for_previous();
@@ -215,6 +231,8 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::population(&hash, image.base());
+    // SAFETY: the image is mapped for this hash and none of the title's threads runs yet.
+    unsafe { crate::reflections::full(&hash, image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());

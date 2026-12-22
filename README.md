@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.34.0** (22/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.35.0** (22/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -264,6 +264,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.35.0** (22/12/2026): Fluidez e imagem. Quadros regulares: os quadros saem em intervalos mais iguais, e a direção fica mais lisa; desliga no F10 e não age com a geração de quadros ligada. Placas AMD: o Anti-Lag 2 vem ligado (o controle responde antes; também pausa com a geração de quadros) e a imagem do FSR ganha uma nitidez leve, que se muda no F10. Chão e ruas mais nítidos de longe, correção das manchas de farol na pista molhada e duas opções novas no F10: nitidez das texturas e reflexos com detalhe completo (este tira FPS e vem desligado). Launcher: na RX 9060 XT de 16 GB, o botão de configurar para este PC mantém as sombras altas do jogo; quem já usou deve clicar de novo. O FPS ficou igual ao da 1.34.0 num teste de 18 minutos numa RX 7800 XT; NVIDIA e placas de 8 GB ainda sem teste nesta versão, mande o log. Se algo ficar estranho, abra pelo ABRIR-MODO-SEGURO.cmd. IMPORTANTE: o jogo prepara os shaders de novo na primeira vez (cerca de 7 minutos no nosso teste), espere terminar.
 - **1.34.0** (22/12/2026): Shaders: nas placas AMD, os trechos que se repetem chegam mais organizados ao driver. Num teste curto numa RX 7800 XT deu cerca de 2% a mais de FPS em cenas parecidas, ainda a confirmar em partidas longas. Em todas as placas, um grupo de cálculos não fica mais preso esperando dentro de uma repetição, o que podia travar a placa. RX 9000: novo cuidado com a memória das texturas quando a placa enche (ainda sem teste nessas placas; mande o log). Sombras com profundidade de 16 bits e ray tracing mais corretos. Filtros do F10 corrigidos para não realçar pontinhos na pele, na roupa e no chão. Launcher: a resolução e a qualidade do upscaler agora são duas listas separadas. IMPORTANTE: o jogo prepara os shaders de novo na primeira vez (cerca de 7 minutos no nosso teste), espere terminar.
 - **1.33.2** (19/12/2026): O botão "Configurar para este PC" agora aparece também na tela inicial do launcher, logo abaixo do logo. Ele olha a placa, a memória, o processador e a tela, sugere as opções e só muda se você confirmar. O motor é o mesmo da 1.33.1 e ninguém precisa preparar os shaders de novo.
 - **1.33.1** (19/12/2026): Corrige o erro 0x00000065 ao abrir o jogo, em que ele fechava na primeira tentativa e só abria na segunda. O motor escrevia avisos num console que já tinha sido fechado. Ninguém precisa preparar os shaders de novo.

@@ -16,6 +16,34 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+mod framepace;
+
+/// The flip event: what the title waits for before each present.
+const FLIP: u32 = 2;
+/// The controller of the flips, and the interval it was made for.
+static PACER: Mutex<Option<(Duration, framepace::Pacer)>> = Mutex::new(None);
+
+/// Waits to the deadline itself: Windows wakes a sleeper 0.5 to 1.5 ms late, so
+/// the last 1.5 ms are watched. Adapted from another port of the same code, GPL-3.
+fn sleep_then_spin(wait: Duration) {
+    const TAIL: Duration = Duration::from_micros(1500);
+    if wait.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + wait;
+    if wait > TAIL {
+        std::thread::sleep(wait - TAIL);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
+/// Even frames under the cap (`framepace`), for the F10 menu.
+pub fn set_frame_pacing(on: bool) {
+    framepace::set(on);
+}
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
@@ -37,12 +65,13 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 /// When the last frame began, for even pacing ([`even_pacing`]).
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// `ROCKSTCHE_EVEN_PACING=1`: frames begin at least one interval apart, never
-/// sooner to catch up (see [`wait`]). Off unless set. (Zelbrad/VIda-ROCKSTCHE 6426a77.)
+/// Frames begin at least one interval apart, never sooner to catch up (see
+/// [`wait`]). On; `ROCKSTCHE_EVEN_PACING=0` puts it off.
+/// Adapted from another port of the same code, GPL-3.
 fn even_pacing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("ROCKSTCHE_EVEN_PACING").is_ok_and(|v| v.trim() == "1");
+        let on = std::env::var("ROCKSTCHE_EVEN_PACING").map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false"));
         if on {
             tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
         }
@@ -193,7 +222,7 @@ pub(crate) extern "system" fn wait(
     // time-out shorter than a tick) answer as before.
     let even = origin && even_pacing() && limit >= clock_interval();
     if even {
-        // Even pacing (`ROCKSTCHE_EVEN_PACING=1`): a frame begins one interval after the last one
+        // Even pacing (`ROCKSTCHE_EVEN_PACING`): a frame begins one interval after the last one
         // began, or at once if it is late, but never sooner. On the grid a late frame is
         // followed by one begun at once to catch up (presents 14 ms apart after 45 ms ones at a
         // 33 ms cap), which frame generation shows as a judder.
@@ -206,13 +235,35 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
+    // Blocking flips only, and not while pictures are generated: the generator paces those.
+    let mut pacer = None;
+    if kind == FLIP && limit >= clock_interval() {
+        let mut held = PACER.lock().unwrap_or_else(|e| e.into_inner());
+        if wait > limit || !framepace::enabled() || crate::xefg::presents() || crate::dlssfg::running().is_some() {
+            *held = None;
+        } else {
+            let interval = clock_interval();
+            if held.as_ref().is_none_or(|(of, _)| *of != interval) {
+                *held = Some((interval, framepace::Pacer::default()));
+            }
+            if let Some((_, p)) = held.as_mut()
+                && let Some(hold) = p.arrived(Instant::now(), interval.as_micros() as u32)
+            {
+                wait = wait.max(hold.min(limit));
+            }
+            pacer = Some(held);
+        }
+    }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep_then_spin(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep_then_spin(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
+        if let Some((_, p)) = pacer.as_deref_mut().and_then(Option::as_mut) {
+            p.released(Instant::now());
+        }
         if even {
             // The begin kept on the even schedule when on time (the sleep's few hundred
             // microseconds over do not add up), moved to now when late.

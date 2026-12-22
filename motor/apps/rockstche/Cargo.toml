@@ -43,6 +43,8 @@ tracy = ["rockstche-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`rockstche-gpu` `aftermath.rs`, `ROCKSTCHE_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["rockstche-hle/aftermath"]
+# Writes the counters of a `-Cprofile-generate` build every 30 s (the game ends without exit handlers).
+pgo-flush = []
 
 [lints]
 workspace = true

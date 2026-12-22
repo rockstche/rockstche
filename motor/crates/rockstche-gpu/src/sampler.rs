@@ -29,7 +29,9 @@ struct Fields {
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
+        // Anisotropic point with one tap reads one texel: a point sampler.
+        let one_tap = self.mag == 2 && self.min == 2 && self.anisotropy <= 1;
+        let aniso = !one_tap && (self.mag >= 2 || self.min >= 2);
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -76,7 +78,7 @@ impl Fields {
 /// ground and the roads stay sharp at an angle. Unset or another value: the
 /// title's own. Read once, at the first sampler made.
 /// Adapted from another port of the same code, GPL-3.
-fn raised_anisotropy(filter: u32, anisotropy: u32) -> u32 {
+pub(crate) fn raised_anisotropy(filter: u32, anisotropy: u32) -> u32 {
     static AT_LEAST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let at_least = *AT_LEAST.get_or_init(|| {
         let at_least = anisotropy_asked(std::env::var("ROCKSTCHE_ANISOTROPY").ok().as_deref());
@@ -105,6 +107,37 @@ fn raised(filter: u32, anisotropy: u32, at_least: u32) -> u32 {
     anisotropy.max(at_least).min(16)
 }
 
+/// `ROCKSTCHE_TEXTURE_SHARPNESS`: what becomes of the level bias the title sets for its
+/// upscaler (`log2(render / output) - 1`, its samplers' second bias). `sharp` (default): as
+/// given. `soft`: one level softer, so that gratings and fabric shimmer less. `off`: none.
+/// A positive one is a sampler's own blur and stays unless off.
+/// Adapted from another port of the same code, GPL-3.
+fn upscaler_bias(given: f32) -> f32 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let mode = sharpness_asked(std::env::var("ROCKSTCHE_TEXTURE_SHARPNESS").ok().as_deref());
+        tracing::info!(mode, "samplers: the title's upscaler level bias (0 sharp, 1 soft, 2 off; ROCKSTCHE_TEXTURE_SHARPNESS)");
+        mode
+    });
+    biased(given, mode)
+}
+
+fn sharpness_asked(text: Option<&str>) -> u8 {
+    match text.map(|t| t.trim().to_ascii_lowercase()).as_deref() {
+        Some("soft") => 1,
+        Some("off" | "0") => 2,
+        _ => 0,
+    }
+}
+
+fn biased(given: f32, mode: u8) -> f32 {
+    match mode {
+        2 => 0.0,
+        1 if given.is_finite() && given < 0.0 => (given + 1.0).min(0.0),
+        _ => given,
+    }
+}
+
 /// The console adds a second level bias to the first (a signed 1.4 field, -2 to
 /// 31/16); left out, textures that rely on it are sampled a level too blurry.
 /// Adapted from another port of the same code, GPL-3.
@@ -130,7 +163,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: level_bias(f(11), f(12)),
+        bias: level_bias(f(11), upscaler_bias(f(12))),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
@@ -152,6 +185,19 @@ mod tests {
             words[12] = secondary.to_bits();
             assert_eq!(console(&words).MipLODBias, expected);
         }
+    }
+
+    #[test]
+    fn soft_is_one_level_less_and_a_single_tap_is_a_point() {
+        assert_eq!([0, 1, 2].map(|m| biased(-1.5, m)), [-1.5, -0.5, 0.0]);
+        assert_eq!([0, 1, 2].map(|m| biased(-0.5, m)), [-0.5, 0.0, 0.0]);
+        assert_eq!([0, 1, 2].map(|m| biased(1.0, m)), [1.0, 1.0, 0.0]);
+        assert_eq!([Some("soft"), Some("0"), Some("sharp"), None].map(sharpness_asked), [1, 2, 0, 0]);
+        let mut words = [0u32; 27];
+        (words[1], words[2], words[3], words[13]) = (2, 2, 2, 1);
+        assert_eq!(console(&words).Filter.0 & 0x54, 0);
+        words[13] = 4;
+        assert_eq!(console(&words).Filter.0 & 0x55, 0x55);
     }
 
     #[test]

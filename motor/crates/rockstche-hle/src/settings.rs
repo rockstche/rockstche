@@ -361,7 +361,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
-        Target::TextureDetail | Target::FirstPerson | Target::MnkMouse | Target::MenuWindow | Target::RayTracingOff => match text.trim() {
+        Target::TextureDetail | Target::FirstPerson | Target::MnkMouse | Target::MenuWindow | Target::FramePacing | Target::RayTracingOff => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
@@ -410,7 +410,8 @@ fn ours(target: Target, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::On,
         }),
-        Target::AntiLag2 => rockstche_gpu::antilag::set(value == Some(1.0)),
+        // On unless put off: without an AMD driver it does nothing.
+        Target::AntiLag2 => rockstche_gpu::antilag::set(value != Some(0.0)),
         Target::FrameGeneration => {
             rockstche_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
             // Off also pauses XeSS frame generation (the launcher's choice, made at the start).
@@ -418,10 +419,14 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => rockstche_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => rockstche_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Sharpening => rockstche_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        // FSR's picture is softer than the title's own: a little sharpening by default, none on NVIDIA.
+        Target::Sharpening => rockstche_gpu::sharpen::ask(value.unwrap_or_else(|| {
+            if std::env::var("RTCHE_GPU_NVIDIA").as_deref() == Ok("1") { 0.0 } else { 0.3 }
+        })),
         Target::Exposure => rockstche_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Filter(k) => rockstche_gpu::planes::ask_filter(k, value.unwrap_or(0.0)),
         Target::MenuWindow => rockstche_gpu::overlay::set_screen_window(value.is_some_and(|v| v >= 0.5)),
+        Target::FramePacing => rockstche_gpu::frame::set_frame_pacing(value != Some(0.0)),
         Target::Borderless => rockstche_gpu::ask_borderless(value.map(|v| v >= 0.5)),
         Target::FrameGenerator => rockstche_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => rockstche_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
@@ -520,7 +525,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => rockstche_gpu::cardmem::texture_drop_status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
-        Target::DrawScale | Target::Language | Target::FirstPerson | Target::Filter(_) | Target::MenuWindow | Target::MnkMouse | Target::Mouse(_) | Target::Pad(_) | Target::RayTracingOff | Target::Variable(_) | Target::Field { .. } | Target::OutputSize { .. } => {
+        Target::DrawScale | Target::Language | Target::FirstPerson | Target::Filter(_) | Target::MenuWindow | Target::FramePacing | Target::MnkMouse | Target::Mouse(_) | Target::Pad(_) | Target::RayTracingOff | Target::Variable(_) | Target::Field { .. } | Target::OutputSize { .. } => {
             String::new()
         }
     }
@@ -860,6 +865,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TrafficDensity
             | Target::Filter(_)
             | Target::MenuWindow
+            | Target::FramePacing
             | Target::Mouse(_)
             | Target::Pad(_)
             | Target::MnkMouse
@@ -912,6 +918,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TrafficDensity
             | Target::Filter(_)
             | Target::MenuWindow
+            | Target::FramePacing
             | Target::Mouse(_)
             | Target::Pad(_)
             | Target::MnkMouse

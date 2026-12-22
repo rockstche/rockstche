@@ -16,6 +16,7 @@ mod mods;
 mod nvprofile;
 mod pieces;
 mod play;
+mod reflections;
 mod run;
 mod shader;
 mod subrender;

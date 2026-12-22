@@ -1,5 +1,5 @@
-//! AMD Radeon Anti-Lag 2 (the F10 menu's option, or `ROCKSTCHE_ANTILAG2=1`; off
-//! by default): asks the AMD driver (`amdxc64.dll`,
+//! AMD Radeon Anti-Lag 2 (the F10 menu's option; on by default,
+//! `ROCKSTCHE_ANTILAG2=0` puts it off): asks the AMD driver (`amdxc64.dll`,
 //! `AmdExtD3DCreateInterface`) to pace each frame's game tick right before
 //! the title reads input.
 //!
@@ -16,8 +16,7 @@
 //! no tick runs and the driver is not called: the last mode it was given
 //! stands until the next tick.
 //!
-//! - Off by default: nothing is looked for, loaded or called until the
-//!   option is asked for ([`set`], from the settings at start or from the
+//! - Nothing is looked for, loaded or called until the option is asked for ([`set`], from the settings at start or from the
 //!   menu while the title runs). The ask reaches the driver at the next
 //!   game tick; turning it off gives the driver `MODE_OFF` at that tick,
 //!   once, and then nothing more (the interface stays, unused).

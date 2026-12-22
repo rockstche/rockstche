@@ -138,7 +138,8 @@ inline std::vector<Pick> For(const Pc& pc, const std::string& frames)
     out.push_back({"RTCHE_JOGO_ROCKSTCHE_TRAFFIC_DENSITY", crowd});
     out.push_back({"RTCHE_JOGO_ROCKSTCHE_DRAW_SCALE", tier == Tier::Low ? "60%" : tier == Tier::Entry ? "70%" : ""});
     // (The game asks for high shadows; medium is what a lighter port ships with.)
-    const char* shadows = tier == Tier::High ? "default" : tier == Tier::Low ? "low" : "medium";
+    // An RX 9060 XT with 16 GB keeps the game's own: same frame rate reported, better picture.
+    const char* shadows = tier == Tier::High || (rdna4 && tier == Tier::Mid && pc.cardMB >= 12 * 1024) ? "default" : tier == Tier::Low ? "low" : "medium";
     out.push_back({"directional_shadow_quality", shadows, true});
     out.push_back({"local_shadow_quality", shadows, true});
     out.push_back({"shadow_grass_shadows", tier <= Tier::Entry ? "low" : "default", true});

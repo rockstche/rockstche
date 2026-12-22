@@ -88,6 +88,8 @@ pub enum Target {
     Filter(u8),
     /// The F10 menu in a window at the right side, the game in view (`rockstche_gpu::overlay`).
     MenuWindow,
+    /// Even frames when the cap is not reached (`rockstche_gpu::frame` `set_frame_pacing`): 0 off, 1 on.
+    FramePacing,
     /// One switch over the title's ray tracing (`rockstche_hle::settings`
     /// `RT_OFF`): on, its ray-traced shadows are put off and its ray-tracing
     /// structures at their lowest, over what the other options say; off,
@@ -108,11 +110,11 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
-            Target::Sharpening => Some("off"),
+            Target::Sharpening => Some("0.3 (NVIDIA: off)"),
             Target::Exposure => Some("0.0 EV"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::Reflex => Some("on"),
-            Target::AntiLag2 => Some("off"),
+            Target::AntiLag2 => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -122,6 +124,7 @@ impl Target {
             Target::Filter(5) => Some("Iluminação"),
             Target::Filter(_) => Some("0"),
             Target::MenuWindow => Some("off"),
+            Target::FramePacing => Some("on"),
             Target::MnkMouse => Some("off"),
             Target::Mouse(4) => Some("off"),
             Target::Mouse(_) => Some("1.0"),
@@ -155,6 +158,7 @@ impl Target {
             | Target::TrafficDensity
             | Target::Filter(_)
             | Target::MenuWindow
+            | Target::FramePacing
             | Target::MnkMouse
             | Target::Mouse(_)
             | Target::Pad(_)
@@ -767,6 +771,18 @@ pub const SETTINGS: &[Setting] = &[
     variable("dark_edges", "Dark edges", "The dark gradient at the top and the bottom of the picture.", "on", SWITCH, "ROCKSTCHE_DARK_EDGES"),
     variable("heat_haze", "Heat haze", "The shimmer of hot air.", "on", SWITCH, "ROCKSTCHE_HEAT_HAZE"),
     variable("anisotropy", "Anisotropic filter", "Sharpness of ground and roads seen at an angle.", "16", &[c("2", 2.0), c("4", 4.0), c("8", 8.0), c("16", 16.0)], "ROCKSTCHE_ANISOTROPY"),
+    variable("texture_sharpness", "Texture sharpness", "Sharpness of textures with an upscaler. Soft: less shimmer in gratings and fabric.", "sharp", &[c("sharp", 1.0), c("soft", 2.0), c("off", 0.0)], "ROCKSTCHE_TEXTURE_SHARPNESS"),
+    variable("full_reflections", "Full-detail reflections", "Ray-traced reflections at full detail at every quality level. Costs frame rate.", "off", SWITCH, "ROCKSTCHE_FULL_REFLECTIONS"),
+    Setting {
+        key: "frame_pacing",
+        page: Page::Picture,
+        label: "Even frame pacing",
+        about: "Evens out short and long frames when the game does not reach the frame-rate limit. Off while frames are generated.",
+        target: Target::FramePacing,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("ROCKSTCHE_FRAME_PACING"),
+    },
     variable("stream_budget", "Texture memory", "Card memory for textures, in MB: less helps cards with little memory, more keeps textures sharp.", "auto", &[c("game", 0.0), c("1536", 1536.0), c("2048", 2048.0), c("2500", 2500.0), c("3000", 3000.0), c("4096", 4096.0), c("5120", 5120.0), c("6144", 6144.0)], "ROCKSTCHE_STREAM_BUDGET"),
     variable("sdl_pads", "Pads through SDL3", "Reads the pads through SDL3 (sdl\\SDL3.dll in the package): Switch, 8BitDo and other pads XInput does not see. Off, the DualSense is read directly, with its triggers. Taken at the next start.", "off", SWITCH, "ROCKSTCHE_SDL"),
     variable("ds_triggers", "DualSense triggers", "The DualSense's adaptive triggers.", "on", SWITCH, "ROCKSTCHE_DS_TRIGGERS"),

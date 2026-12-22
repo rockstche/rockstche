@@ -1297,15 +1297,21 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+const STRIPES: usize = 4096;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
+/// Eight slots in a row share a stripe, so a copy of many counts one write per
+/// eight ([`copy_simple`]); the high bits keep heaps apart.
+/// Adapted from another port of the same code, GPL-3.
+const RUN_SHIFT: u32 = 3;
+
 /// The stripe of the record at `handle`: by its 32-byte slot.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    let run = (handle >> (5 + RUN_SHIFT)) as usize;
+    &STRIPE[(run ^ (run >> 12) ^ (run >> 24)) % STRIPES].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1342,6 +1348,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut spins_left = 32u32;
+    let mut yields_left = 4u32;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -1367,6 +1374,10 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         if spins_left > 0 {
             spins_left -= 1;
             spin_loop();
+        } else if yields_left > 0 {
+            // Four chances for a preempted writer before the millisecond.
+            yields_left -= 1;
+            std::thread::yield_now();
         } else {
             sleep(std::time::Duration::from_millis(1));
         }
@@ -1799,12 +1810,18 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         if kind == VIEWS_KIND {
             crate::tablefill::will_write(dst, len);
         }
+        let mut under_way: Option<Writing> = None;
         for k in 0..u64::from(count) {
             let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
-            let _writing = writing(dst + at);
+            // One count for the slots in a row of a stripe.
+            if under_way.as_ref().is_none_or(|w| !std::ptr::eq(w.0, stripe(dst + at))) {
+                under_way = None;
+                under_way.get_or_insert_with(|| writing(dst + at));
+            }
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
+        drop(under_way);
         for i in 0..u64::from(count) {
             mirror(dst + i * step, host::By::Write);
         }

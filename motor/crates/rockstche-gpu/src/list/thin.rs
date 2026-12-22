@@ -437,6 +437,37 @@ static WORK: Condvar = Condvar::new();
 /// Lists of ours no recording uses.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
+/// The next recording to translate: the oldest, and every other time the longest of the first
+/// eight if it has four chunks or more left and twice the oldest's, so that a long list is not
+/// begun last. Nothing is passed over while a submission waits for one of them.
+/// `ROCKSTCHE_THIN_EARLY_LARGE=0`: always the oldest.
+/// Adapted from another port of the same code, GPL-3.
+fn pick(ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static OLDEST_NEXT: AtomicBool = AtomicBool::new(false);
+    if ready.len() < 2
+        || !*ON.get_or_init(|| std::env::var("ROCKSTCHE_THIN_EARLY_LARGE").map_or(true, |v| v.trim() != "0"))
+        || OLDEST_NEXT.swap(false, Relaxed)
+        || ready.iter().take(8).any(|r| r.waiters.load(Acquire) != 0)
+    {
+        return ready.pop_front();
+    }
+    let left = |r: &Recording| r.handed.load(Relaxed).saturating_sub(r.translated.load(Relaxed));
+    let oldest = left(&ready[0]);
+    let longest = (1..ready.len().min(8))
+        .filter(|&i| !ready[i].abandoned.load(Acquire))
+        .map(|i| (left(&ready[i]), i))
+        .filter(|&(n, _)| n >= 4 && n / 2 >= oldest)
+        .max_by_key(|&(n, i)| (n, std::cmp::Reverse(i)));
+    match longest {
+        Some((_, i)) => {
+            OLDEST_NEXT.store(true, Relaxed);
+            ready.remove(i)
+        }
+        None => ready.pop_front(),
+    }
+}
+
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
 pub(crate) struct Recording {
@@ -730,7 +761,7 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        if let Some(r) = ready.pop_front() {
+                        if let Some(r) = pick(&mut ready) {
                             break r;
                         }
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());

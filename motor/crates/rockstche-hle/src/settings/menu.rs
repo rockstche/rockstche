@@ -59,7 +59,7 @@ const TABS: [Tab; 11] = [
         name: "UPSCALING E QUADROS",
         sections: &[
             ("UPSCALER", &["upscaler", "upscaler_mode", "upscaler_sharpening", "fsr_version", "dlss_preset", "taa"]),
-            ("QUADROS", &["frame_rate", "frame_generation", "frame_generator"]),
+            ("QUADROS", &["frame_rate", "frame_pacing", "frame_generation", "frame_generator"]),
         ],
     },
     Tab {
@@ -75,7 +75,7 @@ const TABS: [Tab; 11] = [
         sections: &[
             ("EFEITOS DA CÂMERA", &["motion_blur", "motion_blur_limit", "motion_blur_scale", "depth_of_field", "vignette", "dark_edges", "heat_haze"]),
             ("SOMBRAS (O EFEITO PODE VARIAR)", &["directional_shadow_quality", "local_shadow_quality", "shadow_soft_shadows", "directional_screen_space_shadow_quality", "shadow_grass_shadows", "shadow_long_shadows", "shadow_particle_shadows", "shadow_alpha_shadow_quality", "shadow_alpha_tinted_shadows", "world_height_shadow_quality"]),
-            ("LUZ E REFLEXOS (O EFEITO PODE VARIAR)", &["lighting_quality", "global_illumination_quality", "reflection_quality", "mirror_quality", "ssro_sample_count", "volumetrics_quality", "volumetrics_lighting_quality", "subsurface_scatter_quality"]),
+            ("LUZ E REFLEXOS (O EFEITO PODE VARIAR)", &["lighting_quality", "global_illumination_quality", "reflection_quality", "full_reflections", "mirror_quality", "ssro_sample_count", "volumetrics_quality", "volumetrics_lighting_quality", "subsurface_scatter_quality"]),
             ("MUNDO (O EFEITO PODE VARIAR)", &["water_quality", "water_lighting_quality", "tree_quality", "particle_quality", "decal_quality", "tessellation"]),
         ],
     },
@@ -97,7 +97,7 @@ const TABS: [Tab; 11] = [
     Tab {
         name: "TEXTURAS",
         sections: &[
-            ("MEMÓRIA E NITIDEZ", &["texture_detail", "stream_budget", "anisotropy"]),
+            ("MEMÓRIA E NITIDEZ", &["texture_detail", "stream_budget", "anisotropy", "texture_sharpness"]),
             ("CARREGAMENTO (O EFEITO PODE VARIAR)", &["texture_quality", "texture_streaming_quality", "max_tex_upgrades_per_frame", "manual_mip_bias", "pom_quality"]),
             ("LIMITES (O EFEITO PODE VARIAR)", &["ped_max_texture_quality", "ped_prop_max_texture_quality", "vehicle_max_texture_quality", "weapon_max_texture_quality"]),
             ("DISTÂNCIA (O EFEITO PODE VARIAR)", &["tex_lod_scale_global", "tex_lod_scale_mat_high", "tex_lod_scale_mat_med", "tex_lod_scale_mat_low", "tex_lod_scale_buildings", "tex_lod_scale_objects", "tex_lod_scale_hd", "tex_lod_scale_orphan_hd", "tex_lod_scale_lod", "tex_lod_scale_slod1", "tex_lod_scale_slod2", "tex_lod_scale_slod3", "tex_lod_scale_slod4"]),
