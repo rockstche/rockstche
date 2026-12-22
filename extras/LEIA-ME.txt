@@ -1,4 +1,4 @@
-﻿ROCKSTCHE 1.33.2 para Windows (19/12/2026)
+﻿ROCKSTCHE 1.34.0 para Windows (22/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
@@ -36,7 +36,9 @@ SE O JOGO CAIR OU PISCAR DEPOIS DE ATUALIZAR
 Feche tudo e abra pelo ABRIR-MODO-SEGURO.cmd (nesta pasta). Ele desliga as novidades da 1.26.0
 (escrita direta na memória da placa e segunda fila) e da 1.29.0 (memória das cópias, carregamento
 do mundo e nitidez das texturas), as contas rápidas da RX 9000 (1.30.0), a economia de
-memória das placas de 8 GB (1.32.0) e a placa em paralelo (1.33.0), e abre sem o mod menu. Se melhorar, mande o log.
+memória das placas de 8 GB (1.32.0) a placa em paralelo (1.33.0) e as novidades dos shaders
+e da memória das texturas (1.34.0), e abre sem o mod menu. Na primeira vez assim, o jogo prepara os
+shaders de novo. Se melhorar, mande o log.
 
 PLACA DE 8 GB OU POUCO FPS
 - Botão "Configurar para este PC" (aba Jogar): olha o seu PC e sugere as opções. Só muda se você confirmar.

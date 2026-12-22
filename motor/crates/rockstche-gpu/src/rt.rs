@@ -1096,6 +1096,158 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// The host list that recorded this version, and whether it has been submitted since:
+    /// until then a trace on another list does not see it ([`structure`]).
+    recorded: Recorded,
+    /// A top level: the earlier versions a trace on another list may still bind, oldest
+    /// first, from the newest one submitted when this one was recorded ([`earlier_of`]).
+    earlier: Vec<Earlier>,
+}
+
+// The visibility rule below is adapted from another port of the same code, GPL-3.
+
+/// Which host list recorded a version of a structure, and whether that list has been
+/// submitted since. A version recorded on another list that is not submitted yet may run
+/// after a trace recorded now, or never: its memory is not built yet, or never will be (a slab
+/// range of a copy, the first build of a top level), and a trace over it reads garbage. Only
+/// earlier commands of the same list, and lists submitted before, are ordered before the trace.
+#[derive(Clone)]
+struct Recorded {
+    list: u64,
+    submitted: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Recorded {
+    /// A version recorded on `l` now: submitted when `l` is (its submission-time steps).
+    fn on(l: &HostList) -> Recorded {
+        let submitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mark = submitted.clone();
+        l.defer_host(move || mark.store(true, Ordering::Release));
+        Recorded { list: l.id(), submitted }
+    }
+
+    fn submitted(&self) -> bool {
+        self.submitted.load(Ordering::Acquire)
+    }
+
+    /// Whether a command recorded on `list` now may see the version.
+    fn visible_to(&self, list: u64) -> bool {
+        self.list == list || self.submitted()
+    }
+}
+
+/// What a trace binds of an earlier version of a top level, held as the version held it.
+#[derive(Clone)]
+struct Earlier {
+    recorded: Recorded,
+    resource: ID3D12Resource,
+    gpu: u64,
+    span: Option<Arc<Span>>,
+    holds: Option<Arc<Holds>>,
+    range: Option<Arc<Range>>,
+    ranges: Option<Arc<Vec<Arc<Range>>>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Earlier {}
+// SAFETY: as above; read only.
+unsafe impl Sync for Earlier {}
+
+/// The earlier versions a new version of the top level `old` was put over keeps: `old`'s,
+/// and `old` itself, from the newest one submitted (no list needs an older one: a submitted
+/// version is visible to every list); none over a bottom level.
+fn earlier_of(old: Option<&Structure>) -> Vec<Earlier> {
+    let Some(old) = old.filter(|s| s.top) else { return Vec::new() };
+    let mut earlier = old.earlier.clone();
+    earlier.push(Earlier {
+        recorded: old.recorded.clone(),
+        resource: old.resource.clone(),
+        gpu: old.gpu,
+        span: old.span.clone(),
+        holds: old.holds.clone(),
+        range: old.range.clone(),
+        ranges: old.ranges.clone(),
+    });
+    from_newest_submitted(&mut earlier, |e| e.recorded.submitted());
+    earlier
+}
+
+/// Drops what lies before the newest entry of `versions` (oldest first) that is submitted.
+fn from_newest_submitted<T>(versions: &mut Vec<T>, submitted: impl Fn(&T) -> bool) {
+    if let Some(newest) = versions.iter().rposition(submitted) {
+        versions.drain(..newest);
+    }
+}
+
+/// The version a command recorded on `list` now may see: `Some(None)` the current one,
+/// `Some(Some(i))` `earlier[i]` (oldest first: the newest that it may), `None` none yet.
+fn visible_version<T>(list: u64, current: &Recorded, earlier: &[T], recorded: impl Fn(&T) -> &Recorded) -> Option<Option<usize>> {
+    if current.visible_to(list) {
+        return Some(None);
+    }
+    earlier.iter().rposition(|e| recorded(e).visible_to(list)).map(Some)
+}
+
+/// Traces bound to an earlier version of their top level, the current one being on a list not
+/// submitted yet, and traces that found no version they may see ([`structure`]), for the report.
+static EARLIER_BOUND: AtomicU64 = AtomicU64::new(0);
+static UNSEEN: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::{Recorded, from_newest_submitted, visible_version};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn recorded(list: u64, submitted: bool) -> Recorded {
+        Recorded { list, submitted: Arc::new(AtomicBool::new(submitted)) }
+    }
+
+    fn see(list: u64, current: &Recorded, earlier: &[Recorded]) -> Option<Option<usize>> {
+        visible_version(list, current, earlier, |r| r)
+    }
+
+    #[test]
+    fn a_trace_ignores_a_first_build_of_another_list_until_its_submission() {
+        let first = recorded(10, false);
+        assert_eq!(see(20, &first, &[]), None);
+        assert_eq!(see(10, &first, &[]), Some(None));
+        first.submitted.store(true, Ordering::Release);
+        assert_eq!(see(20, &first, &[]), Some(None));
+    }
+
+    #[test]
+    fn a_trace_binds_its_own_or_the_newest_submitted_version() {
+        let mut earlier = vec![recorded(10, true)];
+        let own = recorded(20, false);
+        assert_eq!(see(20, &own, &earlier), Some(None));
+        assert_eq!(see(40, &own, &earlier), Some(Some(0)));
+        earlier.push(own.clone());
+        from_newest_submitted(&mut earlier, Recorded::submitted);
+        assert_eq!(earlier.len(), 2);
+        let foreign = recorded(30, false);
+        assert_eq!(see(30, &foreign, &earlier), Some(None));
+        assert_eq!(see(20, &foreign, &earlier), Some(Some(1)));
+        assert_eq!(see(40, &foreign, &earlier), Some(Some(0)));
+        own.submitted.store(true, Ordering::Release);
+        assert_eq!(see(40, &foreign, &earlier), Some(Some(1)));
+        from_newest_submitted(&mut earlier, Recorded::submitted);
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].list, 20);
+    }
+
+    #[test]
+    fn a_list_never_submitted_is_never_seen_by_another() {
+        let dropped = recorded(10, false);
+        let earlier = vec![recorded(5, true)];
+        for list in [11, 12, 13] {
+            assert_eq!(see(list, &dropped, &earlier), Some(Some(0)));
+        }
+        let mut none_submitted = vec![recorded(1, false), recorded(2, false)];
+        from_newest_submitted(&mut none_submitted, Recorded::submitted);
+        assert_eq!(none_submitted.len(), 2);
+        assert_eq!(see(3, &dropped, &none_submitted), None);
+    }
 }
 
 impl Structure {
@@ -1219,9 +1371,15 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     }
 }
 
-/// Takes the structure mapped at `at` out.
+/// Takes the structure mapped at `at` out. A top level taken out is said with the line that did
+/// it, the first times: dispatches over it are dropped from here to its next build.
+#[track_caller]
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
+    if old.as_ref().is_some_and(|s| s.top) && TOPS_GONE.fetch_add(1, Ordering::Relaxed) < 12 {
+        let line = std::panic::Location::caller().line();
+        tracing::info!("host ray tracing: the top level at {at:#x} is gone until it is built again (rt.rs line {line})");
+    }
     if old.as_ref().is_some_and(|s| !s.top) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
@@ -1478,9 +1636,13 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return None;
     };
     let pool = ready.copies.gpu;
-    if let Some(title) = title
-        && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
-    {
+    let map = map_read();
+    let mapped = title.and_then(|title| map.as_ref()?.get(&title)).filter(|s| s.top);
+    // The version of it this list may see: its own, or one submitted.
+    let version = mapped.and_then(|s| visible_version(list.id(), &s.recorded, &s.earlier, |e| &e.recorded));
+    // What the current version holds stays held either way: an in-place rebuild shares its
+    // address, and its list, submitted after this one was recorded, may still run first.
+    let keep_current = |s: &Structure| {
         list.keep(&s.resource);
         keep_span(list, &s.span);
         if let Some(holds) = &s.holds {
@@ -1489,6 +1651,32 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         if let Some(r) = &s.ranges {
             list.hold(Box::new(r.clone()));
         }
+    };
+    if let (Some(s), Some(Some(i))) = (mapped, version) {
+        keep_current(s);
+        let e = &s.earlier[i];
+        list.keep(&e.resource);
+        keep_span(list, &e.span);
+        if let Some(holds) = &e.holds {
+            keep_holds(list, holds);
+        }
+        if let Some(r) = &e.ranges {
+            list.hold(Box::new(r.clone()));
+        }
+        let array = match &e.range {
+            Some(r) => {
+                list.hold(Box::new(r.clone()));
+                pool + r.at
+            }
+            None => pool,
+        };
+        EARLIER_BOUND.fetch_add(1, Ordering::Relaxed);
+        count(hash, P_BOUND_HOST);
+        OVER_BUILT.fetch_add(1, Ordering::Relaxed);
+        return Some((e.gpu, array));
+    }
+    if let (Some(s), Some(None)) = (mapped, version) {
+        keep_current(s);
         let array = match &s.range {
             Some(r) => {
                 list.hold(Box::new(r.clone()));
@@ -1497,7 +1685,14 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             None => pool,
         };
         count(hash, P_BOUND_HOST);
+        OVER_BUILT.fetch_add(1, Ordering::Relaxed);
         return Some((s.gpu, array));
+    }
+    // Every version mapped is on lists not submitted yet: as one not built yet.
+    let unseen = mapped.is_some();
+    drop(map);
+    if unseen {
+        UNSEEN.fetch_add(1, Ordering::Relaxed);
     }
     // A top level in the title's structure memory whose first build has not been recorded yet:
     // on AMD the dispatch is dropped until it has been, not bound to the empty one. With a cold
@@ -2624,10 +2819,13 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
+        let earlier = if top { earlier_of(m.get(&dest)) } else { Vec::new() };
         put(
             m,
             dest,
             Structure {
+                recorded: Recorded::on(l),
+                earlier,
                 resource,
                 gpu,
                 size,
@@ -3665,10 +3863,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            let earlier = if job.top { earlier_of(m.get(&job.dest)) } else { Vec::new() };
             put(
                 m,
                 job.dest,
                 Structure {
+                    recorded: Recorded::on(l),
+                    earlier,
                     resource,
                     gpu,
                     size,
@@ -5569,8 +5770,41 @@ fn drop_unbuilt_for(amd: bool, asked: Option<&str>) -> bool {
     }
 }
 
+/// Dispatches dropped by [`drop_unbuilt`]'s rule since [`unbuilt_report`] last looked.
+static NOT_BUILT: AtomicU64 = AtomicU64::new(0);
+/// Views bound to a top level that is built, since the same.
+static OVER_BUILT: AtomicU64 = AtomicU64::new(0);
+/// Top levels taken out ([`gone`]), since the start.
+static TOPS_GONE: AtomicU64 = AtomicU64::new(0);
+
+/// Beside the frame line, for the time since the last one: whether dispatches are still
+/// dropped for a structure not built. Said while some are, and once when none is any more.
+pub(crate) fn unbuilt_report() {
+    static DROPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let n = NOT_BUILT.swap(0, Ordering::Relaxed);
+    let ran = OVER_BUILT.swap(0, Ordering::Relaxed);
+    let out = TOPS_GONE.load(Ordering::Relaxed);
+    // The visibility rule's counts, said at most once a minute (the frame line is every 5 s).
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+    if LOOKS.fetch_add(1, Ordering::Relaxed) % 12 == 0 {
+        let (earlier, unseen) = (EARLIER_BOUND.swap(0, Ordering::Relaxed), UNSEEN.swap(0, Ordering::Relaxed));
+        if earlier + unseen != 0 {
+            tracing::info!(
+                "host ray tracing: traces bound to a top level's earlier version (its newest on a list not submitted yet) {earlier}, traces that found no version submitted or of their own list {unseen}, in the last minute"
+            );
+        }
+    }
+    if n > 0 {
+        DROPPING.store(true, Ordering::Relaxed);
+        tracing::info!("host ray tracing: {n} dispatches dropped since the last frame line, over structures not built; {ran} structure views bound, {out} top levels taken out so far");
+    } else if DROPPING.swap(false, Ordering::Relaxed) {
+        tracing::info!("host ray tracing: no dispatch is dropped any more, the structures are built; {ran} structure views bound, {out} top levels taken out so far");
+    }
+}
+
 /// A dispatch of the program `hash` dropped by [`drop_unbuilt`]'s rule: said once per program.
 fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
+    NOT_BUILT.fetch_add(1, Ordering::Relaxed);
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {

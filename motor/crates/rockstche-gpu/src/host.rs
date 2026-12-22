@@ -2051,6 +2051,14 @@ fn create() -> windows::core::Result<Host> {
         rockstche_shader::emit::set_host_nvidia(ids.is_some_and(|(vendor, _)| vendor == 0x10DE));
         // AMD outside Wine: empty join edges are left out of the translations (`rockstche_shader::emit::join_edges`).
         rockstche_shader::emit::set_join_edges_default(is_amd && !on_wine());
+        tracing::info!(
+            join_edges = rockstche_shader::emit::join_edges(),
+            loop_exit = rockstche_shader::emit::loop_exit(),
+            loop_tails = rockstche_shader::emit::loop_tails(),
+            uniform_first_lane = rockstche_shader::emit::uniform_first_lane(),
+            loop_fold = ?rockstche_shader::emit::loop_fold(),
+            "host device: shader loop shaping"
+        );
         // Under Wine (Proton, vkd3d-proton on RADV) an AMD card's lists of `ROCKSTCHE_NO_LIVE_QUADS`
         // (the default one and the learned one) work around Windows' driver compiler, which is
         // not there; their form shows coloured spots on lights and glass (issue 632; upstream
@@ -4582,6 +4590,9 @@ struct Shared {
     /// Both name a copy of memory the GPU owns or a buffer object (reads
     /// and writes not told apart).
     held: bool,
+    /// Of `order`, what the pair shares (`FOUND_` places of
+    /// `crate::cardzones`, as bits): counted with the card's times on.
+    found: u16,
 }
 
 /// Whether submission `a` must go behind flight `b` of the other host
@@ -4615,8 +4626,10 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
         if u.write || v.write {
             s.order = true;
             s.textures = true;
+            s.found |= 1 << crate::cardzones::FOUND_TEXTURE;
         } else if u.bracket || v.bracket {
             s.order = true;
+            s.found |= 1 << crate::cardzones::FOUND_BRACKET;
         }
     }
     for (x, y) in [(a, b), (b, a)] {
@@ -4624,17 +4637,21 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
             if y.reads.get(k).is_some_and(|r| ranges_meet(r, w)) || y.writes.get(k).is_some_and(|r| ranges_meet(r, w)) {
                 s.order = true;
                 s.ranges = true;
+                s.found |= 1 << crate::cardzones::FOUND_RANGE;
             }
             if y.steps.get(k).is_some_and(|r| ranges_meet(r, w)) || y.card.contains(k) || y.fills.contains(k) {
                 s.order = true;
+                s.found |= 1 << crate::cardzones::FOUND_CARD;
             }
         }
         if x.fills.iter().any(|k| y.card.contains(k)) {
             s.order = true;
+            s.found |= 1 << crate::cardzones::FOUND_CARD;
         }
     }
     if !a.card.is_empty() && !b.card.is_empty() {
         s.order = true;
+        s.found |= 1 << crate::cardzones::FOUND_COMPARED;
     }
     s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
     s
@@ -4702,6 +4719,11 @@ fn across(
         let s = meet(t, other);
         if s.order {
             shared = fence;
+            if fence > waited {
+                for what in crate::cardzones::FOUND_TEXTURE..=crate::cardzones::FOUND_COMPARED {
+                    crate::cardzones::asked_for(queue, what, u64::from(s.found >> what & 1));
+                }
+            }
         }
         for (n, on) in pairs.iter_mut().zip([s.textures, s.ranges, s.held]) {
             *n += u64::from(on);
@@ -4711,6 +4733,7 @@ fn across(
             if n > 0 {
                 latest = fence;
                 found[1] += n;
+                crate::cardzones::asked_for(queue, crate::cardzones::FOUND_BRACKETED, u64::from(n));
             }
         }
     }
@@ -4722,6 +4745,7 @@ fn across(
         if n > 0 {
             latest = fence;
             found[0] = n;
+            crate::cardzones::asked_for(queue, crate::cardzones::FOUND_UNTOLD, u64::from(n));
         }
     }
     (shared, (latest > 0).then_some((latest, found)))
@@ -8044,6 +8068,11 @@ impl Host {
             let why = if touches { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
             if self.order(crate::queues::GRAPHICS, *latest, why) && !touches {
                 crate::queues::untold_send(crate::queues::SEND_COPIES);
+                crate::cardzones::asked_for(
+                    crate::queues::GRAPHICS,
+                    crate::cardzones::FOUND_SENDS + crate::queues::SEND_COPIES,
+                    1,
+                );
             }
         }
         // A copy between host copies may write or read a buffer the copy
@@ -9084,7 +9113,7 @@ impl Host {
         }
         waited[queue] = value;
         crate::queues::waited(queue, why);
-        crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
+        crate::cardzones::behind_other(queue, why);
         // For the card's clock: the queue stands at this wait once what
         // was sent to it so far has run, until the other reaches `value`.
         if let Some(clock) = self.card_clock() {
@@ -9225,6 +9254,7 @@ impl Host {
             let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
             if self.order(crate::queues::GRAPHICS, latest, why) && !named {
                 crate::queues::untold_send(kind);
+                crate::cardzones::asked_for(crate::queues::GRAPHICS, crate::cardzones::FOUND_SENDS + kind, 1);
             }
         }
     }
@@ -13712,6 +13742,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::rt::unbuilt_report();
             crate::shadow::memory_line();
             crate::threadcpu::report(fps);
             crate::balance::frame_line(fps, draws);

@@ -1176,6 +1176,9 @@ impl Shader {
         if super::join_edges() {
             self.m.skip_empty_edges();
         }
+        if super::loop_tails() {
+            self.m.duplicate_loop_tails();
+        }
         self.m.single_latches();
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());

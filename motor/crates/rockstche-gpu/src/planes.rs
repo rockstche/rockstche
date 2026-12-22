@@ -63,6 +63,15 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float3 tap(float2 uv, float2 d) { return plane.SampleLevel(stretch, uv + d, 0).rgb; }
+float vbright(float3 v) { return dot(v, float3(0.2126, 0.7152, 0.0722)); }
+// The brightness of 3 x 3 pixels around `at` (pixels from this one), their mean by four linear taps:
+// the one to one and a half pixel dots the title draws its soft parts with (and the upscaler
+// leaves some of) are not in it.
+float box3(float2 uv, float2 px, float2 at) {
+    const float q = 2.0 / 3.0;
+    return 0.25 * (vbright(tap(uv, px * (at + float2(-q, -q)))) + vbright(tap(uv, px * (at + float2(q, -q))))
+        + vbright(tap(uv, px * (at + float2(-q, q)))) + vbright(tap(uv, px * (at + float2(q, q)))));
+}
 float hash(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
 // The filters over the finished SDR picture: sharpening by local contrast
 // (after AMD FidelityFX CAS, MIT), smoothing of flat gradients (colour
@@ -83,6 +92,11 @@ float3 filtered(Corner c, float3 e0) {
         mx += max(mx, max(max(a, cc), max(g, i)));
         float3 amp = sqrt(saturate(min(mn, 2.0 - mx) / max(mx, 1e-5)));
         float3 wgt = amp * (-1.0 / lerp(8.0, 5.0, saturate(clarity)));
+        // Local contrast alone takes the dots on skin, cloth and the soft edge of a shadow for
+        // detail (there the weight is the greatest): flat parts are left, by the boxes around.
+        float n0 = box3(c.uv, px, float2(-1.5, 0)), n1 = box3(c.uv, px, float2(1.5, 0));
+        float n2 = box3(c.uv, px, float2(0, -1.5)), n3 = box3(c.uv, px, float2(0, 1.5));
+        wgt *= smoothstep(0.015, 0.07, max(max(n0, n1), max(n2, n3)) - min(min(n0, n1), min(n2, n3)));
         e = saturate((b * wgt + d * wgt + f * wgt + hh * wgt + e) / (1.0 + 4.0 * wgt));
     }
     if (deband > 0.0) {
@@ -131,7 +145,6 @@ float3 filtered(Corner c, float3 e0) {
 // portraits' cube), (3, 4] "Somente detalhes" (the learned sharpening
 // alone, no curve, colour or edge limits). The cube is looked up by the
 // colour as it came, trilinear, and its residual added at the strength.
-float vbright(float3 v) { return dot(v, float3(0.2126, 0.7152, 0.0722)); }
 float3 visual_cube_at(uint which, uint3 p) {
     uint i = p.r + p.g * 16u + p.b * 256u;
     uint4 e = which == 1u ? visual_cube_photo[i >> 2] : visual_cube_portrait[i >> 2];
@@ -150,7 +163,9 @@ float3 visual_cube(uint which, float3 original) {
     float3 bytes = lerp(lerp(c00, c10, f.g), lerp(c01, c11, f.g), f.b);
     return (bytes - 128.0) / 1024.0;
 }
-float3 visual_lab(Corner c, float3 color, float v) {
+// `raw` is the plane's own colour here, as its neighbours are read: against `color`, which the
+// filters before changed, their contrast and colour would count as detail.
+float3 visual_lab(Corner c, float3 color, float3 raw, float v) {
     uint profile = min(uint(ceil(v)) - 1u, 3u);
     float k = v - float(profile);
     bool photo = profile == 1u || profile == 2u;
@@ -166,9 +181,15 @@ float3 visual_lab(Corner c, float3 color, float v) {
     float y = vbright(color);
     float left = vbright(tap(c.uv, float2(-px.x, 0))), right = vbright(tap(c.uv, float2(px.x, 0)));
     float above = vbright(tap(c.uv, float2(0, -px.y))), below = vbright(tap(c.uv, float2(0, px.y)));
-    float detail = 0.6133958 * detail_mul * k * (y - (left + right + above + below) * 0.25);
-    float localHigh = max(y, max(max(left, right), max(above, below)));
-    float localLow = min(y, min(min(left, right), min(above, below)));
+    // A 3 x 3 box against four taps further out, not the pixel against its four neighbours: that
+    // answers the most to dots of one pixel, which are no detail.
+    const float t = 5.0 / 3.0;
+    float around = 0.25 * (vbright(tap(c.uv, px * float2(-t, -t))) + vbright(tap(c.uv, px * float2(t, -t)))
+        + vbright(tap(c.uv, px * float2(-t, t))) + vbright(tap(c.uv, px * float2(t, t))));
+    float detail = 0.6133958 * detail_mul * k * 0.4 * (box3(c.uv, px, float2(0, 0)) - around);
+    float own = vbright(raw);
+    float localHigh = max(own, max(max(left, right), max(above, below)));
+    float localLow = min(own, min(min(left, right), min(above, below)));
     float localRange = localHigh - localLow;
     detail *= detail_only ? 1.0 : smoothstep(0.0, 0.0187741, localRange) * lerp(1.0, 0.45, smoothstep(0.1086870, 0.3762416, localRange));
     float delta = detail;
@@ -205,11 +226,12 @@ float4 texel(Corner c) : SV_Target {
         col.rgb = linear_to_pq(lin2020 * paper_white_nits);
         return col;
     }
+    float3 raw = col.rgb;
     if ((flags & 1u) == 0u && (clarity > 0.0 || deband > 0.0 || vibrance != 0.0 || contrast != 0.0)) {
         col.rgb = filtered(c, col.rgb);
     }
     if ((flags & 1u) == 0u && visual > 0.0) {
-        col.rgb = visual_lab(c, col.rgb, visual);
+        col.rgb = visual_lab(c, col.rgb, raw, visual);
     }
     if (exposure_mul != 1.0) {
         if ((flags & 1u) != 0u) {

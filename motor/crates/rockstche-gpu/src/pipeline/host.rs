@@ -35,6 +35,38 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
+    /// The title's depth bias, as its rasterizer has it ([`GraphicsState::scale_bias`]).
+    title_bias: i32,
+    /// The depth format is the console's 16-bit depth with stencil, hosted as 24-bit depth.
+    d16: bool,
+}
+
+// The 16-bit depth bias scaling below is adapted from another port of the same code, GPL-3.
+
+/// The title's 16-bit depth with stencil (hosted as D24_UNORM_S8_UINT, `crate::resource::pc_format`).
+const D16_S8: u32 = 118;
+
+/// A title bias step is 256 host steps when 16-bit depth is hosted as 24-bit depth: unscaled,
+/// the shadows of local lights (headlights) drawn into such a map come out with ripples.
+fn d16_bias(bias: i32) -> i32 {
+    bias.saturating_mul(256)
+}
+
+/// `ROCKSTCHE_D16_BIAS=0` keeps the title's bias unscaled.
+fn d16_bias_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("ROCKSTCHE_D16_BIAS").ok().as_deref().map(str::trim), Some("0" | "off")))
+}
+
+#[cfg(test)]
+mod d16_bias_tests {
+    #[test]
+    fn a_title_step_is_256_host_steps() {
+        assert_eq!(super::d16_bias(0), 0);
+        assert_eq!(super::d16_bias(2), 512);
+        assert_eq!(super::d16_bias(-4), -1024);
+        assert_eq!(super::d16_bias(i32::MAX), i32::MAX);
+    }
 }
 
 impl Default for GraphicsState {
@@ -89,6 +121,8 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
+            title_bias: 0,
+            d16: false,
         }
     }
 }
@@ -153,6 +187,12 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// The host's depth bias: the title's, scaled for 16-bit depth hosted as 24-bit. Either the
+    /// rasterizer or the depth format may come first in the stream.
+    fn scale_bias(&mut self) {
+        self.rasterizer.DepthBias = if self.d16 && d16_bias_on() { d16_bias(self.title_bias) } else { self.title_bias };
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -165,7 +205,11 @@ impl GraphicsState {
             match kind {
                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    self.title_bias = self.rasterizer.DepthBias;
+                    self.scale_bias();
+                }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
@@ -228,6 +272,8 @@ impl GraphicsState {
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.d16 = f == D16_S8;
+                    self.scale_bias();
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,

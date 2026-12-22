@@ -1,7 +1,7 @@
 // What the launcher recommends for a PC: the choices that bring it near 30 real
 // frames a second. Only rules, no Windows calls: tested alone, with cards made up.
 // The bounds come from logs (no frame generation): RX 7800 XT 35 FPS at 1440p with
-// the scene at 1080p, 44 at 1080p with the scene at 720p; RX 9060 XT 26 to 38 at the
+// the scene at 960 lines, 44 at 1080p with the scene at 720p; RX 9060 XT 26 to 38 at the
 // latter; RTX 3060 11 to 22.
 // The cards' tiers are adapted from another port of the same code, GPL-3.
 #pragma once
@@ -102,22 +102,21 @@ inline std::vector<Pick> For(const Pc& pc, const std::string& frames)
     const bool wide = pc.height > 0 && pc.width * 10 > pc.height * 21; // past 21:10, an ultrawide
     const bool large = pc.height > 1200;
 
-    // The output and the scene. What the launcher's list does not have goes by F10's own lines.
-    std::string list, scale;
-    if (wide && tier >= Tier::Mid) list = "uw1440qualidade";
+    // The picture's size and the part of it that is drawn.
+    std::string size = "1920x1080", part;
+    if (wide && tier >= Tier::Mid) size = "3440x1440", part = "qualidade";
     else if (tier == Tier::High) {
         // 4K takes memory too: 16 GB fills at 1440p already.
-        if (pc.height >= 2000 && pc.cardMB >= 19 * 1024) list = "4kdesempenho";
-        else list = large ? "qualidade" : tight ? "720p1080" : "1080nativo";
-    } else if (tier == Tier::Mid) list = large ? "desempenho" : "720p1080";
-    else {
-        list = "720p1080";
-        scale = tier == Tier::Entry ? "0.58" : "0.5";
-    }
-    std::vector<Pick> out{{"RTCHE_FSR", list}};
-    out.push_back({"RTCHE_JOGO_ROCKSTCHE_RESOLUTION", scale.empty() ? "" : "1920x1080"});
-    out.push_back({"RTCHE_JOGO_ROCKSTCHE_UPSCALER", ""}); // the list's own
-    out.push_back({"RTCHE_JOGO_ROCKSTCHE_UPSCALER_SCALE", scale});
+        if (pc.height >= 2000 && pc.cardMB >= 19 * 1024) size = "3840x2160", part = "desempenho";
+        else size = large ? "2560x1440" : "1920x1080", part = "qualidade";
+    } else if (tier == Tier::Mid) {
+        if (large) size = "2560x1440", part = "desempenho";
+        else part = "qualidade";
+    } else part = tier == Tier::Entry ? "equilibrio" : "desempenho";
+    std::vector<Pick> out{{"RTCHE_RESOLUCAO", size}, {"RTCHE_QUALIDADE", part}};
+    out.push_back({"RTCHE_JOGO_ROCKSTCHE_RESOLUTION", ""}); // F10's lines: the lists' own
+    out.push_back({"RTCHE_JOGO_ROCKSTCHE_UPSCALER", ""});
+    out.push_back({"RTCHE_JOGO_ROCKSTCHE_UPSCALER_SCALE", ""});
     out.push_back({"RTCHE_JOGO_ROCKSTCHE_FSR_VERSION", ""});
     // DLSS by default on an RTX. FSR 4 where it is light (RX 9000) or there is room for
     // it; FSR 3.1 was 4 FPS faster on an RX 7800 XT.

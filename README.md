@@ -2,7 +2,7 @@
 
 # ROCKSTCHE · AMD Radeon
 
-**Versão atual: 1.33.2** (19/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
+**Versão atual: 1.34.0** (22/12/2026) · [baixar o zip](../../releases/latest) · [o que mudou](#versões)
 
 O ROCKSTCHE é um motor e um launcher para rodar no PC (Windows) **a sua própria cópia** de um jogo de Xbox Series X|S. O foco do projeto é deixar o jogo estável, com menos travadas e usando menos memória.
 
@@ -19,7 +19,7 @@ O motor é derivado do projeto **VIctory** (camada de compatibilidade de Xbox Se
 | **Placa de vídeo** | A release é voltada para AMD Radeon (RDNA2, RDNA3 e RDNA4). O segundo motor para NVIDIA RTX está **em teste** e acompanha o pacote. Intel não é suportada. |
 | **Memória RAM** | **Cerca de 12 GB em uso durante o jogo** (antes eram ~25 GB). 16 GB de RAM já bastam. |
 | **Memória de vídeo** | 16 GB recomendados. Em placas com menos de 10 GB (RX 7600, por exemplo), o motor economiza memória sozinho e usa metade dela para as texturas; nelas, prefira 1080p. Num teste de 10 minutos em 4K, só ~1 GB da placa foi para a RAM do PC. |
-| **Resolução** | Nativo AA (1440p), Qualidade (1080p → 1440p), Equilíbrio, Desempenho, 1080p nativo, FSR (720p → 1080p), Qualidade 4K (1440p → 4K) e Desempenho 4K (1080p → 4K), com e sem geração de quadros. |
+| **Resolução** | 1920 × 1080, 2560 × 1440, 3440 × 1440 (ultrawide) e 3840 × 2160 (4K). A qualidade do upscaler é escolhida à parte: Nativo, Qualidade, Equilíbrio ou Desempenho, com e sem geração de quadros. |
 | **Desempenho de referência** | Ryzen 7 9800X3D + RX 7800 XT 16 GB + 32 GB DDR5, Qualidade 4K: cerca de 21-22 FPS estáveis, pior momento 17 FPS, poucas travadas. |
 | **Estado** | Experimental. Jogável. |
 
@@ -150,8 +150,9 @@ Cada opção começa em **Padrão**, que deixa a escolha do motor (ou a que voc�
 | | **Janela** | Tela cheia sem borda · Janela |
 | | **Limite de FPS na tela** | 30 · 40 · 50 · 60 (padrão) · 120 FPS · Ilimitado |
 | | **Painel F3 ao abrir** | Ligado · Desligado |
-| **Renderização** | **Renderização** | Nativo AA (1440p) · Qualidade (1080p → 1440p) · Equilíbrio (960p → 1440p) · Desempenho (720p → 1440p) · 1080p nativo (sem upscale) · FSR (720p → 1080p) · Qualidade 4K (1440p → 4K) · Desempenho 4K (1080p → 4K) |
+| **Renderização** | **Resolução** | 1920 × 1080 · 2560 × 1440 · 3440 × 1440 (ultrawide) · 3840 × 2160 (4K) |
 | | **Upscaler** | FSR (padrão nas AMD) · FSR 3.1 (mais FPS, imagem menos limpa) · DLSS (NVIDIA RTX, em teste) |
+| | **Qualidade do upscaler** | Nativo (100%) · Qualidade (67%) · Equilíbrio (58%) · Desempenho (50%) · Do próprio jogo (67%, sem FSR nem DLSS) |
 | | **Geração de quadros** | FSR 3 FG (2×) · FSR 4 FG (só RX 9000) · XeSS FG (2× a 4×) · DLSS FG (RTX 40/50, em teste) · Desligada |
 | | **Placa e processador em paralelo** | Padrão (automático) · Ligado (teste) · Desligado |
 | **Controles** | **Sensibilidade do mouse** | 1.0 · 1.5 · 2.0 · 2.5 · 3.0 · 4.0 |
@@ -263,6 +264,7 @@ cargo build --release --locked -p rockstche
 O número da versão muda a cada atualização publicada: o do meio sobe quando há uma melhoria (1.1.0, 1.2.0...) e o último sobe numa correção pequena (1.1.1...). A versão também aparece na primeira linha do `LEIA-ME.txt` e no nome do zip.
 
 <!-- versoes -->
+- **1.34.0** (22/12/2026): Shaders: nas placas AMD, os trechos que se repetem chegam mais organizados ao driver. Num teste curto numa RX 7800 XT deu cerca de 2% a mais de FPS em cenas parecidas, ainda a confirmar em partidas longas. Em todas as placas, um grupo de cálculos não fica mais preso esperando dentro de uma repetição, o que podia travar a placa. RX 9000: novo cuidado com a memória das texturas quando a placa enche (ainda sem teste nessas placas; mande o log). Sombras com profundidade de 16 bits e ray tracing mais corretos. Filtros do F10 corrigidos para não realçar pontinhos na pele, na roupa e no chão. Launcher: a resolução e a qualidade do upscaler agora são duas listas separadas. IMPORTANTE: o jogo prepara os shaders de novo na primeira vez (cerca de 7 minutos no nosso teste), espere terminar.
 - **1.33.2** (19/12/2026): O botão "Configurar para este PC" agora aparece também na tela inicial do launcher, logo abaixo do logo. Ele olha a placa, a memória, o processador e a tela, sugere as opções e só muda se você confirmar. O motor é o mesmo da 1.33.1 e ninguém precisa preparar os shaders de novo.
 - **1.33.1** (19/12/2026): Corrige o erro 0x00000065 ao abrir o jogo, em que ele fechava na primeira tentativa e só abria na segunda. O motor escrevia avisos num console que já tinha sido fechado. Ninguém precisa preparar os shaders de novo.
 - **1.33.0** (19/12/2026): Menos travadas na cidade: na mesma máquina, duas partidas de 29 minutos foram de 20 travadas para 7. Novo: o motor mede se quem está no limite é a placa ou o processador e, se a placa estiver no limite e sobrar processador, liga sozinho na próxima abertura um modo em que os dois trabalham em paralelo (cerca de 2% mais FPS numa RX 7800 XT; nas outras placas ainda em teste, e se uma partida cair ele volta ao normal sozinho; para ligar já na primeira partida ou desligar: Configurações → Renderização). Limite de FPS com 120 e Ilimitado, no launcher e no F10 (o jogo parava em 60; para passar disso, o monitor precisa ter mais de 60 Hz ou a sincronização vertical ficar desligada; conferido só no menu). Perfis Xbox Series S, Xbox Series X e PlayStation 5 Pro (Series S e PS5 Pro em teste). Botão "Configurar para este PC", que sugere as opções para a sua placa. Pequenos ganhos de processador nas texturas. Ninguém precisa preparar os shaders de novo.

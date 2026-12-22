@@ -1578,10 +1578,19 @@ struct Stored {
     /// The description it is of: a name found with another is not taken.
     key: [u32; 14],
     /// The handles that show it and the open changes that took it; none:
-    /// kept, at `since` in [`Store::kept`], of `bytes`.
+    /// kept, at `(tier, since)` in [`Store::kept`], of `bytes`.
     users: u32,
     since: u64,
     bytes: u64,
+    /// Its tier in [`Store::kept`] ([`kept_tier`]): `TIER_FINE` with both
+    /// `ROCKSTCHE_SMART_TRIM` and `ROCKSTCHE_VIEW_RESIDENCY` off.
+    tier: u8,
+    /// The frame it is dropped at, unseen, in [`Store::evict_at`]
+    /// (`ROCKSTCHE_VIEW_RESIDENCY=1`, fine tier only).
+    deadline: Option<u64>,
+    /// Times it was brought back from the kept side (at most
+    /// [`MAX_REUSE_DOUBLINGS`]): each doubles its unseen grace.
+    reuses: u8,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1591,8 +1600,13 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
-    /// The kept side, least recently kept first: by when, the name.
-    kept: BTreeMap<u64, Name>,
+    /// The kept side in drop order: by tier ([`kept_tier`], lowest dropped
+    /// first; one tier with the switches off), then least recently kept
+    /// first.
+    kept: BTreeMap<(u8, u64), Name>,
+    /// Fine kept textures by `(deadline, since)` (`ROCKSTCHE_VIEW_RESIDENCY=1`;
+    /// empty with it off).
+    evict_at: BTreeMap<(u64, u64), Name>,
     tick: u64,
     kept_bytes: u64,
     /// Bytes dropped that the system may count still: submissions started
@@ -1624,8 +1638,12 @@ impl Store {
             return None;
         }
         if s.users == 0 {
-            self.kept.remove(&s.since);
+            self.kept.remove(&(s.tier, s.since));
+            if let Some(deadline) = s.deadline.take() {
+                self.evict_at.remove(&(deadline, s.since));
+            }
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            s.reuses = s.reuses.saturating_add(1).min(MAX_REUSE_DOUBLINGS);
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -1645,11 +1663,15 @@ impl Store {
                 add(NOT_INDEXED, 1);
                 return false;
             }
-            self.kept.remove(&s.since);
+            self.kept.remove(&(s.tier, s.since));
+            if let Some(deadline) = s.deadline {
+                self.evict_at.remove(&(deadline, s.since));
+            }
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        let stored = Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, tier: TIER_FINE, deadline: None, reuses: 0, hashes };
+        self.by_name.insert(name, stored);
         true
     }
 
@@ -1666,9 +1688,16 @@ impl Store {
             self.by_name.remove(&name);
             return;
         };
+        let view = view_residency();
+        let tier = kept_tier(bytes, name.first, view.enabled && is_probe_or_volume(s.hosted.desc()), smart_trim(), view);
+        let kept_frame = if view.enabled { crate::frame::current() } else { 0 };
+        let deadline = unseen_deadline(kept_frame, tier, s.reuses, view);
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
-        self.kept.insert(self.tick, name);
+        (s.since, s.bytes, s.tier, s.deadline) = (self.tick, bytes, tier, deadline);
+        self.kept.insert((tier, self.tick), name);
+        if let Some(deadline) = deadline {
+            self.evict_at.insert((deadline, self.tick), name);
+        }
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
         self.trim();
@@ -1696,6 +1725,9 @@ impl Store {
         };
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        if view_residency().enabled {
+            self.evict_unseen(frame);
+        }
         // `ROCKSTCHE_KEPT_MIPS_MB`: no more than that kept, whatever the heaps'
         // free space says (it counts every pool's holes, which a texture of
         // another size does not fit: #889).
@@ -1712,10 +1744,29 @@ impl Store {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+        let goal = smart_trim_goal(asked, heaps, smart_trim());
         let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        while free < goal {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
+        }
+    }
+
+    /// Drops the fine kept textures whose unseen deadline has passed
+    /// (`ROCKSTCHE_VIEW_RESIDENCY=1`), soonest first.
+    fn evict_unseen(&mut self, frame: u64) {
+        while let Some((&(deadline, since), &name)) = self.evict_at.first_key_value() {
+            if frame < deadline {
+                break;
+            }
+            self.evict_at.pop_first();
+            let Some(tier) = self.by_name.get(&name).map(|s| s.tier) else { continue };
+            if self.kept.remove(&(tier, since)).is_some()
+                && let Some(bytes) = self.drop_named(frame, name)
+            {
+                add(VIEW_EVICTED, 1);
+                add(VIEW_EVICTED_BYTES, bytes);
+            }
         }
     }
 
@@ -1723,7 +1774,16 @@ impl Store {
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
+        self.drop_named(frame, name)
+    }
+
+    /// `name`'s kept texture, out of [`Store::kept`] already, leaves the
+    /// store (counted): its bytes.
+    fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
+        if let Some(deadline) = s.deadline {
+            self.evict_at.remove(&(deadline, s.since));
+        }
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
@@ -1745,6 +1805,206 @@ fn kept_cap() -> Option<u64> {
         }
         cap
     })
+}
+
+// The kept store's tiers below are adapted from another port of the same code (GPL-3.0-or-later).
+
+/// Floor of the capped trim goal ([`smart_trim_goal`]).
+const SMART_TRIM_FLOOR: u64 = 256 << 20;
+
+/// The largest texture taken as small (interface and phone-screen
+/// textures): dropped last with `ROCKSTCHE_SMART_TRIM` or `ROCKSTCHE_VIEW_RESIDENCY`.
+const SMALL_KEPT_BYTES: u64 = 256 << 10;
+
+/// `ROCKSTCHE_SMART_TRIM=1`: under card-memory pressure [`Store::trim`] frees at
+/// most `max(heaps / 4, 256 MiB)` at a look (never more than asked), so one
+/// spike does not drop every kept texture, and textures of 256 KiB or less
+/// are dropped last. On by default on RX 9000 cards ([`prepare`]).
+fn smart_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_switch(std::env::var("ROCKSTCHE_SMART_TRIM").ok().as_deref());
+        if on {
+            tracing::info!(
+                "kept mip levels: trim goal capped at max(heaps/4, 256 MB), textures <= 256 KB dropped last (ROCKSTCHE_SMART_TRIM)"
+            );
+        }
+        on
+    })
+}
+
+fn parse_switch(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
+
+/// The free space [`Store::trim`] makes for `asked`: with `smart`, at most
+/// `max(heaps / 4, 256 MiB)`.
+fn smart_trim_goal(asked: u64, heaps: u64, smart: bool) -> u64 {
+    if smart { asked.min((heaps / 4).max(SMART_TRIM_FLOOR)) } else { asked }
+}
+
+/// The tiers of [`Store::kept`], the lowest dropped first:
+/// - `TIER_FINE`: fine single-slice 2D textures (every texture with both
+///   switches off);
+/// - `TIER_COARSE`: coarse levels kept past the unseen grace
+///   (`ROCKSTCHE_VIEW_KEEP_LEVELS`);
+/// - `TIER_PROBE`: volumes, cube maps and arrays, sampled off screen by
+///   reflections and probes;
+/// - `TIER_SMALL`: textures of [`SMALL_KEPT_BYTES`] or less.
+const TIER_FINE: u8 = 0;
+const TIER_COARSE: u8 = 1;
+const TIER_PROBE: u8 = 2;
+const TIER_SMALL: u8 = 3;
+
+/// The detail bands of the title's mip streamer (`first` 3..=0).
+const STREAM_BANDS: u32 = 4;
+/// Frames a fine kept texture may go unseen (about 1 s at 60 fps).
+const DEFAULT_VIEW_UNSEEN_FRAMES: u64 = 60;
+const MAX_VIEW_UNSEEN_FRAMES: u64 = 36_000;
+/// Coarse bands kept past the grace: `first >= 2`, 6.25% of a chain's
+/// bytes, while `first` 0 and 1 hold 93.75%.
+const DEFAULT_VIEW_KEEP_LEVELS: u32 = 2;
+/// Doublings of the grace for textures brought back again and again.
+const MAX_REUSE_DOUBLINGS: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewResidencyConfig {
+    enabled: bool,
+    unseen_frames: u64,
+    keep_levels: u32,
+}
+
+#[cfg(test)]
+impl ViewResidencyConfig {
+    const OFF: Self =
+        Self { enabled: false, unseen_frames: DEFAULT_VIEW_UNSEEN_FRAMES, keep_levels: DEFAULT_VIEW_KEEP_LEVELS };
+}
+
+/// `ROCKSTCHE_VIEW_RESIDENCY=1`: a fine kept texture unseen for
+/// `ROCKSTCHE_VIEW_UNSEEN_FRAMES` frames (default 60, 1..=36000) is dropped
+/// before the card asks, while coarse levels (`ROCKSTCHE_VIEW_KEEP_LEVELS`,
+/// default 2, 0..=4 bands), probe and volume textures and small textures
+/// stay for an instant turn back. A texture brought back from the kept side
+/// doubles its grace (up to 4x). On by default on RX 9000 cards ([`prepare`]).
+fn view_residency() -> ViewResidencyConfig {
+    static CFG: std::sync::OnceLock<ViewResidencyConfig> = std::sync::OnceLock::new();
+    *CFG.get_or_init(|| {
+        let cfg = parse_view_residency(
+            std::env::var("ROCKSTCHE_VIEW_RESIDENCY").ok().as_deref(),
+            std::env::var("ROCKSTCHE_VIEW_UNSEEN_FRAMES").ok().as_deref(),
+            std::env::var("ROCKSTCHE_VIEW_KEEP_LEVELS").ok().as_deref(),
+        );
+        if cfg.enabled {
+            tracing::info!(
+                unseen_frames = cfg.unseen_frames,
+                keep_levels = cfg.keep_levels,
+                "kept mip levels: unseen fine textures dropped early (ROCKSTCHE_VIEW_RESIDENCY)"
+            );
+        }
+        cfg
+    })
+}
+
+fn parse_view_residency(enabled: Option<&str>, unseen: Option<&str>, keep_levels: Option<&str>) -> ViewResidencyConfig {
+    ViewResidencyConfig {
+        enabled: parse_switch(enabled),
+        unseen_frames: unseen
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(DEFAULT_VIEW_UNSEEN_FRAMES, |n| n.clamp(1, MAX_VIEW_UNSEEN_FRAMES)),
+        keep_levels: keep_levels
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(DEFAULT_VIEW_KEEP_LEVELS, |n| n.min(STREAM_BANDS)),
+    }
+}
+
+/// A volume, cube map or array texture.
+fn is_probe_or_volume(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || d.DepthOrArraySize > 1
+}
+
+/// The tier of a kept texture of `bytes` whose first level is `first`.
+/// With both switches off, `TIER_FINE` for all: plain least recently kept.
+fn kept_tier(bytes: u64, first: u32, probe_or_volume: bool, smart: bool, view: ViewResidencyConfig) -> u8 {
+    if (smart || view.enabled) && bytes <= SMALL_KEPT_BYTES {
+        return TIER_SMALL;
+    }
+    if !view.enabled {
+        return TIER_FINE;
+    }
+    if probe_or_volume {
+        return TIER_PROBE;
+    }
+    if view.keep_levels > 0 && first >= STREAM_BANDS.saturating_sub(view.keep_levels) {
+        return TIER_COARSE;
+    }
+    TIER_FINE
+}
+
+/// The frame a texture kept at `kept_frame` is dropped unseen, none where
+/// age does not drop it (switch off, or not the fine tier).
+fn unseen_deadline(kept_frame: u64, tier: u8, reuses: u8, view: ViewResidencyConfig) -> Option<u64> {
+    if !view.enabled || tier != TIER_FINE {
+        return None;
+    }
+    let grace = view.unseen_frames.saturating_mul(1u64 << reuses.min(MAX_REUSE_DOUBLINGS));
+    Some(kept_frame.saturating_add(grace))
+}
+
+/// On an RX 9000 card (RDNA 4) the kept store's tiers are on unless the
+/// player set their switches: [`smart_trim`] and [`view_residency`]. Call at
+/// the run's start, before the title's threads.
+pub fn prepare() {
+    let Some((vendor, device)) = crate::host::card_to_come() else { return };
+    if vendor != 0x1002 || crate::amdgen::generation(device) != Some(crate::amdgen::AmdGen::Rdna4) {
+        return;
+    }
+    for name in ["ROCKSTCHE_SMART_TRIM", "ROCKSTCHE_VIEW_RESIDENCY"] {
+        if std::env::var_os(name).is_none() {
+            // SAFETY: at the run's start, before the title's threads.
+            unsafe { std::env::set_var(name, "1") };
+        }
+    }
+    tracing::info!("kept mip levels: the RX 9000 memory tiers are on (ROCKSTCHE_SMART_TRIM, ROCKSTCHE_VIEW_RESIDENCY; =0 turns each off)");
+}
+
+#[cfg(test)]
+mod kept_tier_tests {
+    use super::*;
+
+    #[test]
+    fn with_both_switches_off_every_texture_is_one_tier_and_never_ages() {
+        let off = ViewResidencyConfig::OFF;
+        for bytes in [1, SMALL_KEPT_BYTES, 4 << 20] {
+            assert_eq!(kept_tier(bytes, 3, true, false, off), TIER_FINE);
+            assert_eq!(unseen_deadline(100, TIER_FINE, 2, off), None);
+        }
+        assert_eq!(smart_trim_goal(1 << 30, 64 << 20, false), 1 << 30);
+    }
+
+    #[test]
+    fn smart_trim_caps_the_goal_and_keeps_small_textures_last() {
+        let off = ViewResidencyConfig::OFF;
+        assert_eq!(kept_tier(SMALL_KEPT_BYTES, 0, false, true, off), TIER_SMALL);
+        assert_eq!(kept_tier(SMALL_KEPT_BYTES + 1, 0, false, true, off), TIER_FINE);
+        assert_eq!(smart_trim_goal(4 << 30, 8 << 30, true), 2 << 30);
+        assert_eq!(smart_trim_goal(4 << 30, 64 << 20, true), SMART_TRIM_FLOOR);
+        assert_eq!(smart_trim_goal(64 << 20, 8 << 30, true), 64 << 20);
+    }
+
+    #[test]
+    fn view_residency_tiers_and_deadlines() {
+        let cfg = parse_view_residency(Some("1"), None, None);
+        assert_eq!(cfg, ViewResidencyConfig { enabled: true, unseen_frames: 60, keep_levels: 2 });
+        assert_eq!(kept_tier(4 << 20, 0, false, false, cfg), TIER_FINE);
+        assert_eq!(kept_tier(4 << 20, 2, false, false, cfg), TIER_COARSE);
+        assert_eq!(kept_tier(4 << 20, 0, true, false, cfg), TIER_PROBE);
+        assert_eq!(kept_tier(64 << 10, 0, true, false, cfg), TIER_SMALL);
+        assert_eq!(unseen_deadline(100, TIER_FINE, 0, cfg), Some(160));
+        assert_eq!(unseen_deadline(100, TIER_FINE, 1, cfg), Some(220));
+        assert_eq!(unseen_deadline(100, TIER_FINE, 9, cfg), Some(340));
+        assert_eq!(unseen_deadline(100, TIER_COARSE, 0, cfg), None);
+        assert!(!parse_view_residency(Some("0"), None, None).enabled);
+    }
 }
 
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
@@ -2615,7 +2875,10 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+/// Of [`DROPPED`]: fine kept textures dropped unseen (`ROCKSTCHE_VIEW_RESIDENCY`).
+const VIEW_EVICTED: usize = 44;
+const VIEW_EVICTED_BYTES: usize = 45;
+const COUNTS: usize = 46;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -2709,7 +2972,7 @@ pub(crate) fn line(frames: f64) {
             });
             tracing::debug!(
                 "kept mip textures per frame: changes answered from a shown texture {:.2}, from a kept one {:.2}, not \
-                 found {:.2}; reads not made {:.2}, {:.2} MB; textures kept {:.2}, dropped for the limit {:.2} ({:.2} \
+                 found {:.2}; reads not made {:.2}, {:.2} MB; textures kept {:.2}, dropped for the limit {:.2} ({:.2} MB; unseen {:.2}, {:.2} \
                  MB), kept ones replaced by a new texture of their name {:.2}, new textures of a name shown elsewhere \
                  (not indexed) {:.2}; the check: pieces compared {:.1}, different {:.2} (expected 0), with nothing to \
                  compare {:.1}; now {kept} kept textures, {:.1} MB, {} shown; the card: {card}",
@@ -2721,6 +2984,8 @@ pub(crate) fn line(frames: f64) {
                 c[KEPT_ENTERED],
                 c[DROPPED],
                 mb(DROPPED_BYTES),
+                c[VIEW_EVICTED],
+                mb(VIEW_EVICTED_BYTES),
                 c[SUPERSEDED],
                 c[NOT_INDEXED],
                 c[CHECK_COMPARED],

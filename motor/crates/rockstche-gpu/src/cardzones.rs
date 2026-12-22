@@ -445,8 +445,17 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
 /// A wait a host queue was told to make before it runs what is sent to it
 /// from then on ([`behind`]): for the copy queue's fence.
 pub(crate) const WAIT_COPY: u8 = 1;
-/// For the other host queue's fence.
-pub(crate) const WAIT_OTHER: u8 = 2;
+/// For the other host queue's fence, by what asked it (a `WHY_` place of
+/// `crate::queues`): the title's value waits,
+const WAIT_TITLE: u8 = 2;
+/// a texture or a range both queues touch,
+const WAIT_SHARED: u8 = 8;
+/// a send of the layer's,
+const WAIT_SEND: u8 = 16;
+/// what the layer could not tell,
+const WAIT_UNTOLD: u8 = 32;
+/// a title list's wait for earlier work.
+const WAIT_SETUP: u8 = 64;
 /// The compute queue's, for the relay's fetch of card copies.
 pub(crate) const WAIT_FETCH: u8 = 4;
 
@@ -462,16 +471,89 @@ pub(crate) fn behind(queue: usize, what: u8) {
     }
 }
 
+/// Host queue `queue` was told to wait for the other one, asked by `why` (a
+/// `WHY_` place of `crate::queues`): [`behind`], and counted.
+pub(crate) fn behind_other(queue: usize, why: usize) {
+    if times() {
+        let (bit, asked) = match why {
+            crate::queues::WHY_TITLE => (WAIT_TITLE, ASKED_TITLE),
+            crate::queues::WHY_SHARED => (WAIT_SHARED, ASKED_SHARED),
+            crate::queues::WHY_SEND => (WAIT_SEND, ASKED_SEND),
+            crate::queues::WHY_UNTOLD => (WAIT_UNTOLD, ASKED_UNTOLD),
+            _ => (WAIT_SETUP, ASKED_SETUP),
+        };
+        behind(queue, bit);
+        asked_for(queue, asked, 1);
+    }
+}
+
+/// The places of [`ASKED`]: the waits for the other queue by what asked
+/// them; then what was found for those: a flight that writes a texture the
+/// submission touches or the other way round, one of the two taking it to a
+/// copy layout, a range of a host copy, a copy the card writes or compares,
+/// both with copies the card compares; textures the layer could not tell
+/// about, of the submission and of the flights; and the layer's sends of
+/// which it could not, by kind (the `SEND_` places of `crate::queues`).
+const ASKED_TITLE: usize = 0;
+const ASKED_SHARED: usize = 1;
+const ASKED_SEND: usize = 2;
+const ASKED_UNTOLD: usize = 3;
+const ASKED_SETUP: usize = 4;
+pub(crate) const FOUND_TEXTURE: usize = 5;
+pub(crate) const FOUND_BRACKET: usize = 6;
+pub(crate) const FOUND_RANGE: usize = 7;
+pub(crate) const FOUND_CARD: usize = 8;
+pub(crate) const FOUND_COMPARED: usize = 9;
+pub(crate) const FOUND_UNTOLD: usize = 10;
+pub(crate) const FOUND_BRACKETED: usize = 11;
+pub(crate) const FOUND_SENDS: usize = 12;
+const ASKED_NAMES: [&str; 18] = [
+    "asked by the title's value waits",
+    "by what both touch",
+    "by a send of the layer's",
+    "by what the layer could not tell",
+    "by a title list's wait for earlier work",
+    "found: a texture one writes",
+    "a texture taken to a copy layout",
+    "a range one writes",
+    "a copy the card writes or compares",
+    "copies the card compares on both",
+    "textures not told, of the submission",
+    "textures not told, of the flights",
+    "sends not told: readback bytes",
+    "event textures",
+    "mip handles",
+    "uploads into texture objects",
+    "card copies",
+    "tile mappings taken out",
+];
+
+/// Per host queue, since the last report: the waits for the other queue by
+/// what asked them, and what was found ([`ASKED_NAMES`]).
+static ASKED: [[AtomicU64; 18]; 2] = [const { [const { AtomicU64::new(0) }; 18] }; 2];
+
+/// `n` more of [`ASKED`]'s `what` for host queue `queue`. With the sums on
+/// only.
+pub(crate) fn asked_for(queue: usize, what: usize, n: u64) {
+    if n > 0 && times() {
+        ASKED[queue][what].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
 /// What a submission stood behind, for the report: the waits `behind`
 /// (`WAIT_` bits) put on its queue ahead of it.
-fn behind_name(behind: u8) -> &'static str {
-    match behind {
-        0 => "no wait put on the queue",
-        WAIT_COPY => "behind a wait for the copy queue",
-        WAIT_OTHER => "behind a wait for the other queue",
-        WAIT_FETCH => "behind a wait for the relay's fetch",
-        _ => "behind waits of several kinds",
-    }
+fn behind_name(behind: u8) -> String {
+    let names = [
+        (WAIT_COPY, "the copy queue"),
+        (WAIT_TITLE, "the other queue by the title's own waits"),
+        (WAIT_SHARED, "the other queue by what both touch"),
+        (WAIT_SEND, "the other queue by a send of the layer's"),
+        (WAIT_UNTOLD, "the other queue by what the layer could not tell"),
+        (WAIT_SETUP, "the other queue by a title list's wait for earlier work"),
+        (WAIT_FETCH, "the relay's fetch"),
+    ];
+    let on: Vec<&str> = names.into_iter().filter(|&(bit, _)| behind & bit != 0).map(|(_, name)| name).collect();
+    if on.is_empty() { "no wait put on the queue".to_owned() } else { format!("behind a wait for {}", on.join(" and ")) }
 }
 
 /// How lists came to their queue: the submission they were sent as, by a
@@ -744,14 +826,14 @@ struct Gaps {
     /// Before a submission's first list, from when it was sent; and by the
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
-    sent_behind: [Sum; 8],
+    sent_behind: std::collections::BTreeMap<u8, Sum>,
     /// Of `sent_behind`, the stretches before a submission sent less than
     /// [`SENT_LATE_MS`] before the list ahead of it ended, or after: what
     /// the queue was told to wait for may still have been running.
-    sent_late: [Sum; 8],
+    sent_late: std::collections::BTreeMap<u8, Sum>,
     /// By the same waits: how long a submission had been sent when the
     /// list ahead of it ended, of those sent before that.
-    sent_lead: [Sum; 8],
+    sent_lead: std::collections::BTreeMap<u8, Sum>,
     /// Before a submission's first list, when it was sent not read.
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
@@ -799,12 +881,12 @@ fn between(queue: usize, late: u64) -> Gaps {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
                 gaps.sent.add(s.start - cut);
-                let behind = usize::from(s.sent.behind & 7);
-                gaps.sent_behind[behind].add(s.start - cut);
+                let behind = s.sent.behind;
+                gaps.sent_behind.entry(behind).or_default().add(s.start - cut);
                 let lead = spans.reach.saturating_sub(s.sent.clock);
-                gaps.sent_lead[behind].add(lead);
+                gaps.sent_lead.entry(behind).or_default().add(lead);
                 if lead < late {
-                    gaps.sent_late[behind].add(s.start - cut);
+                    gaps.sent_late.entry(behind).or_default().add(s.start - cut);
                 }
                 s.start - cut
             };
@@ -876,14 +958,15 @@ pub(crate) fn report() {
         gap(gaps.inside, format!("{BETWEEN}: lists of one submission{tag}"));
         gap(gaps.unsent, format!("{BETWEEN}: a submission not yet sent{tag}"));
         gap(gaps.sent, format!("{BETWEEN}: a submission sent and not begun{tag}"));
-        for (behind, s) in gaps.sent_behind.into_iter().enumerate() {
+        for (behind, s) in gaps.sent_behind {
             if s.stretches > 0 {
-                let (late, lead) = (gaps.sent_late[behind], gaps.sent_lead[behind]);
+                let late = gaps.sent_late.get(&behind).copied().unwrap_or_default();
+                let lead = gaps.sent_lead.get(&behind).copied().unwrap_or_default();
                 stood.push(format!(
                     "{}{tag} {:.3} ms in {:.1} stretches, of them {:.3} ms in {:.1} before a submission sent under \
                      {SENT_LATE_MS} ms before the list ahead of it ended or after; {:.1} were sent before that, by {:.2} \
                      ms on average and {:.2} at most",
-                    behind_name(behind as u8),
+                    behind_name(behind),
                     ms(s.ticks) / frames,
                     s.stretches as f64 / frames,
                     ms(late.ticks) / frames,
@@ -893,7 +976,7 @@ pub(crate) fn report() {
                     ms(lead.longest),
                 ));
             }
-            gap(s, format!("{BETWEEN}: a submission sent and not begun, {}{tag}", behind_name(behind as u8)));
+            gap(s, format!("{BETWEEN}: a submission sent and not begun, {}{tag}", behind_name(behind)));
         }
         gap(gaps.unknown, format!("{BETWEEN}: when a submission was sent not read{tag}"));
         // What the read-backs of all the lists took, by those measured.
@@ -938,6 +1021,24 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+    let asked: Vec<String> = ASKED
+        .iter()
+        .zip(["graphics queue", "compute queue"])
+        .map(|(counts, queue)| {
+            let each: Vec<String> = counts
+                .iter()
+                .zip(ASKED_NAMES)
+                .map(|(c, name)| (c.swap(0, Ordering::Relaxed) as f64 / frames, name))
+                .filter(|&(n, _)| n > 0.0)
+                .map(|(n, name)| format!("{name} {n:.2}"))
+                .collect();
+            format!("{queue}: {}", each.join(", "))
+        })
+        .collect();
+    tracing::info!(
+        "a host queue's waits for the other (ROCKSTCHE_CARD_TIMES), per frame over {frames:.0} frames: {}",
+        asked.join("; ")
+    );
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];

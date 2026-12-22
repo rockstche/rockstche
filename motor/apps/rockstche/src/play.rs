@@ -41,6 +41,40 @@ fn total_ram_gib() -> Option<u64> {
     }
 }
 
+/// The output's size, the upscaler (FSR, or "off": the title's own) and the scene's part of
+/// the output, by the launcher's "Resolução" and "Qualidade do upscaler". A profile of the
+/// launcher up to 1.33.2 has both in one line, `old` (the launcher makes the two of it when
+/// it opens). By default 1440p, FSR as anti-aliasing only.
+fn scene(old: Option<&str>, size: Option<&str>, part: Option<&str>) -> (&'static str, &'static str, &'static str) {
+    let (size, part) = match old {
+        Some("qualidade") => (None, Some("qualidade")),
+        Some("equilibrio") => (None, Some("equilibrio")),
+        Some("desempenho") => (None, Some("desempenho")),
+        Some("1080nativo") => (Some("1920x1080"), Some("desligado")),
+        Some("720p1080") => (Some("1920x1080"), Some("qualidade")),
+        Some("uw1440") => (Some("3440x1440"), None),
+        Some("uw1440qualidade") => (Some("3440x1440"), Some("qualidade")),
+        Some("4kqualidade") => (Some("3840x2160"), Some("qualidade")),
+        Some("4kdesempenho") => (Some("3840x2160"), Some("desempenho")),
+        Some(_) => (None, None),
+        None => (size, part),
+    };
+    let output = match size {
+        Some("1920x1080") => "1920x1080",
+        // Ultrawide: the title widened, Hor+.
+        Some("3440x1440") => "3440x1440",
+        Some("3840x2160") => "3840x2160",
+        _ => "2560x1440",
+    };
+    match part {
+        Some("desligado") => (output, "off", ""),
+        Some("qualidade") => (output, "fsr", "0.667"),
+        Some("equilibrio") => (output, "fsr", "0.58"),
+        Some("desempenho") => (output, "fsr", "0.5"),
+        _ => (output, "fsr", "1.0"),
+    }
+}
+
 fn prepare(args: &[String]) -> Result<Vec<String>> {
     let game = PathBuf::from(args.get(2).context("play: the game's executable is missing")?);
     let preload_only = args.iter().any(|a| a == "--preload-only");
@@ -61,22 +95,8 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
     let mut set = |k: &'static str, v: &str| env.push((k, v.to_owned()));
 
     // Rendering: output size, upscaler and the scene's part of the output.
-    // "nativo" (the launcher's default): 1440p, FSR as anti-aliasing only.
-    let (output, mut upscaler, scale) = match get("RTCHE_FSR").as_deref() {
-        Some("qualidade") => ("2560x1440", "fsr", "0.667"),
-        Some("equilibrio") => ("2560x1440", "fsr", "0.58"),
-        Some("desempenho") => ("2560x1440", "fsr", "0.5"),
-        Some("1080nativo") => ("1920x1080", "off", ""),
-        Some("720p1080") => ("1920x1080", "fsr", "0.667"),
-        // A 4K output, the scene at 2560x1440.
-        // An ultrawide 3440x1440 output (the title widened, Hor+), the scene at it or at two thirds.
-        Some("uw1440") => ("3440x1440", "fsr", "1.0"),
-        Some("uw1440qualidade") => ("3440x1440", "fsr", "0.667"),
-        Some("4kqualidade") => ("3840x2160", "fsr", "0.667"),
-        // A 4K output, the scene at 1920x1080 (as the game itself runs as a Series X).
-        Some("4kdesempenho") => ("3840x2160", "fsr", "0.5"),
-        _ => ("2560x1440", "fsr", "1.0"),
-    };
+    let (output, mut upscaler, scale) =
+        scene(get("RTCHE_FSR").as_deref(), get("RTCHE_RESOLUCAO").as_deref(), get("RTCHE_QUALIDADE").as_deref());
     // Frame generation takes its inputs from the upscaler's pass: at "1080
     // nativo" with one asked for, FSR comes on as anti-aliasing only (the
     // scene stays at 1920x1080, nothing is lowered).
@@ -389,6 +409,37 @@ pub(crate) fn hide_console() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_scene_by_the_launchers_lists_old_and_new() {
+        // What each line of the launcher up to 1.33.2 asked for.
+        for (old, want) in [
+            ("nativo", ("2560x1440", "fsr", "1.0")),
+            ("qualidade", ("2560x1440", "fsr", "0.667")),
+            ("equilibrio", ("2560x1440", "fsr", "0.58")),
+            ("desempenho", ("2560x1440", "fsr", "0.5")),
+            ("1080nativo", ("1920x1080", "off", "")),
+            ("720p1080", ("1920x1080", "fsr", "0.667")),
+            ("uw1440", ("3440x1440", "fsr", "1.0")),
+            ("uw1440qualidade", ("3440x1440", "fsr", "0.667")),
+            ("4kqualidade", ("3840x2160", "fsr", "0.667")),
+            ("4kdesempenho", ("3840x2160", "fsr", "0.5")),
+        ] {
+            assert_eq!(super::scene(Some(old), None, None), want, "{old}");
+        }
+        assert_eq!(super::scene(None, None, None), ("2560x1440", "fsr", "1.0"));
+        for size in ["1920x1080", "2560x1440", "3440x1440", "3840x2160"] {
+            for (part, upscaler, scale) in [
+                ("nativo", "fsr", "1.0"),
+                ("qualidade", "fsr", "0.667"),
+                ("equilibrio", "fsr", "0.58"),
+                ("desempenho", "fsr", "0.5"),
+                ("desligado", "off", ""),
+            ] {
+                assert_eq!(super::scene(None, Some(size), Some(part)), (size, upscaler, scale));
+            }
+        }
+    }
+
     /// Run by `teste-console.ps1` in a process with a console of its own, as
     /// the launcher starts the engine: files opened after the console is gone
     /// take its handles' numbers, and the prints must not reach them.

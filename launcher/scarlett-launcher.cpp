@@ -143,10 +143,12 @@ constexpr GraphicSetting Settings[] = {
      "RTCHE_FPS", 0, {{L"30 FPS", "30"}, {L"40 FPS", "40"}, {L"50 FPS", "50"}, {L"60 FPS", "60"}, {L"120 FPS", "120"}, {L"Ilimitado", "300"}}},
     {L"Painel F3 ao abrir", L"FPS, memória e processador no canto da tela. F3 liga e desliga no jogo.",
      "RTCHE_PANEL", 0, {{L"Ligado", "1"}, {L"Desligado", "0"}}},
-    {L"Renderização", L"Em que resolução a cena é desenhada. Nativo dá a melhor imagem; os outros ganham FPS com o FSR ou o DLSS.",
-     "RTCHE_FSR", 1, {{L"2560 × 1440 nativo", "nativo"}, {L"2560 × 1440 Qualidade (1080p)", "qualidade"}, {L"2560 × 1440 Equilíbrio (960p)", "equilibrio"}, {L"2560 × 1440 Desempenho (720p)", "desempenho"}, {L"1920 × 1080 nativo", "1080nativo"}, {L"1920 × 1080 FSR (720p)", "720p1080"}, {L"3840 × 2160 Qualidade (1440p)", "4kqualidade"}, {L"3840 × 2160 Desempenho (1080p)", "4kdesempenho"}, {L"3440 × 1440 nativo (ultrawide)", "uw1440"}, {L"3440 × 1440 Qualidade (960p, ultrawide)", "uw1440qualidade"}}},
+    {L"Resolução", L"O tamanho da imagem na tela. Escolha a do seu monitor.",
+     "RTCHE_RESOLUCAO", 1, {{L"1920 × 1080", "1920x1080"}, {L"2560 × 1440", "2560x1440"}, {L"3440 × 1440 (ultrawide)", "3440x1440"}, {L"3840 × 2160 (4K)", "3840x2160"}}},
     {L"Upscaler", L"Padrão: DLSS nas placas NVIDIA RTX, FSR nas AMD. O DLSS é o do próprio driver da NVIDIA (em teste).",
      "RTCHE_UPSCALER", 1, {{L"FSR 4", "fsr"}, {L"FSR 3.1 (mais FPS, imagem menos limpa)", "fsr31"}, {L"DLSS (NVIDIA RTX, teste)", "dlss"}}},
+    {L"Qualidade do upscaler", L"Quanto da resolução o jogo desenha antes de o FSR ou o DLSS ampliar. Quanto menos, mais FPS e menos nitidez.",
+     "RTCHE_QUALIDADE", 1, {{L"Nativo (100%)", "nativo"}, {L"Qualidade (67%)", "qualidade"}, {L"Equilíbrio (58%)", "equilibrio"}, {L"Desempenho (50%)", "desempenho"}, {L"Do próprio jogo (67%, sem FSR nem DLSS)", "desligado"}}},
     // The engine's ROCKSTCHE_STREAM_BUDGET ("play" reads RTCHE_TEXTURAS). "Padrão" is
     // automatic by the card's memory, in the engine; its list item says how much.
     {L"Memória de texturas", L"Automático pela sua placa: 12 GB ou mais usa o do jogo; 8 GB, metade da memória. Texturas borradas ou sem carregar: suba. Se o jogo cair: desça.",
@@ -157,7 +159,7 @@ constexpr GraphicSetting Settings[] = {
         {L"Desligada", "0"}}},
     // The engine's ROCKSTCHE_SUBRENDER_WORKERS ("play" reads RTCHE_PARALELO). "Padrão": the engine
     // measures while playing and chooses at the next start.
-    {L"Placa e processador em paralelo", L"Padrão: mede quem tem folga e liga sozinho na próxima abertura. Ligado: já começa agora (teste).",
+    {L"Placa e processador em paralelo", L"Automático: mede quem tem folga e liga sozinho na próxima abertura. Ligado: já começa agora (teste).",
      "RTCHE_PARALELO", 1, {{L"Ligado (teste)", "1"}, {L"Desligado", "0"}}},
     // The same line the engine's F10 switch keeps (RTCHE_JOGO_ROCKSTCHE_MNK): the
     // engine reads it at start. "Padrão" (no line) starts with the controller.
@@ -174,10 +176,22 @@ constexpr GraphicSetting Settings[] = {
 };
 constexpr int SettingCount = static_cast<int>(ARRAYSIZE(Settings));
 
+// The lists without a "Padrão" of their own: the value one never chosen shows, as
+// the engine takes it; null for the others.
+const char* Unchosen(const char* key)
+{
+    if (strcmp(key, "RTCHE_RESOLUCAO") == 0) return "2560x1440";
+    if (strcmp(key, "RTCHE_QUALIDADE") == 0) return "nativo";
+    return nullptr;
+}
+
+// The entries of setting `i`'s list ahead of its options: "Padrão", or none.
+int Ahead(int i) { return Unchosen(Settings[i].key) ? 0 : 1; }
+
 struct Section { const wchar_t* name; const wchar_t* title; const wchar_t* subtitle; int count; };
 constexpr Section Sections[SideCount] = {
     {L"Tela e saída", L"TELA E SAÍDA", L"Perfil do console, janela, limite de FPS e painel", 4},
-    {L"Renderização", L"RENDERIZAÇÃO", L"Resolução, upscaler, memória da placa, geração de quadros e paralelo", 5},
+    {L"Renderização", L"RENDERIZAÇÃO", L"Resolução, upscaler, memória da placa, geração de quadros e paralelo", 6},
     {L"Controles", L"CONTROLES", L"Mouse e teclado ou controle, mouse e mod menu", 4},
     {L"Jogo e cache", L"JOGO E CACHE", L"Pasta do jogo, shaders, registros, arquivos e disco dos shaders", 5},
 };
@@ -222,8 +236,9 @@ void SaveGraphics(HWND window, const std::filesystem::path& folder)
         int entries = 0;
         while (Settings[i].options[entries].label) ++entries;
         // (The entry after the last is F10's own choice, whose lines stay.)
-        if (selected >= 0 && selected <= entries) {
-            changes.emplace(Settings[i].key, selected > 0 ? Settings[i].options[selected - 1].value : "");
+        const auto option = selected - Ahead(i);
+        if (selected >= 0 && option < entries) {
+            changes.emplace(Settings[i].key, option >= 0 ? Settings[i].options[option].value : "");
         }
     }
     if (changes.empty()) {
@@ -242,7 +257,8 @@ void SaveGraphics(HWND window, const std::filesystem::path& folder)
                 // A setting changed here again drops what F10 kept of it in the game
                 // (RTCHE_JOGO_<engine variable>, written by the engine's menu).
                 static const std::map<std::string, std::vector<std::string>> fromGame = {
-                    {"RTCHE_FSR", {"ROCKSTCHE_RESOLUTION", "ROCKSTCHE_UPSCALER", "ROCKSTCHE_UPSCALER_SCALE"}},
+                    {"RTCHE_RESOLUCAO", {"ROCKSTCHE_RESOLUTION"}},
+                    {"RTCHE_QUALIDADE", {"ROCKSTCHE_UPSCALER", "ROCKSTCHE_UPSCALER_SCALE"}},
                     {"RTCHE_UPSCALER", {"ROCKSTCHE_UPSCALER", "ROCKSTCHE_FSR_VERSION"}},
                     {"RTCHE_FG", {"ROCKSTCHE_FRAME_GENERATION", "ROCKSTCHE_FRAME_GENERATOR", "ROCKSTCHE_XESS_FG"}},
                     {"RTCHE_FPS", {"ROCKSTCHE_FRAME_RATE"}},
@@ -430,14 +446,27 @@ void TakeGameChoices()
         set["RTCHE_FPS"] = fps;
         taken("ROCKSTCHE_FRAME_RATE");
     }
-    // The scene's size: what each of the launcher's entries asks of the engine (`play`).
-    struct Preset { const char* value; const char* output; bool upscaled; double scale; };
-    static constexpr Preset presets[] = {
-        {"nativo", "2560x1440", true, 1.0}, {"qualidade", "2560x1440", true, 0.667}, {"equilibrio", "2560x1440", true, 0.58},
-        {"desempenho", "2560x1440", true, 0.5}, {"1080nativo", "1920x1080", false, 1.0}, {"720p1080", "1920x1080", true, 0.667},
-        {"4kqualidade", "3840x2160", true, 0.667}, {"4kdesempenho", "3840x2160", true, 0.5},
-        {"uw1440", "3440x1440", true, 1.0}, {"uw1440qualidade", "3440x1440", true, 0.667},
-    };
+    // The picture's size, and the part of it the game draws. Up to 1.33.2 one line,
+    // RTCHE_FSR, said both: it becomes the two.
+    struct Part { const char* value; double scale; };
+    static constexpr Part parts[] = {{"nativo", 1.0}, {"qualidade", 0.667}, {"equilibrio", 0.58}, {"desempenho", 0.5}};
+    static constexpr const char* sizes[] = {"1920x1080", "2560x1440", "3440x1440", "3840x2160"};
+    std::string part = own("RTCHE_QUALIDADE").empty() ? "nativo" : own("RTCHE_QUALIDADE");
+    if (saved.count("RTCHE_FSR")) {
+        struct Old { const char* value; const char* size; const char* part; };
+        static constexpr Old olds[] = {
+            {"nativo", "2560x1440", "nativo"}, {"qualidade", "2560x1440", "qualidade"}, {"equilibrio", "2560x1440", "equilibrio"},
+            {"desempenho", "2560x1440", "desempenho"}, {"1080nativo", "1920x1080", "desligado"}, {"720p1080", "1920x1080", "qualidade"},
+            {"4kqualidade", "3840x2160", "qualidade"}, {"4kdesempenho", "3840x2160", "desempenho"},
+            {"uw1440", "3440x1440", "nativo"}, {"uw1440qualidade", "3440x1440", "qualidade"},
+        };
+        for (const auto& old : olds) {
+            if (own("RTCHE_FSR") != old.value) continue;
+            set["RTCHE_RESOLUCAO"] = old.size;
+            set["RTCHE_QUALIDADE"] = part = old.part;
+        }
+        drop.push_back("RTCHE_FSR");
+    }
     const auto upscaler = game("ROCKSTCHE_UPSCALER");
     const auto output = ownSize ? std::string("3840x2160") : game("ROCKSTCHE_RESOLUTION");
     const auto scale = ownScale ? std::string("0.5") : game("ROCKSTCHE_UPSCALER_SCALE");
@@ -445,35 +474,35 @@ void TakeGameChoices()
     const auto fsrVersion = game("ROCKSTCHE_FSR_VERSION");
     const bool older = fsrVersion == "3.1" || (fsrVersion.empty() && own("RTCHE_UPSCALER") == "fsr31");
     if (upscaler == "fsr" || upscaler == "dlss") set["RTCHE_UPSCALER"] = upscaler == "fsr" && older ? "fsr31" : upscaler;
-    if (!output.empty() || !upscaler.empty() || !scale.empty()) {
-        const Preset* base = &presets[0];
-        for (const auto& preset : presets) {
-            if (own("RTCHE_FSR") == preset.value) base = &preset;
-        }
-        const std::string size = output.empty() ? base->output : output;
-        const bool upscaled = upscaler.empty() ? base->upscaled : upscaler != "off";
-        double part = base->scale;
-        if (!scale.empty()) part = std::atof(scale.c_str());
-        const Preset* same = nullptr;
-        for (const auto& preset : presets) {
-            if (size == preset.output && upscaled == preset.upscaled && (!upscaled || std::fabs(part - preset.scale) < 0.01)) same = &preset;
-        }
-        if (same) {
-            set["RTCHE_FSR"] = same->value;
+    if (!output.empty()) {
+        if (std::any_of(std::begin(sizes), std::end(sizes), [&](const char* size) { return output == size; })) {
+            set["RTCHE_RESOLUCAO"] = output;
             taken("ROCKSTCHE_RESOLUTION");
+        } else {
+            std::wstring shown(output.begin(), output.end());
+            if (const auto by = shown.find(L'x'); by != std::wstring::npos) shown.replace(by, 1, L" × ");
+            FromF10["RTCHE_RESOLUCAO"] = shown + L" (F10)";
+        }
+    }
+    if (!upscaler.empty() || !scale.empty()) {
+        const bool upscaled = upscaler.empty() ? part != "desligado" : upscaler != "off";
+        double drawn = 1.0;
+        for (const auto& one : parts) {
+            if (part == one.value) drawn = one.scale;
+        }
+        if (!scale.empty()) drawn = std::atof(scale.c_str());
+        std::string same = upscaled ? "" : "desligado";
+        for (const auto& one : parts) {
+            if (upscaled && std::fabs(drawn - one.scale) < 0.01) same = one.value;
+        }
+        if (!same.empty()) {
+            set["RTCHE_QUALIDADE"] = same;
             taken("ROCKSTCHE_UPSCALER");
             taken("ROCKSTCHE_UPSCALER_SCALE");
         } else {
-            std::wstring shown(size.begin(), size.end());
-            if (const auto by = shown.find(L'x'); by != std::wstring::npos) shown.replace(by, 1, L" × ");
-            const wchar_t* mode = !upscaled ? L"sem upscaler" : part > 0.9 ? L"nativo" : part > 0.62 ? L"Qualidade"
-                                : part > 0.54 ? L"Equilíbrio" : part > 0.42 ? L"Desempenho" : L"Ultra desempenho";
-            FromF10["RTCHE_FSR"] = shown + L" " + mode + L" (F10)";
-            if (upscaler == "off") FromF10["RTCHE_UPSCALER"] = L"Desligado (F10)";
-            else if (!upscaler.empty() && base->upscaled) taken("ROCKSTCHE_UPSCALER");
-            // (An empty line is nothing to the engine from now on: the values in full.)
-            if (ownSize) set["RTCHE_JOGO_ROCKSTCHE_RESOLUTION"] = output;
-            if (ownScale) set["RTCHE_JOGO_ROCKSTCHE_UPSCALER_SCALE"] = scale;
+            FromF10["RTCHE_QUALIDADE"] = (drawn < 0.42 ? L"Ultra desempenho (" : L"Outra (") +
+                                         std::to_wstring(std::lround(drawn * 100)) + L"%, F10)";
+            if (!upscaler.empty() && part != "desligado") taken("ROCKSTCHE_UPSCALER");
         }
     }
     // Frame generation and what makes it. XeSS's is the launcher's alone: F10
@@ -2874,6 +2903,14 @@ std::wstring DefaultLabel(const char* key)
 {
     if (strcmp(key, "RTCHE_MODMENU") == 0) return L"Kerosene (padrão)";
     if (strcmp(key, "RTCHE_CONSOLE") == 0) return L"Xbox Series X (padrão)";
+    if (const char* value = Unchosen(key)) {
+        for (const auto& setting : Settings) {
+            for (int k = 0; strcmp(setting.key, key) == 0 && setting.options[k].label; ++k) {
+                if (strcmp(setting.options[k].value, value) == 0) return setting.options[k].label;
+            }
+        }
+    }
+    if (strcmp(key, "RTCHE_PARALELO") == 0) return L"Automático";
     if (strcmp(key, "RTCHE_TEXTURAS") != 0) return L"Padrão";
     static const unsigned long long vram = CardMemoryMB();
     if (vram == 0) return L"Automático";
@@ -2895,9 +2932,10 @@ int OptionCount(int i)
 std::wstring Chosen(HWND window, int i)
 {
     const auto selected = SendDlgItemMessageW(window, GraphicsFirst + i, CB_GETCURSEL, 0, 0);
-    if (selected <= 0) return DefaultLabel(Settings[i].key);
-    if (selected > OptionCount(i)) return FromF10[Settings[i].key];
-    return Settings[i].options[selected - 1].label;
+    const auto option = selected - Ahead(i);
+    if (selected < 0 || option < 0) return DefaultLabel(Settings[i].key);
+    if (option >= OptionCount(i)) return FromF10[Settings[i].key];
+    return Settings[i].options[option].label;
 }
 
 // Every setting's list with what the profile says, the game's F10 choices taken in.
@@ -2919,11 +2957,13 @@ void FillSettings(HWND window)
         const auto& setting = Settings[i];
         HWND list = GetDlgItem(window, GraphicsFirst + i);
         SendMessageW(list, CB_RESETCONTENT, 0, 0);
-        SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(DefaultLabel(setting.key).c_str()));
+        if (Ahead(i)) SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(DefaultLabel(setting.key).c_str()));
+        auto now = saved[setting.key];
+        if (now.empty() && !Ahead(i)) now = Unchosen(setting.key);
         int selected = 0;
         for (int option = 0; setting.options[option].label; ++option) {
             SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(setting.options[option].label));
-            if (saved[setting.key] == setting.options[option].value) selected = option + 1;
+            if (now == setting.options[option].value) selected = option + Ahead(i);
         }
         // Chosen in the game and in none of the entries: one of its own, last.
         if (const auto f10 = FromF10.find(setting.key); f10 != FromF10.end()) {
@@ -2953,6 +2993,15 @@ bool GameFolderFound(std::filesystem::path* where = nullptr)
     }
 }
 
+// A list's entry without what it has in brackets.
+std::wstring Plain(const std::wstring& label) { return label.substr(0, label.find(L" (")); }
+
+// The size and the upscaler's quality in one line.
+std::wstring Scene(HWND window)
+{
+    return Plain(Chosen(window, SettingIndex("RTCHE_RESOLUCAO"))) + L" " + Plain(Chosen(window, SettingIndex("RTCHE_QUALIDADE")));
+}
+
 void PaintPlay(HWND window, Gdiplus::Graphics& g)
 {
     const float w = static_cast<float>(ClientW);
@@ -2978,7 +3027,7 @@ void PaintPlay(HWND window, Gdiplus::Graphics& g)
     Txt(g, L"Cada perfil tem o próprio save.", Gdiplus::RectF(24, top + 96, column - 48, 18), 12.5f, 0, Dim);
     // Tela e renderização.
     float x = column + 24;
-    Txt(g, Chosen(window, SettingIndex("RTCHE_FSR")), Gdiplus::RectF(x, top + 46, column - 48, 26), 18.0f, 1, Foreground);
+    Txt(g, Scene(window), Gdiplus::RectF(x, top + 46, column - 48, 26), 18.0f, 1, Foreground);
     Txt(g, L"Geração de quadros: " + Chosen(window, SettingIndex("RTCHE_FG")), Gdiplus::RectF(x, top + 78, column - 48, 18), 12.5f, 0, Grey);
     Txt(g, L"Limite: " + Chosen(window, SettingIndex("RTCHE_FPS")) + L"  ·  Janela: " + Chosen(window, SettingIndex("RTCHE_WINDOW")),
         Gdiplus::RectF(x, top + 98, column - 48, 18), 12.5f, 0, Grey);
@@ -3033,7 +3082,7 @@ void PaintSettings(HWND window, Gdiplus::Graphics& g)
         for (int i = 0; i < SettingCount; ++i) {
             if (Settings[i].section == currentSection) row(r++, Settings[i].label, Settings[i].help);
         }
-        if (r > 4) return; // five rows fill the page, as in the section above
+        if (r > 4) return; // five rows or more fill the page, as in the section above
     }
 
     // What the game opens with.
@@ -3041,14 +3090,14 @@ void PaintSettings(HWND window, Gdiplus::Graphics& g)
     Card(g, left, boxY, right - left, boxH);
     Accent(g, left, boxY + 16, 3, boxH - 32);
     Txt(g, L"RESUMO ATIVO", Gdiplus::RectF(left + 22, boxY + 14, 300, 18), 11.5f, 1, Dim);
-    const char* keys[] = {"RTCHE_FSR", "RTCHE_FG", "RTCHE_FPS", "RTCHE_WINDOW"};
+    const char* keys[] = {"RTCHE_RESOLUCAO", "RTCHE_FG", "RTCHE_FPS", "RTCHE_WINDOW"};
     const wchar_t* names[] = {L"RENDERIZAÇÃO", L"GERAÇÃO DE QUADROS", L"LIMITE DE FPS", L"JANELA"};
     const float cell = (right - left - 22) / 4;
     for (int k = 0; k < 4; ++k) {
         const float x = left + 22 + cell * k;
         if (k) Fill(g, LineColour, x - 12, boxY + 44, 1, 46);
         Txt(g, names[k], Gdiplus::RectF(x, boxY + 44, cell - 24, 16), 10.5f, 1, Dim);
-        Txt(g, Chosen(window, SettingIndex(keys[k])), Gdiplus::RectF(x, boxY + 62, cell - 24, 24), 15.0f, 1, k == 0 ? Green : Foreground);
+        Txt(g, k == 0 ? Scene(window) : Chosen(window, SettingIndex(keys[k])), Gdiplus::RectF(x, boxY + 62, cell - 24, 24), 15.0f, 1, k == 0 ? Green : Foreground);
     }
 }
 
@@ -3355,10 +3404,8 @@ void ConfigureForThisPc(HWND window)
     bool sceneChanges = false;
     for (size_t i = 0; i < picks.size(); ++i) {
         const auto& pick = picks[i];
-        if (pick.key == "RTCHE_FSR") scene = AdviceWord(pick);
-        if (pick.key == "RTCHE_JOGO_ROCKSTCHE_UPSCALER_SCALE" && !pick.value.empty()) {
-            scene = pick.value == "0.5" ? L"1920 × 1080 Desempenho (540p)" : L"1920 × 1080 Equilíbrio (626p)";
-        }
+        if (pick.key == "RTCHE_RESOLUCAO") scene = Plain(AdviceWord(pick));
+        if (pick.key == "RTCHE_QUALIDADE") scene += L" " + Plain(AdviceWord(pick));
         if (pick.value == now[i].value) continue;
         set.push_back(pick);
         before.push_back(now[i]);
@@ -3366,7 +3413,7 @@ void ConfigureForThisPc(HWND window)
         if (name != names.end()) list += L"\n• " + name->second + L": " + AdviceWord(now[i]) + L" → " + AdviceWord(pick);
         else sceneChanges = true; // the size, the scene and their F10 lines: one line for all
     }
-    if (sceneChanges) list = L"\n• Renderização: " + Chosen(window, SettingIndex("RTCHE_FSR")) + L" → " + scene + list;
+    if (sceneChanges) list = L"\n• Renderização: " + Scene(window) + L" → " + scene + list;
 
     const auto gb = [](unsigned long long mb) { return std::to_wstring((mb + 512) / 1024) + L" GB"; };
     const std::wstring facts = L"ESTE PC\nPlaca: " + pc.card + L" (" + gb(pc.cardMB) + L")\nProcessador: " + pc.processor + L" (" +
@@ -3378,6 +3425,11 @@ void ConfigureForThisPc(HWND window)
             const auto equals = line.find('=');
             if (line.size() < 3 || line[1] != ' ' || equals == std::string::npos) continue;
             old.push_back({line.substr(2, equals - 2), line.substr(equals + 1), line[0] == 'F'});
+            // Kept by 1.33.2 or before: one line for what are two lists now.
+            if (old.back().key == "RTCHE_FSR") {
+                old.push_back({"RTCHE_RESOLUCAO", ""});
+                old.push_back({"RTCHE_QUALIDADE", ""});
+            }
         }
         if (old.empty()) {
             AskAdvice(window, facts + L"\n\nJá está tudo no recomendado para este PC.", MB_OK | MB_ICONINFORMATION);
@@ -4329,11 +4381,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     windowClass.lpszClassName = L"ScarlettLauncherWindow";
     windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     windowClass.hbrBackground = backgroundBrush;
-    // The mark in the title bar and on the taskbar, when it lies beside the launcher.
-    try {
-        const auto mark = LauncherFolder() / L"rockstche-marca.ico";
-        windowClass.hIcon = static_cast<HICON>(LoadImageW(nullptr, mark.c_str(), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE));
-    } catch (const std::exception&) {}
+    // The mark in the title bar and on the taskbar: the launcher's own (rockstche.rc).
+    windowClass.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
     if (!RegisterClassW(&windowClass)) {
         return 1;
     }

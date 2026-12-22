@@ -99,8 +99,13 @@ fn host_values(hash: &mut blake3::Hasher) {
     // driver cannot know (`rockstche_shader::emit::USER_ZERO`).
     hash.update(&[u8::from(rockstche_shader::emit::host_nvidia())]);
     // And the loop shaping the translations take on this host (`rockstche_shader::emit::join_edges`,
-    // `loop_exit`).
-    hash.update(&[u8::from(rockstche_shader::emit::join_edges()), u8::from(rockstche_shader::emit::loop_exit())]);
+    // `loop_exit`, `loop_tails`, `uniform_first_lane`).
+    hash.update(&[
+        u8::from(rockstche_shader::emit::join_edges()),
+        u8::from(rockstche_shader::emit::loop_exit()),
+        u8::from(rockstche_shader::emit::loop_tails()),
+        u8::from(rockstche_shader::emit::uniform_first_lane()),
+    ]);
     // And the programs whose heap indices are marked non-uniform: their default list
     // depends on the host (RDNA 2), not only on ROCKSTCHE_HEAP_NONUNIFORM.
     for program in rockstche_shader::emit::heap_nonuniform_programs() {

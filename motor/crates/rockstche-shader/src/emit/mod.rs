@@ -201,12 +201,92 @@ pub fn join_edges() -> bool {
     asked.unwrap_or_else(|| JOIN_EDGES_HOST.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// `name` (1/on, 0/off), else on where the host's driver compiler is AMD's for Windows, as
+/// [`join_edges`] is.
+fn loop_switch(asked: &std::sync::OnceLock<Option<bool>>, name: &str) -> bool {
+    asked
+        .get_or_init(|| match std::env::var(name).ok().as_deref().map(str::trim) {
+            Some("1" | "on") => Some(true),
+            Some("0" | "off") => Some(false),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            #[cfg(test)]
+            if let Some(amd) = lower::TEST_HOST_AMD.get() {
+                return amd;
+            }
+            JOIN_EDGES_HOST.load(std::sync::atomic::Ordering::Relaxed)
+        })
+}
+
 /// Whether a loop's iteration count is tested on the branch ahead of a latch that only leads back
-/// (`ROCKSTCHE_LOOP_EXIT=1`, opt-in, adapted from another port of the same code, GPL-3: a limit exit through the other arm continues with
-/// partial state). Part of the translation, so the shader cache keys on it.
+/// (`ROCKSTCHE_LOOP_EXIT`, on by default on AMD outside Wine): the loop then has one way out where it
+/// had a second one to the program's end. Only a loop stopped by the limit goes another way: on with
+/// what it has so far. Part of the translation, so the shader cache keys on it. Adapted from another
+/// port of the same code, GPL-3.
 pub fn loop_exit() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ROCKSTCHE_LOOP_EXIT").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    loop_switch(&ASKED, "ROCKSTCHE_LOOP_EXIT")
+}
+
+/// Whether join tails entered from the side inside a loop are copied into each block that leads to
+/// them (`bitcode::Module::duplicate_loop_tails`, `ROCKSTCHE_LOOP_TAILS`, on by default on AMD outside
+/// Wine). Part of the translation, so the shader cache keys on it. Adapted from another port of the
+/// same code, GPL-3.
+pub fn loop_tails() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    loop_switch(&ASKED, "ROCKSTCHE_LOOP_TAILS")
+}
+
+/// Whether a first-lane read of a value the whole wave holds alike stays a `WaveReadLaneFirst`
+/// (`ROCKSTCHE_UNIFORM_FIRST_LANE`, on by default on AMD outside Wine): the driver's compiler takes a
+/// value loaded from memory as different in each lane unless told so. Part of the translation, so the
+/// shader cache keys on it. Adapted from another port of the same code, GPL-3.
+pub fn uniform_first_lane() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    loop_switch(&ASKED, "ROCKSTCHE_UNIFORM_FIRST_LANE")
+}
+
+/// `ROCKSTCHE_LOOP_FOLD`: which programs test the iteration limit of their jump-closed loops at a
+/// way out of the loop's own (`lower`'s `fold_limits`), not at the jump by a second way out to the
+/// program's end. Unset (or `barriers`): mesh and compute programs with an `s_barrier`. A lane the
+/// limit stopped at the jump never reached the group barrier after the loop, and the group's other
+/// lanes waited there for it until Windows reset the card (`0x887A0006`). `all`: every program;
+/// `0`/`off`: none. Part of the translation ([`crate::SWITCHES`]). Adapted from another port of the
+/// same code, GPL-3.
+pub fn loop_fold() -> LoopFold {
+    static ASKED: std::sync::OnceLock<LoopFold> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| read_loop_fold(std::env::var("ROCKSTCHE_LOOP_FOLD").ok().as_deref()))
+}
+
+/// [`loop_fold`]'s choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopFold {
+    Off,
+    Barriers,
+    All,
+}
+
+fn read_loop_fold(value: Option<&str>) -> LoopFold {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off") => LoopFold::Off,
+        Some("all" | "1" | "on") => LoopFold::All,
+        _ => LoopFold::Barriers,
+    }
+}
+
+#[cfg(test)]
+mod loop_fold_tests {
+    use super::{LoopFold, read_loop_fold};
+
+    #[test]
+    fn barriers_unless_asked() {
+        for v in [None, Some(""), Some("barriers"), Some("junk")] {
+            assert_eq!(read_loop_fold(v), LoopFold::Barriers, "{v:?}");
+        }
+        assert_eq!(read_loop_fold(Some("OFF")), LoopFold::Off);
+        assert_eq!(read_loop_fold(Some(" All ")), LoopFold::All);
+    }
 }
 
 /// The clean-up passes that run over a translated program before it is
