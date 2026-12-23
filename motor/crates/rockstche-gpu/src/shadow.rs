@@ -4046,11 +4046,16 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 /// else a committed buffer; made only while the card has room by the layer's budget, at most
 /// [`UPLOAD_MAPPED_MOST`]. Measured by another port of the same code (GPL-3, adapted from it) on
 /// an RX 7800 XT: preparing 1.65 -> 1.22 ms a frame, 1440p median frame ~3% shorter, ~700 MB of
-/// card memory.
+/// card memory. Off unasked on Navi 48 cards (RX 9070, 9070 XT): the CPU writes there while the card
+/// may still read, another port keeps it off for that, and one such card was lost with it on.
 fn upload_mapped() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
-        let on = !std::env::var("ROCKSTCHE_BUFOBJ_MAPPED").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+        let navi48 = crate::host::card_to_come().is_some_and(|(vendor, device)| vendor == 0x1002 && (0x7550..=0x755f).contains(&device));
+        let on = match std::env::var("ROCKSTCHE_BUFOBJ_MAPPED") {
+            Ok(v) => !matches!(v.trim(), "0" | "off"),
+            Err(_) => !navi48,
+        };
         tracing::info!(on, "perf: buffer objects' and taken buffers' copies in card memory the CPU maps on cards of 10 GB or more (ROCKSTCHE_BUFOBJ_MAPPED)");
         on
     });

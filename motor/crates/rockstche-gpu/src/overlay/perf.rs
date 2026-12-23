@@ -653,6 +653,7 @@ mod sampler {
             let upscaling = self.upscales.live(dispatches, now);
             let named = |kind: u32| match kind {
                 crate::dlss::DLSS => "DLSS".to_owned(),
+                crate::dlss::FSR if crate::chimasup::runs() => "Chimas Upscaler".to_owned(),
                 crate::dlss::FSR => fsr(crate::fsr::version()),
                 _ => rockstche_core::i18n::text("perf.title_own").to_owned(),
             };

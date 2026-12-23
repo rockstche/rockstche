@@ -111,7 +111,8 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
         let nvidia = std::env::var("RTCHE_GPU_NVIDIA").as_deref() == Ok("1");
         match get("RTCHE_UPSCALER").as_deref() {
             Some("dlss") => upscaler = "dlss",
-            Some("fsr") => {}
+            // ("chimas": a test's upscaler, put aside.)
+            Some("fsr" | "chimas") => {}
             // FSR 3.1: lighter than FSR 4 on the cards without its hardware (RX 6000, 7000), less clean.
             Some("fsr31") => set("ROCKSTCHE_FSR_VERSION", "3.1"),
             _ if nvidia => upscaler = "dlss",
@@ -161,8 +162,8 @@ fn prepare(args: &[String]) -> Result<Vec<String>> {
             set("ROCKSTCHE_FRAME_GENERATOR", "dlss");
         }
         // Chimas Gen: o gerador próprio do ROCKSTCHE (em teste), pelo DirectML do Windows.
-        Some("chimas") if upscaler != "off" => {
-            set("ROCKSTCHE_FRAME_GENERATION", "2x");
+        Some(fg @ ("chimas" | "chimas3")) if upscaler != "off" => {
+            set("ROCKSTCHE_FRAME_GENERATION", if fg == "chimas3" { "3x" } else { "2x" });
             set("ROCKSTCHE_FRAME_GENERATOR", "chimasnet");
         }
         _ => set("ROCKSTCHE_FRAME_GENERATION", "off"),

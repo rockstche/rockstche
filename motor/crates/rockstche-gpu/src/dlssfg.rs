@@ -299,7 +299,7 @@ pub fn status() -> String {
         match generator {
             Generator::Dlss => rockstche_core::i18n::format("status.fg_dlss_active", &[&count, &(count + 1)]),
             Generator::Fsr => rockstche_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
-            Generator::Chimas => format!("Chimas Gen (teste) gera {count} quadro entre cada quadro do jogo ({}x).", count + 1),
+            Generator::Chimas => format!("Chimas Gen (teste) gera {count} quadro{} entre cada quadro do jogo ({}x).", if count > 1 { "s" } else { "" }, count + 1),
         }
     };
     if asked > most {
@@ -486,14 +486,15 @@ fn available_fsr() -> Result<u32, String> {
     Ok(FSR_MOST)
 }
 
-/// Chimas Gen generates one frame between two of the title's, where its weights
-/// are beside the engine and Windows has DirectML.
+/// Chimas Gen generates one frame between two of the title's, or two (3x) with
+/// weights that take the frame's instant, where its weights are beside the engine
+/// and Windows has DirectML.
 fn available_chimas() -> Result<u32, String> {
-    crate::chimasfg::disponivel()?;
+    let most = crate::chimasfg::disponivel()?;
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
-    Ok(1)
+    Ok(most)
 }
 
 /// What the layer's answer to the title's upscaler dispatch (DLSS's or
@@ -977,7 +978,7 @@ struct Made {
     /// The colour input's width, height and format (the back buffer with AMD's proxy).
     picture: (u32, u32, i32),
     render: [u32; 2],
-    /// FSR's creation flags ([`crate::fsrfg::flags`]); 0 for DLSS.
+    /// FSR's creation flags ([`crate::fsrfg::flags`]); the frames generated to each for Chimas Gen; 0 for DLSS.
     flags: u32,
 }
 
@@ -1399,7 +1400,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
                 None
             }
         },
-        Generator::Chimas => match crate::chimasfg::Context::make(list, [picture.0, picture.1], DXGI_FORMAT(picture.2)) {
+        Generator::Chimas => match crate::chimasfg::Context::make(list, [picture.0, picture.1], DXGI_FORMAT(picture.2), made.flags) {
             Ok(context) => Some(Of::Chimas(context)),
             Err(why) => {
                 tracing::error!(
@@ -1791,7 +1792,12 @@ fn queue_shown(
         return aside(p, &NO_CAMERA);
     };
     // A camera moving fast (a driven vehicle): its own frames, as they are ([`crate::fgspeed`]).
-    if let Some(threshold) = crate::fgspeed::threshold() {
+    // Chimas Gen goes on at any speed, unless the variable itself says otherwise.
+    let threshold = crate::fgspeed::threshold().filter(|_| generator != Generator::Chimas || crate::fgspeed::set());
+    if threshold.is_none() {
+        PAUSED_FAST.store(false, Relaxed);
+    }
+    if let Some(threshold) = threshold {
         let fast = p.speed.observe(view.axes()[3], now, threshold);
         if p.speed_reported.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(10)) {
             p.speed_reported = Some(now);
@@ -1834,7 +1840,9 @@ fn queue_shown(
         picture,
         render: inputs.render,
         flags: match generator {
-            Generator::Dlss | Generator::Chimas => 0,
+            Generator::Dlss => 0,
+            // One set of weights for the middle, another for two instants.
+            Generator::Chimas => each,
             Generator::Fsr => {
                 crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
             }
@@ -1980,10 +1988,7 @@ fn queue_shown(
                         failure = context.generate(list, &frame).err();
                     }
                     Of::Chimas(context) => {
-                        failure = match pictures.generated.first() {
-                            Some(out) => context.generate(list, &pictures.kept, out, reset).err(),
-                            None => Some("no picture to generate into".to_owned()),
-                        };
+                        failure = context.generate(list, &pictures.kept, &pictures.generated, reset).err();
                     }
                 }
                 let to_show: Vec<_> = pictures

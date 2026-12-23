@@ -15,7 +15,7 @@
 //! pela rede. Os pesos vêm de `chimasgen.bin` ao lado do motor
 //! (`ROCKSTCHE_CHIMAS_PESOS` aponta outro).
 
-mod rede;
+pub(crate) mod rede;
 
 use std::mem::ManuallyDrop;
 use std::sync::Mutex;
@@ -33,8 +33,21 @@ fn caminho_pesos() -> Option<std::path::PathBuf> {
     std::env::current_exe().ok()?.parent().map(|d| d.join("chimasgen.bin"))
 }
 
-/// Se a Chimas Gen pode gerar nesta máquina: os pesos estão ali e o Windows tem o DirectML.
-pub(crate) fn disponivel() -> Result<(), String> {
+/// Os pesos para `quantos` quadros entre dois do jogo: no 2x, `chimasgen-2x.bin` quando
+/// está ao lado do motor (só o meio, um pouco mais fiel); senão os de [`caminho_pesos`].
+fn pesos_para(quantos: u32) -> Option<std::path::PathBuf> {
+    let p = caminho_pesos()?;
+    if quantos != 1 || std::env::var_os("ROCKSTCHE_CHIMAS_PESOS").is_some() {
+        return Some(p);
+    }
+    let meio = p.with_file_name("chimasgen-2x.bin");
+    Some(if meio.is_file() { meio } else { p })
+}
+
+/// Se a Chimas Gen pode gerar nesta máquina (os pesos estão ali e o Windows tem o
+/// DirectML), e quantos quadros ela gera entre dois do jogo: 1, ou 2 (o 3x) com pesos
+/// que recebem o instante do quadro (`tempo 1` na descrição).
+pub(crate) fn disponivel() -> Result<u32, String> {
     let p = caminho_pesos().ok_or("sem pasta do motor")?;
     if !p.is_file() {
         return Err(format!("os pesos da Chimas Gen não estão em {}", p.display()));
@@ -43,7 +56,12 @@ pub(crate) fn disponivel() -> Result<(), String> {
     if !sys.join("System32").join("DirectML.dll").is_file() {
         return Err("o Windows não tem o DirectML (System32\\DirectML.dll)".into());
     }
-    Ok(())
+    // Só a descrição do começo do arquivo: "CHIMAS01", o tamanho e o texto.
+    let mut cab = [0u8; 4096];
+    let lidos = std::fs::File::open(&p).and_then(|mut f| std::io::Read::read(&mut f, &mut cab)).unwrap_or(0);
+    let tempo = lidos > 12
+        && String::from_utf8_lossy(&cab[12..lidos]).lines().next().is_some_and(|l| l.split_whitespace().collect::<Vec<_>>().windows(2).any(|w| w == ["tempo", "1"]));
+    Ok(if tempo { 2 } else { 1 })
 }
 
 /// O tamanho de trabalho da rede para uma imagem de `w` x `h`: perto de 768 de
@@ -59,7 +77,7 @@ const HLSL_TELA: &str = include_str!("chimasfg_tela.hlsl");
 
 /// Conjuntos de descritores (C, A, saída) usados em rodízio: uma lista ainda na
 /// placa nunca tem os seus reescritos.
-const RODIZIO: u32 = 8;
+const RODIZIO: u32 = 12;
 
 struct Estado {
     rede: Rede,
@@ -99,10 +117,10 @@ fn uav_tudo(list: &ID3D12GraphicsCommandList) {
 impl Context {
     /// Monta a rede para imagens de `imagem` no formato `formato`; a carga dos pesos é
     /// gravada em `list`.
-    pub(crate) fn make(list: &ID3D12GraphicsCommandList, imagem: [u32; 2], formato: DXGI_FORMAT) -> R<Context> {
+    pub(crate) fn make(list: &ID3D12GraphicsCommandList, imagem: [u32; 2], formato: DXGI_FORMAT, quantos: u32) -> R<Context> {
         let host = crate::host::host().ok_or("sem host")?;
         let dev = &host.device;
-        let caminho = caminho_pesos().ok_or("sem pasta do motor")?;
+        let caminho = pesos_para(quantos).ok_or("sem pasta do motor")?;
         let bytes = std::fs::read(&caminho).map_err(|x| format!("{}: {x}", caminho.display()))?;
         let pesos = Pesos::ler(&bytes)?;
         let trab = trabalho(imagem[0], imagem[1]);
@@ -211,10 +229,15 @@ impl Context {
         })
     }
 
-    /// Gera em `saida` (estado de acesso não ordenado) o quadro entre o anterior e
-    /// `quadro` (o novo, estado de leitura por shader fora de pixel). `zerar`: a cena
-    /// recomeçou, sem quadro anterior válido.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, quadro: &ID3D12Resource, saida: &ID3D12Resource, zerar: bool) -> R<()> {
+    /// Gera em cada uma das `saidas` (estado de acesso não ordenado) um quadro entre o
+    /// anterior e `quadro` (o novo, estado de leitura por shader fora de pixel), nos
+    /// instantes 1/(n+1), 2/(n+1)... (com pesos sem o instante, só uma: o meio).
+    /// `zerar`: a cena recomeçou, sem quadro anterior válido.
+    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, quadro: &ID3D12Resource, saidas: &[ID3D12Resource], zerar: bool) -> R<()> {
+        let n = if self.estado.lock().unwrap_or_else(|x| x.into_inner()).rede.tem_tempo() { saidas.len() } else { saidas.len().min(1) };
+        if n == 0 {
+            return Err("nenhum quadro para gerar".into());
+        }
         let host = crate::host::host().ok_or("sem host")?;
         let dev = &host.device;
         let mut est = self.estado.lock().unwrap_or_else(|x| x.into_inner());
@@ -223,14 +246,15 @@ impl Context {
         let [wf, hf] = self.imagem;
         let [w, h] = self.trab;
 
-        // Descritores deste quadro: C, A (o próprio C sem história) e a saída.
-        let vez = est.vez % RODIZIO;
-        est.vez = est.vez.wrapping_add(1);
+        // Descritores de cada quadro gerado: C, A (o próprio C sem história) e a saída.
         let inc = u64::from(unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) });
-        let base = u64::from(est.rede.extra + vez * 3);
         // SAFETY: o heap da rede.
         let (cpu0, gpu0) = unsafe { (est.rede.heap.GetCPUDescriptorHandleForHeapStart(), est.rede.heap.GetGPUDescriptorHandleForHeapStart()) };
-        let cpu = |k: u64| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + ((base + k) * inc) as usize };
+        let mut bases = Vec::with_capacity(n);
+        for _ in 0..n {
+            bases.push(u64::from(est.rede.extra + (est.vez % RODIZIO) * 3));
+            est.vez = est.vez.wrapping_add(1);
+        }
         let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: self.formato,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -243,16 +267,19 @@ impl Context {
             ..Default::default()
         };
         let anterior = if zerar { quadro } else { &est.anterior };
-        // SAFETY: lugares nossos do heap, que nenhuma lista na placa usa (rodízio).
-        unsafe {
-            dev.CreateShaderResourceView(quadro, Some(&srv), cpu(0));
-            dev.CreateShaderResourceView(anterior, Some(&srv), cpu(1));
-            dev.CreateUnorderedAccessView(saida, None, Some(&uav), cpu(2));
+        for (&base, saida) in bases.iter().zip(saidas) {
+            let cpu = |k: u64| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + ((base + k) * inc) as usize };
+            // SAFETY: lugares nossos do heap, que nenhuma lista na placa usa (rodízio).
+            unsafe {
+                dev.CreateShaderResourceView(quadro, Some(&srv), cpu(0));
+                dev.CreateShaderResourceView(anterior, Some(&srv), cpu(1));
+                dev.CreateUnorderedAccessView(saida, None, Some(&uav), cpu(2));
+            }
         }
-        let tabela = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + base * inc };
         let g = |n: u32| n.div_ceil(8);
         let rede = &est.rede;
-        let ligar = |k: [u32; 6], b: [&ID3D12Resource; 3]| {
+        let ligar = |k: [u32; 6], b: [&ID3D12Resource; 3], base: u64| {
+            let tabela = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + base * inc };
             // SAFETY: uma lista aberta, nossos objetos.
             unsafe {
                 list.SetDescriptorHeaps(&[Some(rede.heap.clone())]);
@@ -266,23 +293,25 @@ impl Context {
         };
 
         // 1) Reduzir C (e, sem história, também A e P).
-        ligar([wf, hf, w, h, zerar as u32, 0], [&rede.c, &rede.a, &rede.p]);
+        ligar([wf, hf, w, h, zerar as u32, 0], [&rede.c, &rede.a, &rede.p], bases[0]);
         // SAFETY: uma lista aberta.
         unsafe {
             list.SetPipelineState(&self.reduzir);
             list.Dispatch(g(w), g(h), 1);
         }
         uav_tudo(list);
-        // 2) A rede.
-        rede.gravar(list);
-        // 3) O quadro do meio em tamanho cheio.
-        ligar([wf, hf, w, h, 0, rede.tem_acabamento() as u32], [&rede.fl, &rede.mk, &rede.oh]);
-        // SAFETY: uma lista aberta.
-        unsafe {
-            list.SetPipelineState(&self.compor);
-            list.Dispatch(g(wf), g(hf), 1);
+        for (k, &base) in bases.iter().enumerate() {
+            // 2) A rede, no instante deste quadro.
+            rede.gravar(list, (k + 1) as f32 / (n + 1) as f32);
+            // 3) O quadro gerado em tamanho cheio.
+            ligar([wf, hf, w, h, 0, rede.tem_acabamento() as u32], [&rede.fl, &rede.mk, &rede.oh], base);
+            // SAFETY: uma lista aberta.
+            unsafe {
+                list.SetPipelineState(&self.compor);
+                list.Dispatch(g(wf), g(hf), 1);
+            }
+            uav_tudo(list);
         }
-        uav_tudo(list);
         // 4) C vira o quadro anterior em tamanho cheio.
         // SAFETY: uma lista aberta; o quadro em leitura e a nossa cópia em repouso.
         unsafe {

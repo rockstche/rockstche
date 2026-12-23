@@ -70,6 +70,12 @@ fn append_to_log(text: &str) {
     }
 }
 
+/// Writes something that would have been a crash to the crash log, and to the session's log.
+pub(crate) fn log_event(text: &str) {
+    tracing::warn!("{}", text.lines().next().unwrap_or_default());
+    append_to_log(text);
+}
+
 /// The title's last lines of debug output, kept for crash reports.
 static SAID: std::sync::Mutex<std::collections::VecDeque<String>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
@@ -268,7 +274,7 @@ fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
 }
 
 /// The general register numbered `n` as instructions encode it.
-fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
+pub(crate) fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
     match n & 15 {
         0 => &mut context.Rax,
         1 => &mut context.Rcx,
@@ -358,6 +364,11 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // a script's use of a reference to nothing: the title goes on
+    // SAFETY: the system passes valid exception pointers; the context is the faulting thread's.
+    if unsafe { crate::scriptguard::pass(&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.

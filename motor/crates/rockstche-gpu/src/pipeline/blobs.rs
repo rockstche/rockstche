@@ -659,6 +659,16 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
+thread_local! {
+    /// What the disk held for the pipeline this thread made last ([`source`]).
+    static SOURCE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("none asked for") };
+}
+
+/// What the disk held for the pipeline this thread made last.
+pub(crate) fn source() -> &'static str {
+    SOURCE.get()
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
@@ -685,6 +695,7 @@ pub(crate) fn pipeline(
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
+                    SOURCE.set("its blob, taken");
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -711,16 +722,19 @@ pub(crate) fn pipeline(
                              counts line has them by code"
                         );
                     }
+                    SOURCE.set("its blob, refused by the driver");
                     (format!("its blob refused: {e}"), true)
                 }
             }
         }
         Found::Absent => {
             COUNTS.absent.fetch_add(1, Relaxed);
+            SOURCE.set("no blob");
             ("no blob".to_owned(), false)
         }
         Found::Damaged => {
             COUNTS.damaged.fetch_add(1, Relaxed);
+            SOURCE.set("its blob, damaged");
             ("its blob damaged".to_owned(), true)
         }
     };

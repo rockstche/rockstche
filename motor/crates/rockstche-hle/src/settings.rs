@@ -361,7 +361,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
-        Target::TextureDetail | Target::FirstPerson | Target::MnkMouse | Target::MenuWindow | Target::FramePacing | Target::RayTracingOff => match text.trim() {
+        Target::TextureDetail | Target::FirstPerson | Target::MnkMouse | Target::MenuWindow | Target::ChimasUpscaler | Target::FramePacing | Target::RayTracingOff => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
@@ -425,6 +425,7 @@ fn ours(target: Target, value: Option<f64>) {
         })),
         Target::Exposure => rockstche_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Filter(k) => rockstche_gpu::planes::ask_filter(k, value.unwrap_or(0.0)),
+        Target::ChimasUpscaler => rockstche_gpu::chimasup::ask(value.is_some_and(|v| v >= 0.5)),
         Target::MenuWindow => rockstche_gpu::overlay::set_screen_window(value.is_some_and(|v| v >= 0.5)),
         Target::FramePacing => rockstche_gpu::frame::set_frame_pacing(value != Some(0.0)),
         Target::Borderless => rockstche_gpu::ask_borderless(value.map(|v| v >= 0.5)),
@@ -525,7 +526,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => rockstche_gpu::cardmem::texture_drop_status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
-        Target::DrawScale | Target::Language | Target::FirstPerson | Target::Filter(_) | Target::MenuWindow | Target::FramePacing | Target::MnkMouse | Target::Mouse(_) | Target::Pad(_) | Target::RayTracingOff | Target::Variable(_) | Target::Field { .. } | Target::OutputSize { .. } => {
+        Target::DrawScale | Target::Language | Target::FirstPerson | Target::Filter(_) | Target::MenuWindow | Target::ChimasUpscaler | Target::FramePacing | Target::MnkMouse | Target::Mouse(_) | Target::Pad(_) | Target::RayTracingOff | Target::Variable(_) | Target::Field { .. } | Target::OutputSize { .. } => {
             String::new()
         }
     }
@@ -864,7 +865,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Filter(_)
-            | Target::MenuWindow
+            | Target::MenuWindow | Target::ChimasUpscaler
             | Target::FramePacing
             | Target::Mouse(_)
             | Target::Pad(_)
@@ -917,7 +918,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Filter(_)
-            | Target::MenuWindow
+            | Target::MenuWindow | Target::ChimasUpscaler
             | Target::FramePacing
             | Target::Mouse(_)
             | Target::Pad(_)

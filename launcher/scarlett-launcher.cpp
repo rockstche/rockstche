@@ -155,7 +155,7 @@ constexpr GraphicSetting Settings[] = {
      "RTCHE_TEXTURAS", 1, {{L"2500 MB (mais leve)", "2500"}, {L"3000 MB", "3000"}, {L"3500 MB", "3500"}, {L"4000 MB", "4000"}, {L"4500 MB", "4500"}, {L"5000 MB", "5000"}, {L"Do jogo (6 GB, placas de 12 GB ou mais)", "jogo"}}},
     {L"Geração de quadros", L"Cria quadros entre os reais: mais FPS na tela, um pouco mais de atraso. FSR 4 FG só nas RX 9000. XeSS FG (a do Xbox) funciona em qualquer placa e usa o XeLL para reduzir o atraso.",
      "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"DLSS FG (RTX 40/50, teste)", "dlss"}, {L"XeSS FG 2× (com XeLL)", "xess2"}, {L"XeSS FG 3× (com XeLL)", "xess3"}, {L"XeSS FG 4× (com XeLL)", "xess4"},
-        {L"Chimas Gen (teste, IA própria)", "chimas"},
+        {L"Chimas Gen 2× (teste)", "chimas"}, {L"Chimas Gen 3× (teste)", "chimas3"},
         {L"Desligada", "0"}}},
     // The engine's ROCKSTCHE_SUBRENDER_WORKERS ("play" reads RTCHE_PARALELO). "Padrão": the engine
     // measures while playing and chooses at the next start.
@@ -473,7 +473,12 @@ void TakeGameChoices()
     // (FSR 3.1 chosen here stays while F10 only says "fsr", without a version of its own.)
     const auto fsrVersion = game("ROCKSTCHE_FSR_VERSION");
     const bool older = fsrVersion == "3.1" || (fsrVersion.empty() && own("RTCHE_UPSCALER") == "fsr31");
-    if (upscaler == "fsr" || upscaler == "dlss") set["RTCHE_UPSCALER"] = upscaler == "fsr" && older ? "fsr31" : upscaler;
+    if (upscaler == "fsr" || upscaler == "dlss") {
+        set["RTCHE_UPSCALER"] = upscaler == "fsr" && older ? "fsr31" : upscaler;
+    }
+    // Chimas Upscaler was a test's: what it left in the profile is FSR again.
+    if (own("RTCHE_UPSCALER") == "chimas" && !set.count("RTCHE_UPSCALER")) set["RTCHE_UPSCALER"] = "fsr";
+    if (saved.count("RTCHE_JOGO_ROCKSTCHE_CHIMAS_UPSCALER")) taken("ROCKSTCHE_CHIMAS_UPSCALER");
     if (!output.empty()) {
         if (std::any_of(std::begin(sizes), std::end(sizes), [&](const char* size) { return output == size; })) {
             set["RTCHE_RESOLUCAO"] = output;
@@ -523,14 +528,17 @@ void TakeGameChoices()
             // next opening makes its swap chain (before, it became FSR 3 here).
             const std::string xess = each == "3x" ? "xess3" : each == "4x" ? "xess4"
                                    : before.rfind("xess", 0) == 0 && each.empty() ? before : "xess2";
-            const std::string now = maker == "dlss" ? "dlss" : maker == "chimasnet" ? "chimas" : maker == "xess" ? xess
+            // Chimas Gen makes one or two (2x, 3x), an entry each; asked for 4x it makes 3x.
+            const std::string chimas = each == "3x" || each == "4x" ? "chimas3"
+                                     : before.rfind("chimas", 0) == 0 && each.empty() ? before : "chimas";
+            const std::string now = maker == "dlss" ? "dlss" : maker == "chimasnet" || (maker.empty() && before.rfind("chimas", 0) == 0) ? chimas : maker == "xess" ? xess
                                   : maker == "fsr" ? (before == "fsr4" ? "fsr4" : "fsr3") : was ? before : "fsr3";
             set["RTCHE_FG"] = now;
             taken("ROCKSTCHE_FRAME_GENERATOR");
-            if (each.empty() || each == "2x" || now.rfind("xess", 0) == 0) {
+            if (each.empty() || each == "2x" || now.rfind("xess", 0) == 0 || now.rfind("chimas", 0) == 0) {
                 taken("ROCKSTCHE_FRAME_GENERATION");
             } else {
-                FromF10["RTCHE_FG"] = std::wstring(now == "dlss" ? L"DLSS FG " : now == "chimas" ? L"Chimas Gen " : L"FSR FG ") +
+                FromF10["RTCHE_FG"] = std::wstring(now == "dlss" ? L"DLSS FG " : L"FSR FG ") +
                                       std::wstring(1, static_cast<wchar_t>(each[0])) + L"× (F10)";
             }
         }

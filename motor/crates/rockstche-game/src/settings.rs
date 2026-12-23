@@ -90,6 +90,9 @@ pub enum Target {
     MenuWindow,
     /// Even frames when the cap is not reached (`rockstche_gpu::frame` `set_frame_pacing`): 0 off, 1 on.
     FramePacing,
+    /// ROCKSTCHE's own network in FSR's place (`rockstche_gpu::chimasup`): 0 off, 1 on.
+    /// No setting names it for now: its picture is not good enough yet.
+    ChimasUpscaler,
     /// One switch over the title's ray tracing (`rockstche_hle::settings`
     /// `RT_OFF`): on, its ray-traced shadows are put off and its ray-tracing
     /// structures at their lowest, over what the other options say; off,
@@ -123,7 +126,7 @@ impl Target {
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::Filter(5) => Some("Iluminação"),
             Target::Filter(_) => Some("0"),
-            Target::MenuWindow => Some("off"),
+            Target::MenuWindow | Target::ChimasUpscaler => Some("off"),
             Target::FramePacing => Some("on"),
             Target::MnkMouse => Some("off"),
             Target::Mouse(4) => Some("off"),
@@ -158,6 +161,7 @@ impl Target {
             | Target::TrafficDensity
             | Target::Filter(_)
             | Target::MenuWindow
+            | Target::ChimasUpscaler
             | Target::FramePacing
             | Target::MnkMouse
             | Target::Mouse(_)

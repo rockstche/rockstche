@@ -62,6 +62,7 @@ pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
 mod chimasfg;
+pub mod chimasup;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;

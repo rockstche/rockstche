@@ -204,6 +204,7 @@ impl Drop for Runtime {
 /// The FSR side of a context the title made: the runtime's, if it made one.
 pub(crate) struct Context {
     runtime: Option<Arc<Runtime>>,
+    chimas: crate::chimasup::Upscaler,
 }
 
 /// Since the start: contexts made and destroyed, and refused.
@@ -270,7 +271,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
             "FSR: the title's upscaler context was not made: {why}; its dispatches record nothing and the output keeps \
              what it had"
         );
-        (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
+        (Context { runtime: None, chimas: Default::default() }, if result == ffx::OK { ffx::ERROR } else { result })
     };
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
@@ -338,7 +339,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         "FSR: the title's upscaler context made"
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
+    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })), chimas: Default::default() }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -434,11 +435,34 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             })
             .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
-        let mut result = None;
-        if missing.is_empty() {
+        let chimas = match (host[0], host[1], host[2], host[OUTPUT]) {
+            (Some(color), Some(depth), Some(motion), Some(output)) => ctx.chimas.dispatch(
+                list,
+                [color, depth, motion, output],
+                crate::chimasup::Frame {
+                    render: title.render,
+                    output: title.upscale,
+                    jitter: title.jitter,
+                    vectors_scale: title.vectors_scale,
+                    vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                    reset: title.reset != 0,
+                    depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+                    sharpness: crate::sharpen::strength(),
+                },
+            ),
+            _ => {
+                ctx.chimas.invalidate();
+                false
+            }
+        };
+        let mut result = chimas.then_some(ffx::OK);
+        if !chimas && missing.is_empty() {
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
+            if ctx.chimas.fsr_starts_again() {
+                d.reset = 1;
+            }
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
@@ -456,7 +480,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
-        } else {
+        } else if !chimas {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -474,7 +498,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.
-        list.hold(Box::new(runtime.clone()));
+        if !chimas {
+            list.hold(Box::new(runtime.clone()));
+        }
         if result != ffx::OK {
             once_failed("dispatching", result);
             return;
@@ -503,6 +529,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         );
     });
     if !ran {
+        ctx.chimas.invalidate();
         SKIPPED.fetch_add(1, Relaxed);
     }
     code

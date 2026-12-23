@@ -31,6 +31,7 @@ pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
+mod scriptguard;
 mod stacks;
 mod threads;
 mod thunks;

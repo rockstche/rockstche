@@ -240,7 +240,7 @@ pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
-        host.buffer_slot_freed(index);
+        host.buffer_slot_freed(index, !crate::slotfree::active());
     }
 }
 
@@ -259,7 +259,7 @@ pub fn view_slot_freed(handle: u64) {
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
+        && (host.keeps(index) || host.is_made(index) || host.is_buffer_slot(index))
     {
         mirror_now(handle);
     }
@@ -330,6 +330,18 @@ pub(crate) fn released(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Res
             let gone = std::mem::take(&mut *RELEASED.lock().unwrap_or_else(|e| e.into_inner()));
             if gone.is_empty() {
                 continue;
+            }
+            // Not while a list that may name one of the slots is recorded or in flight: three more
+            // frames begun, then every submission started by then finished. (As a world appears a
+            // frame takes seconds, longer than the sleep above.)
+            let pause = || std::thread::sleep(std::time::Duration::from_millis(50));
+            let frame = crate::frame::current();
+            while crate::frame::current() < frame.saturating_add(3) {
+                pause();
+            }
+            let stamp = crate::host::started();
+            while crate::host::finished() < stamp {
+                pause();
             }
             let _ = let_go_released(&gone);
             // (The slots' references were retired by the unmaking; these go now.)

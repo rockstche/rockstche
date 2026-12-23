@@ -149,6 +149,7 @@ impl Pending {
             return;
         }
         super::blobs::pipeline_key(&self.key);
+        let began = Instant::now();
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -191,6 +192,7 @@ impl Pending {
             }
             made = host();
         }
+        self.say_long(began.elapsed());
         let compute = made.is_some() && self.computes();
         if drawn && made.is_some() {
             KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -234,6 +236,35 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    /// Says a making of [`LONG_WAIT`] or more in play, and why it was one: what the disk held for it
+    /// (`super::blobs::source`). The first 32, then at each power of two.
+    fn say_long(&self, took: Duration) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if self.asked.load(Ordering::Relaxed) == u64::MAX || !long_in_play(took, holding_input()) {
+            return;
+        }
+        let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if nth <= 32 || nth.is_power_of_two() {
+            tracing::info!(
+                ms = took.as_millis() as u64,
+                from = super::blobs::source(),
+                drawn_before = !self.computes() && drawn_before(&self.key),
+                made_at_start = self.warmed.load(Ordering::Relaxed),
+                skipped_meanwhile = self.may_skip(),
+                shaders = ?self.shaders,
+                nth,
+                "pipeline: long in the making in play"
+            );
+        }
+    }
+
+    /// Whether a draw with it may be left out while it is made: an object of the world, or a quad
+    /// mask variant (its draw falls back to the base pipeline).
+    fn may_skip(&self) -> bool {
+        !self.lasting()
+            && (self.base.is_some() || self.graphics.as_deref().is_some_and(GraphicsState::is_depth_tested_geometry))
+    }
+
     /// Whether a `drawn` hold makes it before the title gets its input
     /// ([`hold_drawn`]): a graphics pipeline draws of earlier runs asked
     /// for, a compute pipeline dispatches of earlier runs asked for, and
@@ -257,7 +288,7 @@ impl Pending {
     /// decoration bake draws its characters' skin once, while it loads.
     fn lasting(&self) -> bool {
         self.computes()
-            || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            || self.shaders.iter().any(|s| s.shadow || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -651,7 +682,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // A culling program dropped leaves the indirect draws with another
             // frame's counts: trees and objects flicker ([`crate::cullfirst`]).
             wait_for(p, frame);
-        } else if !p.lasting()
+        } else if p.may_skip()
+            && !holding_input()
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
@@ -672,16 +704,25 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// Opt-in per-frame wait budget (`ROCKSTCHE_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// What a frame may wait for the pipelines of objects ([`Pending::may_skip`]): one read back from
+/// the disk takes 2 ms and is waited for; one the driver compiles anew takes 250 to 900 ms, and is
+/// drawn once the workers have it, with the game running meanwhile (every frame stood for it: an
+/// RX 9070 XT had over 100 such stops in a session).
+const OBJECT_WAIT: Duration = Duration::from_millis(12);
+
+/// The per-frame wait budget for objects' pipelines (`ROCKSTCHE_PIPELINE_WAIT_MS=<ms>`):
+/// [`OBJECT_WAIT`] unset; 0 waits for each however long.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("ROCKSTCHE_PIPELINE_WAIT_MS").ok().as_deref());
+        let budget = match std::env::var("ROCKSTCHE_PIPELINE_WAIT_MS") {
+            Ok(asked) => parse_wait_budget(Some(&asked)),
+            Err(_) => Some(OBJECT_WAIT),
+        };
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (ROCKSTCHE_PIPELINE_WAIT_MS)"
+                "pipelines: a frame waits this long for objects' pipelines being made, then draws without them (ROCKSTCHE_PIPELINE_WAIT_MS)"
             );
         }
         budget
@@ -2114,6 +2155,7 @@ mod tests {
             stage,
             hash: name.to_owned(),
             cull: false,
+            shadow: false,
             container: Vec::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),

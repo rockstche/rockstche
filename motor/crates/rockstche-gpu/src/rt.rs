@@ -217,6 +217,53 @@ fn ready() -> Option<&'static Ready> {
         .as_ref()
 }
 
+/// Frames without a dispatch that traces after which [`held`] holds the next ones back again.
+const HOLD_GAP: u64 = 30;
+
+/// Whether the dispatches that trace are held back now (dropped, as before [`Ready`]): for
+/// `ROCKSTCHE_RT_HOLD_FRAMES` frames (60 on an AMD card, 0 on others; 0 turns it off) from the first
+/// one that traces, and again from the first after [`HOLD_GAP`] frames with none (a loading screen).
+/// AMD cards were lost (0x887A0006) at the first frames that trace as the world appears, over empty
+/// and unbuilt structures alike, so [`drop_unbuilt`] does not cover it: it is those frames meeting
+/// the world's loading. The lighting is the same once they run. Adapted from another port of the
+/// same code, GPL-3.
+fn held() -> bool {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    let frames = *FRAMES.get_or_init(|| {
+        let asked = std::env::var("ROCKSTCHE_RT_HOLD_FRAMES").ok().and_then(|v| v.trim().parse().ok());
+        let n = asked.unwrap_or(if rockstche_shader::emit::host_is_amd_now() { 60 } else { 0 });
+        tracing::info!(
+            frames = n,
+            "host ray tracing: the first frames that trace after a stretch without are held back (ROCKSTCHE_RT_HOLD_FRAMES)"
+        );
+        n
+    });
+    static START: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    if frames == 0 {
+        return false;
+    }
+    let now = crate::frame::current();
+    let last = LAST.swap(now, Ordering::Relaxed);
+    if starts_again(last, now) {
+        START.store(now, Ordering::Relaxed);
+    }
+    now < START.load(Ordering::Relaxed).saturating_add(frames)
+}
+
+/// Whether a dispatch that traces in frame `now` is the first after a stretch without ([`held`]).
+fn starts_again(last: u64, now: u64) -> bool {
+    last == u64::MAX || now > last.saturating_add(HOLD_GAP)
+}
+
+#[cfg(test)]
+#[test]
+fn tracing_is_held_again_only_after_a_stretch_without() {
+    assert!(starts_again(u64::MAX, 0));
+    assert!(!starts_again(100, 100) && !starts_again(100, 130));
+    assert!(starts_again(100, 131));
+}
+
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
@@ -1624,6 +1671,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
     let ready = made();
+    if ready.is_some() && held() {
+        count(hash, P_DROPPED);
+        return None;
+    }
     let Some(ready) = ready else {
         count(hash, P_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2322,7 +2373,7 @@ impl Drop for Remake {
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() {
+    if made().is_none() || held() {
         count(hash, P_DROPPED);
         return false;
     }

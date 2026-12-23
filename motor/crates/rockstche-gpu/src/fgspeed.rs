@@ -27,6 +27,12 @@ const JUMP: f32 = 30.0;
 /// Samples further apart than this start the measure again.
 const GAP: Duration = Duration::from_millis(500);
 
+/// Whether `ROCKSTCHE_FG_PAUSE_SPEED` is given at all: Chimas Gen pauses only when it is.
+pub(crate) fn set() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var("ROCKSTCHE_FG_PAUSE_SPEED").is_ok_and(|v| !v.trim().is_empty()))
+}
+
 /// The threshold `ROCKSTCHE_FG_PAUSE_SPEED` asks for; `None`: never paused.
 pub(crate) fn threshold() -> Option<f32> {
     static THRESHOLD: OnceLock<Option<f32>> = OnceLock::new();

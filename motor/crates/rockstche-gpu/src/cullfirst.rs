@@ -29,6 +29,12 @@ pub(crate) fn program_name(container: &[u8]) -> Option<&str> {
     (at - start >= 4).then(|| std::str::from_utf8(&container[start..at]).ok()).flatten()
 }
 
+/// Whether a program draws the title's shadows, by its name: far cascades are drawn once and kept,
+/// so its pipeline is waited for, never skipped while it is made. Adapted from another port, GPL-3.
+pub(crate) fn shadow_container(container: &[u8]) -> bool {
+    program_name(container).is_some_and(|n| n.contains("Shadow"))
+}
+
 /// A program name without its group (`group:`) and its hash suffix (`_445ed429`).
 fn bare(name: &str) -> &str {
     let name = name.rsplit(':').next().unwrap_or(name);

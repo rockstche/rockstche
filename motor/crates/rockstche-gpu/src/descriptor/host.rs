@@ -1268,6 +1268,16 @@ impl HostHeap {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 
+    /// Whether host slot `index` has a view made in it.
+    pub(crate) fn is_made(&self, index: u32) -> bool {
+        self.made.get(index as usize).is_some_and(|m| m.load(std::sync::atomic::Ordering::Acquire) != 0)
+    }
+
+    /// Whether title slot `index` is among those holding buffer views.
+    pub(crate) fn is_buffer_slot(&self, index: u32) -> bool {
+        !self.sampler && self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
+    }
+
     /// Runs `f`, a write of a slot's record, under the lock every making
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
@@ -1348,13 +1358,16 @@ impl HostHeap {
     /// (`super::view_slot_freed`): if the slot is among those holding
     /// buffer views, the next [`HostHeap::buffer_changes`] gives it, as it
     /// does a slot written, and whatever looks at it then finds no view
-    /// there. Counted.
-    pub(crate) fn buffer_slot_freed(&self, index: u32) {
+    /// there. Counted. Without `change` (`crate::slotfree` holds the slot
+    /// back) it is given only as the slot returns (`super::view_slot_returning`).
+    pub(crate) fn buffer_slot_freed(&self, index: u32, change: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            if change {
+                self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            }
         }
     }
 
@@ -1767,6 +1780,11 @@ impl HostHeap {
         let current = if view.is_some() { key } else { 0 };
         if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
             return view;
+        }
+        // A freed slot keeps its view, what it holds and its stride until the lists in flight have
+        // run (`crate::slotfree`).
+        if view.is_none() && crate::slotfree::waits(handle) {
+            return None;
         }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the

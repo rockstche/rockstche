@@ -15,6 +15,9 @@ use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+#[path = "../chimasup/rede.rs"]
+pub(crate) mod upscaler;
+
 pub(crate) type R<T> = Result<T, String>;
 
 fn e<T>(r: windows::core::Result<T>, ctx: &str) -> R<T> {
@@ -27,6 +30,8 @@ pub struct Pesos {
     pub escalas: Vec<u32>,
     pub larguras: Vec<u32>,
     pub anterior: bool,
+    /// A rede recebe o instante do quadro inventado (o 3x: qualquer t entre A e C).
+    pub tempo: bool,
     pub rc: u32,
     pub refina: bool,
     tensores: HashMap<String, (Vec<u32>, u64)>,
@@ -42,7 +47,7 @@ impl Pesos {
         let n = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
         let txt = std::str::from_utf8(&bytes[12..12 + n]).map_err(|_| "texto dos pesos inválido")?;
         let dados = bytes[12 + n..].to_vec();
-        let mut p = Pesos { escalas: vec![], larguras: vec![], anterior: false, rc: 24, refina: false, tensores: HashMap::new(), dados };
+        let mut p = Pesos { escalas: vec![], larguras: vec![], anterior: false, tempo: false, rc: 24, refina: false, tensores: HashMap::new(), dados };
         for linha in txt.lines() {
             let c: Vec<&str> = linha.split_whitespace().collect();
             if c.is_empty() {
@@ -55,6 +60,7 @@ impl Pesos {
                         "scales" => p.escalas = lista(c[k + 1]),
                         "width" => p.larguras = lista(c[k + 1]),
                         "anterior" => p.anterior = c[k + 1] == "1",
+                        "tempo" => p.tempo = c[k + 1] == "1",
                         "rc" => p.rc = c[k + 1].parse().unwrap_or(24),
                         _ => {}
                     }
@@ -258,7 +264,14 @@ impl<'a> Grafo<'a> {
     }
 
     fn compilar(self, saida: F) -> R<(IDMLCompiledOperator, Vec<Option<(u64, u64)>>)> {
-        let F::N(ultimo) = saida else { return Err("grafo sem nós".into()) };
+        self.compilar_saidas(&[saida])
+    }
+
+    fn compilar_saidas(self, saidas: &[F]) -> R<(IDMLCompiledOperator, Vec<Option<(u64, u64)>>)> {
+        let out = saidas.iter().enumerate().map(|(i, &saida)| {
+            let F::N(no) = saida else { return Err("saída do grafo sem nó".to_owned()) };
+            Ok(DML_OUTPUT_GRAPH_EDGE_DESC { FromNodeIndex: no, FromNodeOutputIndex: 0, GraphOutputIndex: i as u32, Name: PCSTR::null() })
+        }).collect::<R<Vec<_>>>()?;
         let nos: Vec<DML_OPERATOR_GRAPH_NODE_DESC> = self
             .nos
             .iter()
@@ -275,16 +288,17 @@ impl<'a> Grafo<'a> {
             .iter()
             .map(|x| DML_GRAPH_EDGE_DESC { Type: DML_GRAPH_EDGE_TYPE_INTERMEDIATE, Desc: x as *const _ as *const c_void })
             .collect();
-        let out = DML_OUTPUT_GRAPH_EDGE_DESC { FromNodeIndex: ultimo, FromNodeOutputIndex: 0, GraphOutputIndex: 0, Name: PCSTR::null() };
-        let go = [DML_GRAPH_EDGE_DESC { Type: DML_GRAPH_EDGE_TYPE_OUTPUT, Desc: &out as *const _ as *const c_void }];
+        let go: Vec<_> = out.iter()
+            .map(|x| DML_GRAPH_EDGE_DESC { Type: DML_GRAPH_EDGE_TYPE_OUTPUT, Desc: x as *const _ as *const c_void })
+            .collect();
         let gd = DML_GRAPH_DESC {
             InputCount: self.entradas.len() as u32,
-            OutputCount: 1,
+            OutputCount: go.len() as u32,
             NodeCount: gnos.len() as u32,
             Nodes: gnos.as_ptr(),
             InputEdgeCount: ge.len() as u32,
             InputEdges: ge.as_ptr(),
-            OutputEdgeCount: 1,
+            OutputEdgeCount: go.len() as u32,
             OutputEdges: go.as_ptr(),
             IntermediateEdgeCount: gm.len() as u32,
             IntermediateEdges: gm.as_ptr(),
@@ -395,6 +409,7 @@ pub struct Rede {
     pub w: u32,
     pub h: u32,
     anterior: bool,
+    tempo: bool,
     refina: bool,
     escalas: Vec<Escala>,
     passos: Vec<Passo>,
@@ -434,7 +449,7 @@ impl Rede {
             return Err(format!("tamanho de trabalho {w}x{h} não é múltiplo de 32"));
         }
         let dml = criar_dml(dev)?;
-        let ext = if pesos.anterior { 3 } else { 0 };
+        let ext = if pesos.anterior { 3 } else { 0 } + u32::from(pesos.tempo);
 
         // Grafos: um por escala e o acabamento.
         let mut grafos = vec![];
@@ -598,7 +613,7 @@ impl Rede {
         // Shaders de ligação.
         let mut params = vec![D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-            Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 10 } },
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 12 } },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         }];
         for i in 0..8 {
@@ -634,6 +649,7 @@ impl Rede {
             w,
             h,
             anterior: pesos.anterior,
+            tempo: pesos.tempo,
             refina: pesos.refina,
             escalas,
             passos,
@@ -693,24 +709,31 @@ impl Rede {
         self.init = None;
     }
 
-    fn ligar(&self, list: &ID3D12GraphicsCommandList, k: &[u32; 10]) {
+    fn ligar(&self, list: &ID3D12GraphicsCommandList, k: &[u32; 12]) {
         unsafe {
             list.SetComputeRootSignature(&self.root);
-            list.SetComputeRoot32BitConstants(0, 10, k.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, 12, k.as_ptr().cast(), 0);
             for (i, r) in [&self.a, &self.c, &self.p, &self.fl, &self.mk, &self.xh, &self.oh, &self.saida].iter().enumerate() {
                 list.SetComputeRootUnorderedAccessView(1 + i as u32, r.GetGPUVirtualAddress());
             }
         }
     }
 
-    /// Grava a rede inteira: lê `a`, `c`, `p` e deixa o quadro do meio em `saida`.
-    pub fn gravar(&self, list: &ID3D12GraphicsCommandList) {
+    /// Se a rede recebe o instante (gera qualquer quadro entre A e C, não só o do meio).
+    pub fn tem_tempo(&self) -> bool {
+        self.tempo
+    }
+
+    /// Grava a rede inteira: lê `a`, `c`, `p` e deixa em `saida` o quadro do instante
+    /// `t` entre A (0) e C (1); sem o canal do instante, sempre o do meio.
+    pub fn gravar(&self, list: &ID3D12GraphicsCommandList, t: f32) {
         let (w, h) = (self.w, self.h);
         let ant = self.anterior as u32;
         let refina = self.refina as u32;
+        let (tem, tv) = (self.tempo as u32, ((t - 0.5) * 2.0).to_bits());
         let g = |n: u32, d: u32| n.div_ceil(d);
         for (k, es) in self.escalas.iter().enumerate() {
-            let kk = [w, h, es.w, es.h, es.s, (k == 0) as u32, ant, es.ow, es.oh, refina];
+            let kk = [w, h, es.w, es.h, es.s, (k == 0) as u32, ant, es.ow, es.oh, refina, tem, tv];
             self.ligar(list, &kk);
             unsafe {
                 list.SetPipelineState(&self.pso[0]);
@@ -729,7 +752,7 @@ impl Rede {
             }
             uav_tudo(list);
         }
-        let kk = [w, h, w, h, 1, 0, ant, w, h, refina];
+        let kk = [w, h, w, h, 1, 0, ant, w, h, refina, tem, tv];
         self.ligar(list, &kk);
         unsafe {
             list.SetPipelineState(&self.pso[2]);

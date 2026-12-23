@@ -11,6 +11,8 @@ cbuffer K : register(b0)
     uint anterior;    // 1 se a rede usa o quadro anterior P
     uint ow, oh;      // tamanho da saída do bloco
     uint refina;      // 1 se há acabamento
+    uint tempo;       // 1 se a rede recebe o instante (3x)
+    float tv;         // o canal do instante: (t - 0,5) * 2 (0 no meio)
 };
 
 RWByteAddressBuffer A : register(u0);
@@ -57,13 +59,13 @@ float3 px(RWByteAddressBuffer img, uint x, uint y)
 
 // Os canais que a escala vê num pixel inteiro (X, Y) do tamanho de trabalho.
 // Primeira escala: a, c, [p]. Demais: a, c, wa, wc, mov/8, máscara, [p].
-void canais(uint X, uint Y, out float v[20])
+void canais(uint X, uint Y, out float v[21])
 {
     uint i = Y * W + X;
     float3 a = px(A, X, Y), c = px(C, X, Y);
     v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = c.x; v[4] = c.y; v[5] = c.z;
     uint n = 6;
-    [unroll] for (uint z = 6; z < 20; z++) v[z] = 0;
+    [unroll] for (uint z = 6; z < 21; z++) v[z] = 0;
     if (!primeiro)
     {
         float f0 = ld(FL, i), f1 = ld(FL, W * H + i), f2 = ld(FL, 2 * W * H + i), f3 = ld(FL, 3 * W * H + i);
@@ -79,23 +81,32 @@ void canais(uint X, uint Y, out float v[20])
         // n é 6 ou 17: escrever nos dois lugares possíveis sem índice dinâmico
         if (n == 6) { v[6] = p.x; v[7] = p.y; v[8] = p.z; }
         else { v[17] = p.x; v[18] = p.y; v[19] = p.z; }
+        n += 3;
+    }
+    // O instante vem depois de tudo (como no treino: [p] e depois t).
+    if (tempo)
+    {
+        if (n == 6) v[6] = tv;
+        else if (n == 9) v[9] = tv;
+        else if (n == 17) v[17] = tv;
+        else v[20] = tv;
     }
 }
 
-uint ncanais() { return (primeiro ? 6 : 17) + (anterior ? 3 : 0); }
+uint ncanais() { return (primeiro ? 6 : 17) + (anterior ? 3 : 0) + (tempo ? 1 : 0); }
 
 // Uma posição da entrada da escala lida do tamanho de trabalho (bilinear como o
 // F.interpolate do PyTorch, align_corners=False, sem antisserrilhado).
-void reduzido(uint x, uint y, out float v[20])
+void reduzido(uint x, uint y, out float v[21])
 {
     if (s == 1) { canais(x, y, v); return; }
     float sx = max((x + 0.5) * s - 0.5, 0.0), sy = max((y + 0.5) * s - 0.5, 0.0);
     uint x0 = (uint)sx, y0 = (uint)sy;
     float lx = sx - x0, ly = sy - y0;
     uint x1 = min(x0 + 1, W - 1), y1 = min(y0 + 1, H - 1);
-    float a[20], b[20], c[20], d[20];
+    float a[21], b[21], c[21], d[21];
     canais(x0, y0, a); canais(x1, y0, b); canais(x0, y1, c); canais(x1, y1, d);
-    [unroll] for (uint z = 0; z < 20; z++)
+    [unroll] for (uint z = 0; z < 21; z++)
         v[z] = (a[z] * (1 - lx) + b[z] * lx) * (1 - ly) + (c[z] * (1 - lx) + d[z] * lx) * ly;
 }
 
@@ -105,7 +116,7 @@ void entrada(uint3 t : SV_DispatchThreadID)
 {
     uint x = t.x * 2, y = t.y;
     if (x >= w || y >= h) return;
-    float v0[20], v1[20];
+    float v0[21], v1[21];
     reduzido(x, y, v0);
     reduzido(x + 1, y, v1);
     uint n = ncanais();
@@ -152,7 +163,7 @@ void mistura(uint3 t : SV_DispatchThreadID)
 {
     uint x = t.x * 2, Y = t.y;
     if (x >= W || Y >= H) return;
-    float v[2][20];
+    float v[2][21];
     [unroll] for (uint k = 0; k < 2; k++)
     {
         uint X = x + k, i = Y * W + X;
@@ -163,12 +174,14 @@ void mistura(uint3 t : SV_DispatchThreadID)
         float3 base = wa * m + wc * (1 - m);
         st(BF, i, base.x); st(BF, W * H + i, base.y); st(BF, 2 * W * H + i, base.z);
         float3 p = anterior ? px(P, X, Y) : float3(0, 0, 0);
-        float q[20] = { a.x, a.y, a.z, c.x, c.y, c.z, wa.x, wa.y, wa.z, wc.x, wc.y, wc.z,
-                        f0 / 8, f1 / 8, f2 / 8, f3 / 8, m, p.x, p.y, p.z };
+        float q[21] = { a.x, a.y, a.z, c.x, c.y, c.z, wa.x, wa.y, wa.z, wc.x, wc.y, wc.z,
+                        f0 / 8, f1 / 8, f2 / 8, f3 / 8, m, p.x, p.y, p.z, tv };
+        // Sem o quadro anterior, o instante vem logo depois da máscara.
+        if (!anterior) q[17] = tv;
         v[k] = q;
     }
     if (!refina) return;
-    uint n = 17 + (anterior ? 3 : 0);
+    uint n = 17 + (anterior ? 3 : 0) + (tempo ? 1 : 0);
     for (uint z = 0; z < n; z++)
     {
         uint i = z * W * H + Y * W + x;

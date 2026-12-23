@@ -187,6 +187,12 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// Whether it draws the world's objects: depth tested, with colour targets. A draw of one may
+    /// be left out for the frames its pipeline takes. Depth-only passes (shadow maps, kept for many
+    /// frames) and passes over the whole picture may not. Adapted from another port, GPL-3.
+    pub(crate) fn is_depth_tested_geometry(&self) -> bool {
+        self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN && self.targets.NumRenderTargets > 0
+    }
     /// The host's depth bias: the title's, scaled for 16-bit depth hosted as 24-bit. Either the
     /// rasterizer or the depth format may come first in the stream.
     fn scale_bias(&mut self) {
