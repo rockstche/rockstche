@@ -3172,6 +3172,59 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// The build flags of a structure for the way it is used: a top level, built again every frame, is
+/// built fast; a bottom level that is never updated is built for the rays, which cross it for as
+/// long as it lives. One with updates keeps the title's flags. Adapted from another port of the
+/// same code, GPL-3.
+fn chosen_flags(top: bool, flags: u32, fast_top: bool, static_trace: bool) -> u32 {
+    const UPDATE: u32 = 0x1 | 0x20;
+    const FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    const FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    if top {
+        if fast_top { (flags & !FAST_TRACE) | FAST_BUILD } else { flags }
+    } else if static_trace && flags & UPDATE == 0 {
+        (flags & !FAST_BUILD) | FAST_TRACE
+    } else {
+        flags
+    }
+}
+
+/// [`chosen_flags`] with `ROCKSTCHE_RT_FAST_BUILD_TLAS` and `ROCKSTCHE_RT_PREFER_STATIC_TRACE` (on
+/// unless 0); the sizes asked for and the builds go through here alike. The first structure of each
+/// kind is said with the title's flags.
+fn build_flags(top: bool, flags: u32) -> u32 {
+    static ON: OnceLock<[bool; 2]> = OnceLock::new();
+    let on = |name| std::env::var(name).map_or(true, |v| v.trim() != "0");
+    let [fast_top, static_trace] =
+        *ON.get_or_init(|| [on("ROCKSTCHE_RT_FAST_BUILD_TLAS"), on("ROCKSTCHE_RT_PREFER_STATIC_TRACE")]);
+    let chosen = chosen_flags(top, flags, fast_top, static_trace);
+    static SAID: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
+    let kind = if top { 0 } else if flags & 0x21 == 0 { 1 } else { 2 };
+    SAID[kind].call_once(|| {
+        tracing::info!(
+            structure = ["top level", "bottom level never updated", "bottom level with updates"][kind],
+            title = format_args!("{flags:#x}"),
+            built_with = format_args!("{chosen:#x}"),
+            "host ray tracing: build flags (ROCKSTCHE_RT_FAST_BUILD_TLAS, ROCKSTCHE_RT_PREFER_STATIC_TRACE)"
+        );
+    });
+    chosen
+}
+
+#[cfg(test)]
+#[test]
+fn structures_are_built_for_the_way_they_are_used() {
+    // 1 updates, 2 compaction, 4 fast trace, 8 fast build, 0x20 an update.
+    assert_eq!(chosen_flags(true, 0x4, true, true), 0x8);
+    assert_eq!(chosen_flags(true, 0x4, false, true), 0x4);
+    assert_eq!(chosen_flags(false, 0x2 | 0x8, true, true), 0x2 | 0x4);
+    assert_eq!(chosen_flags(false, 0, true, true), 0x4);
+    assert_eq!(chosen_flags(false, 0x8, true, false), 0x8);
+    for updated in [0x1 | 0x8, 0x1 | 0x8 | 0x20] {
+        assert_eq!(chosen_flags(false, updated, true, true), updated);
+    }
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -3187,7 +3240,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(build_flags(top, flags) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {

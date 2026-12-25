@@ -686,7 +686,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             && !holding_input()
             && let Some(budget) = pipeline_wait_budget()
         {
-            wait_budgeted(p, frame, budget);
+            // Only in the frame that first asks: one still in the driver after that takes many
+            // frames more, and each waiting again held the game under 60 fps until it was made.
+            // A quad mask variant is not waited for: its draw has the base pipeline.
+            if waits_in(p.base.is_some(), p.asked.load(Ordering::Relaxed), frame) {
+                wait_budgeted(p, frame, budget);
+            }
         } else if waits_for_all() {
             wait_for(p, frame);
         } else {
@@ -697,6 +702,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Whether the title's thread waits, within the frame's budget, for an object's pipeline first
+/// asked for in frame `asked` ([`ready`]).
+fn waits_in(quad_variant: bool, asked: u64, frame: u64) -> bool {
+    !quad_variant && asked == frame
+}
+
+#[cfg(test)]
+#[test]
+fn an_object_is_waited_for_in_its_first_frame_only() {
+    assert!(waits_in(false, 7, 7));
+    assert!(!waits_in(false, 7, 8) && !waits_in(true, 7, 7));
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {

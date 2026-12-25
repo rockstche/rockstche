@@ -2085,6 +2085,16 @@ fn create() -> windows::core::Result<Host> {
         };
         let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
         rockstche_shader::emit::set_host_rdna2(rdna2);
+        let forms = crate::killsafe::forms(is_amd, generation);
+        rockstche_shader::emit::set_host_slot_kinds(forms.slot_kinds);
+        rockstche_shader::emit::set_host_kills_go_on(forms.kills_go_on);
+        if forms.slot_kinds || forms.kills_go_on {
+            tracing::info!(
+                slot_kinds = forms.slot_kinds,
+                kills_go_on = forms.kills_go_on,
+                "shader translation: loads through the view heap only of the slot's own kind (ROCKSTCHE_SLOT_KINDS), killed pixels go on to the export (ROCKSTCHE_KILLS_GO_ON)"
+            );
+        }
         if is_amd {
             let driver = adapter
                 .as_ref()

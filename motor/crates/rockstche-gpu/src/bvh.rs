@@ -316,3 +316,36 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
         if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
     );
 }
+
+/// Whether a program is one of the two that gather over the far structure (`Primary_` and
+/// `IrradianceCache_GatherVBuffer_WithFar`) and traces the host's structures on a card that is not
+/// NVIDIA's: a full wait is recorded before and after it (`ROCKSTCHE_GATHER_BARRIERS`: 0 never,
+/// 1 on every card). An RX 9070 XT was lost (0x887A0006) inside the first of them entering the
+/// city. Adapted from another port of the same code, GPL-3.
+pub(crate) fn gather_waits(hash: &str, traces: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !traces || !far_gather(hash) {
+        return false;
+    }
+    *ON.get_or_init(|| {
+        let on = match std::env::var("ROCKSTCHE_GATHER_BARRIERS").ok().as_deref().map(str::trim) {
+            Some("0") => false,
+            Some("1") => true,
+            _ => !rockstche_shader::emit::host_nvidia(),
+        };
+        tracing::info!(on, "host ray tracing: full waits around the two far-structure gathers (ROCKSTCHE_GATHER_BARRIERS)");
+        on
+    })
+}
+
+fn far_gather(hash: &str) -> bool {
+    matches!(hash, "3592426e3e9142d8" | "b58eb3ca6ee46427")
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_far_gathers_that_trace_wait() {
+    assert!(far_gather("3592426e3e9142d8") && far_gather("b58eb3ca6ee46427"));
+    assert!(!far_gather("e8c962358d862e3f"));
+    assert!(!gather_waits("3592426e3e9142d8", false) && !gather_waits("e8c962358d862e3f", true));
+}

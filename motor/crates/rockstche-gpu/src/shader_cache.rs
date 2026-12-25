@@ -131,6 +131,15 @@ fn host_values(hash: &mut blake3::Hasher) {
         hash.update(value.as_bytes());
         hash.update(&[0]);
     }
+    // And the forms of an RX 9000 or 6000 card (`crate::killsafe::forms`): nothing on the others.
+    for (on, name) in [
+        (rockstche_shader::emit::slot_kinds(), b"slot_kinds\0".as_slice()),
+        (rockstche_shader::emit::kills_go_on(), b"kills_go_on\0".as_slice()),
+    ] {
+        if on {
+            hash.update(name);
+        }
+    }
     hash.update(&rockstche_shader::emit::shader_opt().to_le_bytes());
 }
 

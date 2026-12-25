@@ -2506,7 +2506,86 @@ pub fn bvh_fences_enabled() -> bool {
     }
 }
 
+/// A switch that is on on AMD hosts and off on the others unless `value` says.
+pub(crate) fn amd_switch(value: Option<&str>, is_amd: bool) -> bool {
+    match value.map(str::trim) {
+        Some("1" | "on") => true,
+        Some("0" | "off") => false,
+        _ => is_amd,
+    }
+}
+
+/// `ROCKSTCHE_COHERENT_VIEWS`: the writable views of a compute program that hands data
+/// between its threads over group barriers are globally coherent. The console runs a group
+/// on one compute unit; an AMD host may run it on two, each with a vector cache of its own,
+/// and one half then reads what the other had not written back yet: grain and trails. On by
+/// default on AMD hosts. Adapted from another port of the same code, GPL-3.
+pub fn coherent_views() -> bool {
+    amd_switch(std::env::var("ROCKSTCHE_COHERENT_VIEWS").ok().as_deref(), host_is_amd())
+}
+
+/// `ROCKSTCHE_COMPUTE_WAVE32`: a compute program that runs the same in waves of any size asks
+/// an AMD host for waves of 32. Left open, the driver takes 64, without the card's two
+/// operations at a time (RX 7000 and 9000) and with half the registers. Not a console wave64
+/// program with group memory. On by default on AMD hosts. Adapted from another port of the
+/// same code, GPL-3.
+pub fn compute_wave32() -> bool {
+    amd_switch(std::env::var("ROCKSTCHE_COMPUTE_WAVE32").ok().as_deref(), host_is_amd())
+}
+
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_KILLS_GO_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_SLOT_KINDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host's pixel programs go on past their kills
+/// ([`with_kills_going_on`]): the form of RX 9000 cards.
+pub fn set_host_kills_go_on(on: bool) {
+    HOST_KILLS_GO_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_kills_go_on`] said so.
+pub fn kills_go_on() -> bool {
+    HOST_KILLS_GO_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the translator (and the host's stride table) whether a load through a slot of the view
+/// heap is made only where the slot holds a view of its kind
+/// ([`super::shader::SLOT_STRIDE_CBV`]).
+pub fn set_host_slot_kinds(on: bool) {
+    HOST_SLOT_KINDS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`slot_kinds`] as given.
+    pub(super) static TEST_SLOT_KINDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether [`set_host_slot_kinds`] said so.
+pub fn slot_kinds() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SLOT_KINDS.get() {
+        return on;
+    }
+    HOST_SLOT_KINDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+thread_local! {
+    /// See [`with_kills_going_on`].
+    static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with every lane of a pixel program going on past its kills ([`Lower::quad_live`]
+/// taken as true everywhere): no lane asks its quad and none leaves at the kill, the killed ones
+/// run on until the export, which discards them. The lanes that go on keep their quad partners, so
+/// what they sample past the kill has its derivatives.
+/// Adapted from another port of the same code, GPL-3.
+pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
+    let was = KILLS_GO_ON.replace(true);
+    let r = f();
+    KILLS_GO_ON.set(was);
+    r
+}
 
 /// Tells the translator whether the host GPU is AMD RDNA 2 under Windows: an RX 6000 card by its
 /// PCI device id, or an AMD card the host's table does not know whose driver reports no byte
@@ -3149,6 +3228,13 @@ impl<'a> Lower<'a> {
             s.flags |= flags::EARLY_DEPTH;
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
+        if matches!(x.native.stage, HwStage::Cs) && coherent_views() {
+            let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+            let memory = |i: &Inst| matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. });
+            s.coherent_views = insts().any(|i| i.name() == "s_barrier")
+                && insts().any(|i| memory(i) && i.name().contains("load"))
+                && insts().any(|i| memory(i) && (i.name().contains("store") || i.name().contains("atomic")));
+        }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
@@ -3336,6 +3422,8 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+            } else if compute_wave32() && (s.lds_dwords == 0 || !x.native.wave64) {
+                s.wave_size = Some(32);
             }
         }
         let mut no_barrier = HashSet::new();
@@ -7223,6 +7311,13 @@ impl<'a> Lower<'a> {
         if !self.s.pixel || at != Some(self.cur_ir) {
             return Ok(t);
         }
+        if KILLS_GO_ON.get() {
+            // ([`with_kills_going_on`]: no lane asks its quad)
+            if self.quad_live_on.insert(v) {
+                LIVE_QUADS.with(|n| n.set([n.get()[0], n.get()[1] + 1]));
+            }
+            return Ok(t);
+        }
         let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
         let live = self.x.st.masks.get(&v).copied();
         let (true, Some(live)) = (whole.as_ref().is_some_and(|w| w[self.cur_ir]), live) else {
@@ -8933,14 +9028,17 @@ impl<'a> Lower<'a> {
         // it passed no meshlet and every indirect mesh draw ran empty.
         // The host's table of strides by heap slot tells a buffer view
         // (not 0) from anything else, which is still read as a constant
-        // buffer; only the load that fits the slot runs.
+        // buffer; only the load that fits the slot runs. Where the host marks
+        // the constant buffers too (`slot_kinds`), a slot that holds neither (a
+        // texture, nothing) is not read at all: read as a constant buffer it
+        // faults on AMD's RDNA cards.
         let picked = match kind {
             None => self.slot_stride(src)?,
             Some(_) => None,
         };
         if let Some(stride) = picked {
             let zero = self.s.m.i32(0);
-            let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+            let is_buffer = self.slot_is_buffer(stride);
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
@@ -8969,7 +9067,8 @@ impl<'a> Lower<'a> {
                 raw.push((x, zero));
             }
             let raw = self.end_guarded(at, &raw);
-            let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
+            let constants = if slot_kinds() { self.s.m.i32(super::shader::SLOT_STRIDE_CBV) } else { zero };
+            let other = self.s.m.cmp(self.cur, pred::EQ, stride, constants);
             let at = self.begin_guarded(Some(other));
             let h = self.handle(site, src, false, (13, 0x1_0000))?;
             let mut both = Vec::new();
@@ -10410,6 +10509,31 @@ impl<'a> Lower<'a> {
             self.s.m.cmp(c, pred::NE, x, zero)
         });
         Ok(Some((int, signed)))
+    }
+
+    /// Whether the heap slot whose stride word is `stride` ([`Self::slot_stride`]) holds a
+    /// buffer view, in the current block.
+    fn slot_is_buffer(&mut self, stride: V) -> V {
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let some = self.s.m.cmp(c, pred::NE, stride, zero);
+        if !slot_kinds() {
+            return some;
+        }
+        let constants = self.s.m.i32(super::shader::SLOT_STRIDE_CBV);
+        let other = self.s.m.cmp(c, pred::NE, stride, constants);
+        self.s.m.bin(c, Bin::And, some, other)
+    }
+
+    /// `guard`, and that the slot of a raw load through the view heap holds a buffer
+    /// ([`slot_kinds`]); `None` where the load needs no such check.
+    fn load_guard(&mut self, guard: Option<V>, stride: Option<V>) -> Option<V> {
+        let stride = stride.filter(|_| slot_kinds())?;
+        let is_buffer = self.slot_is_buffer(stride);
+        Some(match guard {
+            Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
+            None => is_buffer,
+        })
     }
 
     /// The host's dword for the buffer view `src` names, if the program
@@ -14591,7 +14715,8 @@ impl<'a> Lower<'a> {
                 None => off,
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
-            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let checked = if store || uav || typed || used.is_some() { None } else { self.load_guard(guard, heap_stride) };
+            let h = if checked.is_some() { None } else { Some(self.handle(site, src, false, (11 | u, 0))?) };
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -14603,6 +14728,12 @@ impl<'a> Lower<'a> {
             let k8 = self.s.m.i32(8);
             let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
             if !store {
+                let at = checked.map(|g| self.begin_guarded(Some(g)));
+                let h = match h {
+                    Some(h) => h,
+                    None => self.handle(site, src, false, (11 | u, 0))?,
+                };
+                let c = self.cur;
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
                 let dword = |l: &mut Self, at: V| {
@@ -14631,12 +14762,16 @@ impl<'a> Lower<'a> {
                     x = self.s.m.bin(c, Bin::Shl, x, up);
                     x = self.s.m.bin(c, Bin::AShr, x, up);
                 }
+                if let Some(at) = at {
+                    x = self.end_guarded(at, &[(x, zero)])[0];
+                }
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
+            let h = h.expect("made above for a store");
             let d = data.as_ref().ok_or("buffer store data")?;
             let v = self.vgprs(inst, d, 1)?[0];
             let v = self.s.m.bin(c, Bin::And, v, ones);
@@ -14843,6 +14978,42 @@ impl<'a> Lower<'a> {
                 return Err("a buffer result");
             };
             for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
+        // Through a slot of the view heap that holds no buffer, a raw load gives 0 and is not
+        // made ([`slot_kinds`]).
+        if !typed
+            && !uav
+            && used.is_none()
+            && index.is_none()
+            && !d16
+            && !halves
+            && let Some(checked) = self.load_guard(guard, heap_stride)
+        {
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            let at = self.begin_guarded(Some(checked));
+            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let mask = self.s.m.i8((1u8 << count) - 1);
+            let (align, zero) = (self.s.m.i32(4), self.s.m.i32(0));
+            let b = self.cur;
+            let r = self.s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, off, iu, mask, align],
+            );
+            let mut loaded = Vec::new();
+            for k in 0..count {
+                let x = self.s.m.extract(b, r, k);
+                loaded.push((self.as_int(x), zero));
+            }
+            for (k, x) in self.end_guarded(at, &loaded).into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
