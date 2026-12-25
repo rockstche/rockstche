@@ -4111,10 +4111,6 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        let gather = gather_waits(p);
-        if gather {
-            crate::barriers::sync_wait(list);
-        }
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -4133,9 +4129,6 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
-        }
-        if gather {
-            crate::barriers::sync_wait(list);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -6718,10 +6711,6 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
-        let gather = kind == DISPATCH && gather_waits(p);
-        if gather {
-            crate::barriers::sync_wait(list);
-        }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -6744,9 +6733,6 @@ impl State {
                 )
             }
         };
-        if gather {
-            crate::barriers::sync_wait(list);
-        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -7676,9 +7662,4 @@ mod tests {
         drop(guard);
         forget_heap_at(kept);
     }
-}
-
-/// Whether compute pipeline `p` runs between full waits (`crate::bvh::gather_waits`).
-fn gather_waits(p: &HostPipeline) -> bool {
-    p.stages.first().is_some_and(|stage| crate::bvh::gather_waits(&stage.shader.hash, stage.plan.structures))
 }

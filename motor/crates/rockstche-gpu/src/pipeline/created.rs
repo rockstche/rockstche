@@ -966,66 +966,6 @@ mod tests {
         std::fs::write(out, found.into_iter().map(|h| h + "\n").collect::<String>()).unwrap();
     }
 
-    /// Every listed program translated as on an RX 7000 card, then in the forms of an RX 9000 one
-    /// (`crate::killsafe::forms`): each that translated still does, none asks its quad, and those
-    /// without a kill or a load through the view heap come out byte for byte as they were.
-    #[test]
-    #[ignore = "offline: ROCKSTCHE_LIST_BENCH_DIR is a private, populated pipeline cache"]
-    fn every_listed_program_translates_in_the_forms_of_an_rx_9000() {
-        use rockstche_shader::emit::{
-            live_quad_kills, live_quads_lowered, set_host_amd, set_host_kills_go_on, set_host_max_wave, set_host_slot_kinds, translate,
-        };
-        let Some(dir) = std::env::var_os("ROCKSTCHE_LIST_BENCH_DIR") else { return };
-        set_host_amd(true);
-        set_host_max_wave(64);
-        let bytes = std::fs::read(std::path::PathBuf::from(dir).join(SHADERS_FILE)).unwrap();
-        let stored = ListedShaders::new(&bytes);
-        let forms = |on: bool| {
-            set_host_kills_go_on(on);
-            set_host_slot_kinds(on);
-        };
-        // (the forms are the whole process's, so one pass a form, each over eight threads)
-        let programs: Vec<(String, Vec<u8>)> = stored.0.iter().map(|(h, (_, c, _))| (h.to_string(), c.to_vec())).collect();
-        let pass = |on: bool| {
-            forms(on);
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let done = std::sync::Mutex::new(vec![None; programs.len()]);
-            std::thread::scope(|threads| {
-                for _ in 0..8 {
-                    threads.spawn(|| {
-                        while let Some((i, (_, container))) = {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            programs.get(i).map(|p| (i, p))
-                        } {
-                            let made = translate(container).map(|s| blake3::hash(&s.dxil)).map_err(|e| format!("{e:?}"));
-                            let quads = if made.is_ok() && live_quad_kills(container) != 0 { live_quads_lowered() } else { [0, 0] };
-                            done.lock().unwrap()[i] = Some((made, quads));
-                        }
-                    });
-                }
-            });
-            done.into_inner().unwrap()
-        };
-        let (before, after) = (pass(false), pass(true));
-        let (mut same, mut changed, mut lost, mut going_on, mut asking) = (0, 0, Vec::new(), 0, Vec::new());
-        for (((short, _), before), after) in programs.iter().zip(before).zip(after) {
-            let (Some((Ok(before), _)), Some((after, [asked, on]))) = (before, after) else { continue };
-            match after {
-                Err(e) => lost.push(format!("{short}: {e}")),
-                Ok(after) => {
-                    going_on += usize::from(on != 0);
-                    if asked != 0 {
-                        asking.push(short.clone());
-                    }
-                    if before == after { same += 1 } else { changed += 1 }
-                }
-            }
-        }
-        println!("programs={} same={same} changed={changed} going on past a kill={going_on} asking their quad={} lost={}", stored.0.len(), asking.len(), lost.len());
-        assert!(lost.is_empty(), "{lost:?}");
-        assert!(asking.is_empty(), "{asking:?}");
-    }
-
     #[test]
     #[ignore = "offline timing: ROCKSTCHE_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn compare_listed_shader_resolution() {

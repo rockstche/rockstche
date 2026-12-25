@@ -1396,12 +1396,7 @@ impl HostHeap {
         // bits); readers of the stride mask them off. Written only where
         // the word changed (`ROCKSTCHE_OPT_VIEW_MIRROR`), marks included.
         let kind = view.map_or(0, view_kind);
-        let stride_val = match view {
-            Some(View::Constant(..)) if stride.is_none() && rockstche_shader::emit::slot_kinds() => {
-                rockstche_shader::emit::SLOT_STRIDE_CBV
-            }
-            _ => stride.unwrap_or(0) | kind,
-        };
+        let stride_val = stride.unwrap_or(0) | kind;
         if let Some((_, _, data)) = &self.strides
             && index < rockstche_shader::emit::SLOT_STRIDES_COUNT
         {
