@@ -49,6 +49,15 @@ pub const REVISIONS: &[(&str, u32)] = &[
     // AMD: a scalar descriptor joined after a per-lane skip made non-uniform, not widened
     // (`lower::Lower::split_join`).
     ("amd_split_joins", 1),
+    // Loads through the view heap only where the slot holds a view of their kind
+    // (`lower::slot_kinds`).
+    ("slot_kinds", 1),
+    // Pixel programs that go on past their kills (`lower::kills_go_on`).
+    ("kills_go_on", 1),
+    // AMD: coherent views of programs with group barriers (`lower::coherent_views`).
+    ("coherent_views", 1),
+    // AMD: waves of 32 for compute programs of any wave size (`lower::compute_wave32`).
+    ("compute_wave32", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -64,6 +73,10 @@ fn takes(name: &str) -> bool {
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
         "amd_split_joins" => lower::host_is_amd(),
+        "slot_kinds" => lower::slot_kinds(),
+        "kills_go_on" => lower::kills_go_on(),
+        "coherent_views" => lower::coherent_views(),
+        "compute_wave32" => lower::compute_wave32(),
         _ => true,
     }
 }

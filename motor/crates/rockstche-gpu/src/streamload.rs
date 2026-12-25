@@ -170,6 +170,15 @@ pub fn read(bytes: u64) {
     BYTES.fetch_add(bytes, Relaxed);
 }
 
+/// Bytes read so far, and presented frames so far that drew next to nothing (a
+/// loading screen's: the map and the pause menu draw a hundred and more).
+pub(crate) fn loaded() -> [u64; 2] {
+    [BYTES.load(Relaxed), BARE.load(Relaxed)]
+}
+
+static BARE: AtomicU64 = AtomicU64::new(0);
+const BARE_DRAWS: u64 = 32;
+
 /// A read could not start: the staging room was taken.
 pub fn refused() {
     REFUSED.fetch_add(1, Relaxed);
@@ -265,6 +274,9 @@ const MOST_LINES: u32 = 400;
 impl Stutters {
     /// After each presented frame: a line for one that took [`LONG_MS`] or more.
     pub(crate) fn frame(&mut self, took: std::time::Duration, draws: u64) {
+        if draws <= BARE_DRAWS {
+            BARE.fetch_add(1, Relaxed);
+        }
         let now = [
             SUBMIT_WAIT_US.load(Relaxed),
             READS.load(Relaxed),

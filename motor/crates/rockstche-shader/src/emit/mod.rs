@@ -129,13 +129,13 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{
     bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_max_wave, host_nvidia, host_uses_wave32, set_host_amd,
-    set_host_max_wave, set_host_nvidia, set_host_rdna2,
+    kills_go_on, set_host_kills_go_on, set_host_max_wave, set_host_nvidia, set_host_rdna2, set_host_slot_kinds, slot_kinds,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, SLOT_STRIDE_CBV, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -687,6 +687,21 @@ pub fn learned_takes(container: &[u8]) -> bool {
         })
 }
 
+/// The pixel programs that lose an AMD card also where every lane goes on past the kill
+/// ([`lower::with_kills_going_on`]): these leave at it. In order.
+/// Adapted from another port of the same code, GPL-3.
+const KILLS_LEAVE: [u64; 3] = [
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xc10e_7d95_d826_6d2a,
+];
+
+/// The two of glass and lamps, where kills go on ([`lower::kills_go_on`], RX 9000): that form
+/// loses the card with them, and leaving at the kill draws them wrong (whites blown out on glass
+/// and cars, trails of blocks behind them). They keep the form of the other cards, which a port
+/// of the same code runs on an RX 9070 XT, unless a removal on this PC named them ([`learned`]).
+pub const GLASS_KEEPS: [u64; 2] = [0x35df_f737_5942_8365, 0xb375_6505_5f2f_7d3b];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
     /// Not set, or not readable: the programs of [`DEFAULT_NO_LIVE_QUADS`] on an AMD host,
@@ -782,7 +797,23 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     let h = by_hash::hash(c);
+    if lower::kills_go_on()
+        && *no_live_quads() == NoLiveQuads::ByHost
+        && KILLS_LEAVE.binary_search(&h).is_err()
+        && !GLASS_KEEPS.contains(&h)
+        && !structure::live_quad_sources(p).is_empty()
+    {
+        // Every lane goes on past the kills; a program that does not translate so leaves at them.
+        return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+            Err(e) => {
+                FELL_BACK.with(|f| f.set(Some(e)));
+                structure::without_live_quads(|| translate_structured(c, native, p))
+            }
+            r => r,
+        };
+    }
     let takes = no_live_quads().takes(lower::host_is_amd(), h)
+        || (lower::kills_go_on() && *no_live_quads() == NoLiveQuads::ByHost && KILLS_LEAVE.binary_search(&h).is_ok())
         || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned(h));
     if takes && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
@@ -1641,10 +1672,10 @@ mod no_live_quads_tests {
         // An AMD host's default is its list, keyed as that list asked for is; `all` is another key.
         assert_eq!(
             key(None, true).as_deref(),
-            Some("35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a")
+            Some("43fc2af1f70920f1,59b1ba494f18c894,c10e7d95d8266d2a")
         );
         assert_eq!(
-            key(Some("c10e7d95d8266d2a,b37565055f2f7d3b,59b1ba494f18c894,43fc2af1f70920f1,35dff73759428365"), false),
+            key(Some("c10e7d95d8266d2a,59b1ba494f18c894,43fc2af1f70920f1"), false),
             key(None, true)
         );
         assert_eq!(key(Some("ALL"), false).as_deref(), Some("all"));

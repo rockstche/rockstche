@@ -608,3 +608,23 @@ impl Feed {
         }
     }
 }
+
+#[test]
+fn the_shadow_mask_atlas_writers_put_the_visibility_above_the_class() {
+    let text = |fnv: u64, from: usize| -> Vec<String> {
+        let c = CODE.iter().find(|c| c.fnv == fnv && c.from == from).expect("the rule");
+        assert_eq!(c.words.len() * 4, c.to - c.from);
+        let mut bytes: Vec<u8> = c.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bytes.extend(0xBF81_0000u32.to_le_bytes());
+        let insts = crate::gfx10::decode(&bytes).unwrap();
+        insts[..insts.len() - 1].iter().map(|i| i.text(false)).collect()
+    };
+    let full = text(0x40c3_10aa_bce1_82f4, 0x60d8);
+    assert_eq!(full[0], "s_mov_b64 s[36:37], exec");
+    assert_eq!(full[3], "v_lshlrev_b32 v5, 2, v5");
+    assert_eq!(text(0x40c3_10aa_bce1_82f4, 0x6318), ["s_mov_b64 exec, s[36:37]"]);
+    let half = text(0x342a_9848_c7dc_1377, 0x6cd4);
+    assert_eq!(half[0], "s_and_b32 s39, s80, exec_lo");
+    assert_eq!(half[4], "v_lshlrev_b32 v5, 2, v5");
+    assert_eq!(text(0x342a_9848_c7dc_1377, 0x6f94), ["v_lshl_or_b32 v6, v6, 2, v7"]);
+}

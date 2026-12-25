@@ -104,13 +104,13 @@ pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
-const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+pub(crate) const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
 const LAYOUT_GENERIC_READ: u32 = 1;
-const LAYOUT_RENDER_TARGET: u32 = 2;
+pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
@@ -205,8 +205,40 @@ pub(crate) struct Texture {
     flags: u32,
 }
 
+impl Texture {
+    pub(crate) fn flags(&self) -> u32 {
+        self.flags
+    }
+
+    pub(crate) fn same_resource(&self, other: &Texture) -> bool {
+        self.resource == other.resource
+    }
+
+    /// A barrier on the same subresources with these sides and flags.
+    pub(crate) fn moved(self, sync: [u32; 2], access: [u32; 2], layout: [u32; 2], flags: u32) -> Texture {
+        Texture { sync, access, layout, flags, ..self }
+    }
+}
+
 #[cfg(test)]
 impl Texture {
+    /// `resource` whole, out of the undefined layout with discard.
+    pub(crate) fn discard_for_test(resource: &ID3D12Resource, sync: u32, access: u32, layout: u32) -> Self {
+        Self {
+            sync: [SYNC_NONE, sync],
+            access: [ACCESS_NO_ACCESS, access],
+            layout: [LAYOUT_UNDEFINED, layout],
+            resource: resource.as_raw(),
+            sub: WHOLE,
+            flags: 1,
+        }
+    }
+
+    pub(crate) fn for_plan(resource: usize, sync: [u32; 2], layout: [u32; 2], flags: u32) -> Self {
+        let access = [ACCESS_NO_ACCESS, if sync[1] == SYNC_NONE { ACCESS_NO_ACCESS } else { ACCESS_SHADER_RESOURCE }];
+        Self { sync, access, layout, resource: resource as *mut _, sub: WHOLE, flags }
+    }
+
     pub(crate) fn for_test(resource: &ID3D12Resource, sync: [u32; 2], access: [u32; 2], layout: [u32; 2]) -> Self {
         Self { sync, access, layout, resource: resource.as_raw(), sub: WHOLE, flags: 0 }
     }
@@ -634,6 +666,10 @@ pub(crate) struct Read {
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// The clears behind the call's barriers of the targets its discards
+    /// take into use for reads (`crate::discard`): each one's place in
+    /// `textures`, and the barrier that follows its clear.
+    cleared: Vec<(usize, Texture)>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -1193,7 +1229,7 @@ fn sanitize_compute_texture(b: &Texture) -> Texture {
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+pub(crate) fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     // SAFETY: a live list of ours.
     let on_compute = crate::queues::async_compute()
         && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
@@ -1281,6 +1317,22 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
+        read.cleared.clear();
+        if crate::discard::on()
+            && read.textures.iter().any(|t| t.layout[0] == LAYOUT_UNDEFINED && t.flags & 1 != 0)
+            // SAFETY: a plain query on a live list.
+            && unsafe { list.list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT
+            && crate::discard::ready()
+        {
+            let (copies, says) = (&read.copies, &read.says);
+            crate::discard::plan(
+                &mut read.textures,
+                &mut read.kept,
+                &mut read.cleared,
+                |i| copies[says[i].0].discard_clear().is_some(),
+                written_layout,
+            );
+        }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
                 list.noted_barrier();
@@ -1288,6 +1340,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             record(&list.list7, &read.kept, &read.textures);
+            if !read.cleared.is_empty() {
+                for (i, back) in &read.cleared {
+                    crate::discard::clear(&list.list7, &read.copies[read.says[*i].0], back.sub);
+                }
+                let back: Vec<Texture> = read.cleared.iter().map(|c| c.1).collect();
+                record(&list.list7, &[], &back);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }

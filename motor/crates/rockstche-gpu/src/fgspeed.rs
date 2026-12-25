@@ -33,6 +33,12 @@ pub(crate) fn set() -> bool {
     *SET.get_or_init(|| std::env::var("ROCKSTCHE_FG_PAUSE_SPEED").is_ok_and(|v| !v.trim().is_empty()))
 }
 
+/// Whether FSR's generator of `version` (as AMD's runtime names it) draws the shadow out at speed:
+/// those before 4 do. RX 9000 cards run 4, which goes on at any speed.
+pub(crate) fn draws_out(version: &str) -> bool {
+    version.trim().split('.').next().and_then(|major| major.parse::<u32>().ok()).is_none_or(|major| major < 4)
+}
+
 /// The threshold `ROCKSTCHE_FG_PAUSE_SPEED` asks for; `None`: never paused.
 pub(crate) fn threshold() -> Option<f32> {
     static THRESHOLD: OnceLock<Option<f32>> = OnceLock::new();
@@ -143,6 +149,12 @@ mod tests {
                 s.observe([*x, 0.0, 0.0], *t, 10.0)
             })
             .collect()
+    }
+
+    #[test]
+    fn only_generators_before_4_are_paused() {
+        assert!(draws_out("3.1.6") && draws_out("3.1.4") && draws_out("") && draws_out("unknown"));
+        assert!(!draws_out("4.0.2") && !draws_out("4.1.0") && !draws_out("10.0"));
     }
 
     #[test]

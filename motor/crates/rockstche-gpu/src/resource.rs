@@ -1170,6 +1170,9 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// How it is cleared where a discard of the title's takes it into use
+    /// for reads (`crate::discard`); none for most.
+    discard_clear: Option<crate::discard::Clear>,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1591,6 +1594,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
+        // SAFETY: a plain query on a live resource.
+        let made_as = unsafe { host.texture.GetDesc() };
+        host.discard_clear = crate::discard::clear_of(
+            &made_as,
+            r.host.clear.map(|mut c| {
+                c[0] = target_format(pc_format(c[0]));
+                c
+            }),
+            at != 0 && crate::regions::pool_range_of(at).is_some(),
+            crate::cardmem::share_pool(),
+        );
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
             add(N::Made, 1);
@@ -1893,7 +1907,24 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            discard_clear: None,
         }
+    }
+
+    /// `texture` as a title texture that `clear` is of.
+    #[cfg(test)]
+    pub(crate) fn for_discard_test(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        clear: Option<crate::discard::Clear>,
+    ) -> HostTexture {
+        let mut host = HostTexture::new(texture, crate::barriers::LAYOUT_UNDEFINED);
+        host.discard_clear = clear;
+        host
+    }
+
+    /// How a discard into a read clears it ([`HostTexture::discard_clear`]).
+    pub(crate) fn discard_clear(&self) -> Option<crate::discard::Clear> {
+        self.discard_clear
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`

@@ -960,7 +960,10 @@ static STAMPED: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] 
 /// it is shown, and the generated ones; and our copies of the planes the
 /// title lays over its picture, each with the format it is read in.
 struct Pictures {
-    kept: ID3D12Resource,
+    /// Used in turn: a title's picture shown late is still its own when the next frame's is
+    /// copied. (With one, the late one showed the next frame, and the generated one between
+    /// them came after it: the picture jumped back.)
+    kept: [ID3D12Resource; 2],
     generated: Vec<ID3D12Resource>,
     /// The proxy reads this at Present, after the prepare list has run.
     proxy_hudless: Option<ID3D12Resource>,
@@ -990,7 +993,8 @@ struct Feature {
 
 enum Of {
     Ngx(NgxFeature),
-    Fsr(crate::fsrfg::Context),
+    /// With the pass that fills its pictures' holes ([`crate::fgholes`]).
+    Fsr(crate::fsrfg::Context, Option<crate::fgholes::Holes>),
     Chimas(crate::chimasfg::Context),
 }
 
@@ -1021,7 +1025,7 @@ impl Drop for NgxFeature {
 #[derive(Clone, Copy, PartialEq)]
 enum Shown {
     Generated(usize),
-    Kept,
+    Kept(usize),
 }
 
 /// Everything the presenting side has, under one lock: the thread that
@@ -1047,6 +1051,8 @@ struct Presenting {
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
+    /// Which of [`Pictures::kept`] holds the title's last frame.
+    turn: usize,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
@@ -1103,6 +1109,7 @@ impl Presenting {
             refused: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
+            turn: 0,
             last: None,
             interval: Duration::from_micros(33_333),
             earlier: None,
@@ -1208,7 +1215,7 @@ impl Presenting {
     ) -> Option<IDXGISwapChain3> {
         let pictures = self.pictures.clone()?;
         let source = match shown {
-            Shown::Kept => &pictures.kept,
+            Shown::Kept(i) => &pictures.kept[i],
             Shown::Generated(i) => &pictures.generated[i],
         };
         // SAFETY: our swap chain.
@@ -1277,7 +1284,7 @@ impl Presenting {
 
     fn pause_fsr_proxy(&self) {
         if let Some(feature) = &self.feature
-            && let Of::Fsr(context) = &feature.of
+            && let Of::Fsr(context, _) = &feature.of
         {
             context.pause_proxy();
         }
@@ -1287,12 +1294,19 @@ impl Presenting {
     /// pictures are let go and the title's own picture stays, to be shown
     /// first (it is due).
     fn catch_up(&mut self) {
+        self.turn = (self.turn + 1) % 2;
+        let next = self.turn;
         self.waiting.retain(|(_, shown)| match shown {
             Shown::Generated(_) => {
                 DROPPED.fetch_add(1, Relaxed);
                 false
             }
-            Shown::Kept => {
+            // (The older of two late ones: its texture is the next frame's.)
+            Shown::Kept(i) if *i == next => {
+                DROPPED.fetch_add(1, Relaxed);
+                false
+            }
+            Shown::Kept(_) => {
                 LATE.fetch_add(1, Relaxed);
                 true
             }
@@ -1346,7 +1360,7 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
+        let kept = [texture(&desc, PICTURE_REST)?, texture(&desc, PICTURE_REST)?];
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         let proxy_hudless = if let Some(source) = proxy_hudless {
             // SAFETY: a live copy of the title's picture before the UI composite.
@@ -1368,6 +1382,8 @@ impl Presenting {
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, proxy_hudless, over, made_for: key, over_for });
         if let Some(old) = self.pictures.replace(made.clone()) {
+            // What waits was in the old ones.
+            self.drop_waiting();
             self.retire(Box::new(old));
         }
         Some(made)
@@ -1389,7 +1405,15 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
     let of = match made.generator {
         Generator::Dlss => make_ngx(list, picture, render).map(Of::Ngx),
         Generator::Fsr => match crate::fsrfg::Context::make([picture.0, picture.1], DXGI_FORMAT(picture.2), render, made.flags) {
-            Ok(context) => Some(Of::Fsr(context)),
+            Ok(context) => {
+                // (AMD's own swap chain shows its pictures itself: no pass of ours comes between.)
+                let holes = (!crate::fsrfg::proxy() && crate::fgholes::on())
+                    .then(|| crate::fgholes::Holes::make([picture.0, picture.1], DXGI_FORMAT(picture.2)))
+                    .and_then(|made| {
+                        made.inspect_err(|why| tracing::warn!("FSR frame generation: its pictures' holes stay: {why}")).ok()
+                    });
+                Some(Of::Fsr(context, holes))
+            }
             Err(why) => {
                 tracing::error!(
                     picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
@@ -1421,7 +1445,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
             generated_each = generated_each(),
             "DLSS frame generation: feature made"
         ),
-        Of::Fsr(context) => {
+        Of::Fsr(context, _) => {
             *held(&FSR_RUNS) = Some(context.provider.clone());
             tracing::info!(
                 picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
@@ -1482,6 +1506,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
 struct Evaluation<'a> {
     feature: &'a NgxFeature,
     pictures: &'a Pictures,
+    kept: &'a ID3D12Resource,
     inputs: &'a Inputs,
     view: &'a View,
     clip_to_earlier: [[f32; 4]; 4],
@@ -1506,7 +1531,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let _held = crate::dlss::lock();
-    map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
+    map.set_resource(c"DLSSG.Backbuffer", e.kept.as_raw());
     map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
     map.set_resource(c"DLSSG.Depth", inputs.copies.depth.as_raw());
     map.set_resource(
@@ -1792,8 +1817,14 @@ fn queue_shown(
         return aside(p, &NO_CAMERA);
     };
     // A camera moving fast (a driven vehicle): its own frames, as they are ([`crate::fgspeed`]).
-    // Chimas Gen goes on at any speed, unless the variable itself says otherwise.
-    let threshold = crate::fgspeed::threshold().filter(|_| generator != Generator::Chimas || crate::fgspeed::set());
+    // Chimas Gen and FSR's generator from version 4 on go on at any speed, unless the variable itself
+    // says otherwise.
+    let paused_at_speed = match generator {
+        Generator::Chimas => false,
+        Generator::Fsr => held(&FSR_RUNS).as_deref().is_none_or(crate::fgspeed::draws_out),
+        Generator::Dlss => true,
+    };
+    let threshold = crate::fgspeed::threshold().filter(|_| paused_at_speed || crate::fgspeed::set());
     if threshold.is_none() {
         PAUSED_FAST.store(false, Relaxed);
     }
@@ -1879,6 +1910,8 @@ fn queue_shown(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let turn = p.turn;
+    let kept = &pictures.kept[turn];
     let ran = p.run(host, STAMP_GENERATE, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -1896,8 +1929,8 @@ fn queue_shown(
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.CopyResource(&pictures.kept, &shown.texture);
+            list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.CopyResource(kept, &shown.texture);
             for ((ours, _), plane) in pictures.over.iter().zip(over) {
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 list.CopyResource(ours, &plane.0.texture);
@@ -1905,7 +1938,7 @@ fn queue_shown(
             }
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(
-                &pictures.kept,
+                kept,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
@@ -1942,6 +1975,7 @@ fn queue_shown(
                         let evaluation = Evaluation {
                             feature: ngx,
                             pictures: &pictures,
+                            kept,
                             inputs: &inputs,
                             view: &view,
                             clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
@@ -1958,13 +1992,13 @@ fn queue_shown(
                             }
                         }
                     }
-                    Of::Fsr(context) => {
+                    Of::Fsr(context, holes) => {
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
+                            picture: kept,
                             output: pictures.generated.first(),
                             rect,
                             format,
@@ -1986,9 +2020,15 @@ fn queue_shown(
                             },
                         };
                         failure = context.generate(list, &frame).err();
+                        if failure.is_none()
+                            && !amd_path
+                            && let (Some(holes), Some(generated)) = (holes, pictures.generated.first())
+                        {
+                            holes.fill(list, generated, kept);
+                        }
                     }
                     Of::Chimas(context) => {
-                        failure = context.generate(list, &pictures.kept, &pictures.generated, reset).err();
+                        failure = context.generate(list, kept, &pictures.generated, reset).err();
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -2007,7 +2047,7 @@ fn queue_shown(
                     )]);
                 }
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
     // What the list names, until it has run.
@@ -2047,7 +2087,7 @@ fn queue_shown(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.waiting.push_back((Instant::now(), Shown::Kept));
+        p.waiting.push_back((Instant::now(), Shown::Kept(turn)));
         drop(presenting);
         WAITING.notify_one();
         return true;
@@ -2065,7 +2105,7 @@ fn queue_shown(
             format,
             viewport: proxy_viewport,
         };
-        let Some(chain) = p.show(host, Shown::Kept, Some(ui)) else {
+        let Some(chain) = p.show(host, Shown::Kept(turn), Some(ui)) else {
             return aside(p, failed);
         };
         if proxy_rect_changed {
@@ -2083,7 +2123,7 @@ fn queue_shown(
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    p.waiting.push_back((now + step * each, Shown::Kept(turn)));
     drop(presenting);
     WAITING.notify_one();
     true

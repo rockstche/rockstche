@@ -20,6 +20,7 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod cullfirst;
+mod discard;
 mod drivercache;
 mod ownedslab;
 mod mip_bias;
@@ -68,6 +69,7 @@ pub mod fsr;
 mod fsrfg;
 pub mod xefg;
 pub mod xess;
+mod fgholes;
 mod fgspeed;
 pub mod capture;
 pub mod console;

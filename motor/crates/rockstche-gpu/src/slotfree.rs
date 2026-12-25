@@ -56,7 +56,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
 /// Frames the submit thread must have begun since a free before its stamp
 /// is taken (module comment).
@@ -160,9 +160,65 @@ static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
 /// Made null at once, a list the card had not run yet read a null or half-written view, and on
 /// RX 6000 and 9000 cards the device was lost (0x887A0006) as a world appeared. Adapted from
 /// another port of the same code, GPL-3.
-static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
-/// How many are in [`WAITING`]: no lock while there are none.
-static WAITING_COUNT: AtomicUsize = AtomicUsize::new(0);
+static WAITING: Held = Held::new(&WAITING_AT);
+/// [`WAITING`]'s places, a static of their own: all zeros, they take no room in the program's file.
+static WAITING_AT: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+
+/// Places of [`Held`]: more than the pool's 327,680 records, so records side by side never share one.
+const PLACES: usize = 1 << 20;
+
+/// A set of record addresses asked without a lock: every thread that records draws asks it, and one
+/// lock for all of them made them wait for each other. An address stands at the place its record's
+/// number gives; one whose place another holds goes to `rest`, behind a lock.
+struct Held {
+    at: &'static [AtomicU64; PLACES],
+    rest: Mutex<Vec<u64>>,
+    rest_count: AtomicUsize,
+}
+
+impl Held {
+    const fn new(at: &'static [AtomicU64; PLACES]) -> Self {
+        Self { at, rest: Mutex::new(Vec::new()), rest_count: AtomicUsize::new(0) }
+    }
+
+    /// The place of `slot`: records are 32 bytes apart.
+    fn place(&self, slot: u64) -> &AtomicU64 {
+        &self.at[(slot >> 5) as usize & (PLACES - 1)]
+    }
+
+    fn insert(&self, slot: u64) {
+        if self.contains(slot) {
+            return;
+        }
+        if self.place(slot).compare_exchange(0, slot, AcqRel, Relaxed).is_err() {
+            let mut rest = self.rest.lock().unwrap_or_else(|e| e.into_inner());
+            rest.push(slot);
+            self.rest_count.store(rest.len(), Release);
+        }
+    }
+
+    fn contains(&self, slot: u64) -> bool {
+        self.place(slot).load(Acquire) == slot
+            || self.rest_count.load(Acquire) != 0
+                && self.rest.lock().unwrap_or_else(|e| e.into_inner()).contains(&slot)
+    }
+
+    fn remove(&self, slot: u64) {
+        if self.place(slot).compare_exchange(slot, 0, AcqRel, Relaxed).is_err() && self.rest_count.load(Acquire) != 0 {
+            let mut rest = self.rest.lock().unwrap_or_else(|e| e.into_inner());
+            rest.retain(|&s| s != slot);
+            self.rest_count.store(rest.len(), Release);
+        }
+    }
+}
+
+/// Since the last line ([`cost`]): the slots given back, and the time that took, in nanoseconds.
+static BACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The slots given back since the last call, and the milliseconds that took.
+pub(crate) fn cost() -> (u64, f64) {
+    (BACK[0].swap(0, Relaxed), BACK[1].swap(0, Relaxed) as f64 / 1e6)
+}
 
 /// Whether freed slots are held back here (the detour is placed).
 pub(crate) fn active() -> bool {
@@ -171,10 +227,7 @@ pub(crate) fn active() -> bool {
 
 /// Whether the slot at `slot` (its record's address) waits here for its push.
 pub(crate) fn waits(slot: u64) -> bool {
-    if WAITING_COUNT.load(Acquire) == 0 {
-        return false;
-    }
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
+    WAITING.contains(slot)
 }
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
@@ -188,9 +241,7 @@ pub fn placed(push: usize) {
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
     // Before the record's tag goes: a making that sees no view there finds the slot waiting.
-    if WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot) {
-        WAITING_COUNT.fetch_add(1, Release);
-    }
+    WAITING.insert(slot);
     // A write of the record, counted as the layer's writes are
     // (`crate::descriptor::writing`).
     {
@@ -264,9 +315,10 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
-    if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        let gone = ready.iter().filter(|slot| w.remove(slot)).count();
-        WAITING_COUNT.fetch_sub(gone, Release);
+    let began = std::time::Instant::now();
+    BACK[0].fetch_add(ready.len() as u64, Relaxed);
+    for &slot in &ready {
+        WAITING.remove(slot);
     }
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
     // freed and nothing has taken since; a compare-and-exchange loop on the
@@ -279,6 +331,7 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         crate::descriptor::view_slot_returning(slot);
         push(slot);
     }
+    BACK[1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
 }
 
 /// Diagnostics: the host slot of the title slot at `handle` was made null;
@@ -290,9 +343,7 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
 #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, how: impl FnOnce() -> String) -> Option<String> {
     #[cfg(feature = "diagnostics")]
-    if PUSH.load(Relaxed) != 0
-        && WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&handle))
-    {
+    if PUSH.load(Relaxed) != 0 && WAITING.contains(handle) {
         FRAME[NULLED_WAITING + usize::from(buffer)].fetch_add(1, Relaxed);
         if !buffer {
             let what = what();
@@ -497,6 +548,24 @@ mod tests {
         assert_eq!(got.1, 5);
         assert_eq!(fast.stamped, LIMIT - 5);
         check_invariant(&fast, &reference);
+    }
+
+    #[test]
+    fn held_slots_are_found_until_removed_also_where_two_share_a_place() {
+        static AT: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+        static HELD: Held = Held::new(&AT);
+        let (a, b) = (0x4000_0040u64, 0x4000_0040 + ((PLACES as u64) << 5));
+        assert!(!HELD.contains(a));
+        HELD.insert(a);
+        HELD.insert(b);
+        HELD.insert(b);
+        assert!(HELD.contains(a) && HELD.contains(b) && !HELD.contains(a + 32));
+        HELD.remove(a);
+        assert!(!HELD.contains(a) && HELD.contains(b));
+        HELD.insert(b);
+        HELD.remove(b);
+        assert!(!HELD.contains(b));
+        assert_eq!(HELD.rest_count.load(Relaxed), 0);
     }
 
     #[test]

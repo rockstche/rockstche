@@ -680,6 +680,8 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
     let per = |n: u64| n as f64 / frames;
     let ms = |us: u64| us as f64 / 1e3 / frames;
     let outside = if d[SUBMITS] == 0 { 0.0 } else { d[OUTSIDE_US] as f64 / 1e3 / d[SUBMITS] as f64 };
+    let (back, back_ms) = crate::slotfree::cost();
+    tracing::info!("freed view slots {when}: {:.0} given back per frame, {:.3} ms per frame", back as f64 / frames, back_ms / frames);
     tracing::info!(
         "send as prepared (ROCKSTCHE_SEND_AS_PREPARED={}) {when}: frames={frames:.0} calls={} split_calls={} small_calls={} \
          groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \

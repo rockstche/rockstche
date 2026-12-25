@@ -37,6 +37,11 @@ pub const SLOT_STRIDES: u8 = 255;
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// In the [`SLOT_STRIDES`] dword of a slot that holds a constant buffer's view, where the host
+/// marks them (`lower::slot_kinds`): apart from a slot with a texture or nothing (`0`). No
+/// buffer's stride is that large, and it fits under [`VIEW_INTEGER`] and [`VIEW_SIGNED`].
+/// Adapted from another port of the same code, GPL-3.
+pub const SLOT_STRIDE_CBV: u32 = VIEW_STRIDE_BITS;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) move the
 /// channels' low 16 bits, not halves converted to and from floats (the
@@ -330,6 +335,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Every writable view is globally coherent (`lower::coherent_views`).
+    pub(super) coherent_views: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -419,6 +426,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            coherent_views: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -680,6 +688,8 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
+        // (bit 12: writable; bit 14: globally coherent)
+        let props0 = if self.coherent_views && props0 & 0x1000 != 0 { props0 | 0x4000 } else { props0 };
         #[cfg(test)]
         record(|| format!("handle {props0:#x} {props1:#x}"));
         let p = [self.m.i32(props0), self.m.i32(props1)];
@@ -972,6 +982,12 @@ impl Shader {
                 let u = self.m.undef(p);
                 let no = self.m.bool(false);
                 let no = self.m.md_value(no);
+                let coherent = if self.coherent_views {
+                    let yes = self.m.bool(true);
+                    self.m.md_value(yes)
+                } else {
+                    no
+                };
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
                     // Id, variable, name, space, lower bound, range size,
@@ -985,7 +1001,7 @@ impl Shader {
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
-                        Some(no),
+                        Some(coherent),
                         Some(no),
                         Some(no),
                         None,
@@ -1331,4 +1347,33 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     let out = f();
     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
     (out, all)
+}
+
+#[cfg(test)]
+mod coherent_tests {
+    use super::*;
+    use crate::emit::bitcode::Term;
+
+    #[test]
+    fn coherent_views_mark_the_writable_views_only() {
+        let emit = |on| {
+            recording(|| {
+                let mut s = Shader::new(false);
+                s.threads = Some([64, 1, 1]);
+                s.coherent_views = on;
+                let b = s.entry;
+                s.root_uav_handle(0);
+                s.root_srv_handle(0);
+                let slot = s.m.i32(7);
+                s.heap_handle(b, slot, false, false, (0x100a, 0x405));
+                s.m.terminate(b, Term::Ret);
+                s.finish()
+            })
+        };
+        let ((off, off_ops), (on, on_ops)) = (emit(false), emit(true));
+        assert_ne!(off, on);
+        let handles = |ops: &[String]| ops.iter().filter(|o| o.starts_with("handle ")).cloned().collect::<Vec<_>>();
+        assert_eq!(handles(&off_ops), ["handle 0x100b 0x0", "handle 0xb 0x0", "handle 0x100a 0x405"]);
+        assert_eq!(handles(&on_ops), ["handle 0x500b 0x0", "handle 0xb 0x0", "handle 0x500a 0x405"]);
+    }
 }

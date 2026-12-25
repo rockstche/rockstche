@@ -33,6 +33,8 @@ const FILE: &str = "equilibrio.txt";
 const CARD_FULL: f64 = 90.0;
 /// Below it the card waits for the processor.
 const CARD_WAITS: f64 = 80.0;
+/// Below it the counter does not show the card's work at all.
+const NOTHING: f64 = 1.0;
 /// The processor has no time to give from this share on.
 const PROCESSOR_FULL: f64 = 85.0;
 /// Looks before the first decision, the looks kept, and the time between two.
@@ -207,6 +209,7 @@ fn watch() {
     // SAFETY: this thread's own priority.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
     let (mut looks, mut seen, mut said) = (std::collections::VecDeque::new(), 0, 0u32);
+    let mut blank = 0;
     loop {
         std::thread::sleep(BETWEEN);
         let lines = LINES.load(Ordering::Relaxed);
@@ -217,6 +220,15 @@ fn watch() {
             tracing::info!("balance: how busy the card is cannot be read here; nothing is chosen by it");
             return;
         };
+        // A world drawn by a card at rest: the counter does not show this card's work, and
+        // says nothing of who waits (seen on an RX 9070 XT, 0 % at every look).
+        if look.0 < NOTHING {
+            blank += 1;
+            if blank == FIRST {
+                tracing::info!("balance: the card's counter shows no work while the world is drawn; those looks are left out");
+            }
+            continue;
+        }
         if looks.len() == KEPT {
             looks.pop_front();
         }
