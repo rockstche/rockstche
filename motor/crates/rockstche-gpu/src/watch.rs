@@ -363,6 +363,25 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     true
 }
 
+/// [`writes`] of `[start, end)` where the kernel watches it, asked now whatever
+/// stands asked ahead; `None` where it does not (nothing is guarded for it).
+pub(crate) fn watched_writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let mut j = journal_write();
+    let j = &mut *j;
+    if known_view(&guards(), first) {
+        return None;
+    }
+    j.asked += 1;
+    let now = j.asked;
+    // `ask_kernel` notes under the ahead asking: this one's own number, and
+    // the asking that stands keeps its own.
+    let stands = std::mem::replace(&mut j.ahead_asked, now);
+    let known = ask_kernel(j, first, last);
+    j.ahead_asked = stands;
+    known.then(|| (now, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+}
+
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
 /// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
 /// pages written since tracking began and the asking that last found each

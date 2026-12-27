@@ -186,6 +186,11 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     files().get(&(hash.to_owned(), stage))
 }
 
+/// Whether the folder has a usable replacement for program `hash` of `stage`.
+pub(crate) fn has(hash: &str, stage: &str) -> bool {
+    file(hash, stage).is_some()
+}
+
 /// Reads the folder, once. Called at the start of `rockstche run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.

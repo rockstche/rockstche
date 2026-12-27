@@ -1105,7 +1105,8 @@ enum Bytes {
     Reading,
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
-    Read(Option<(ID3D12Resource, u64)>, u64),
+    /// (With what the card has to do where the bytes are tiled still.)
+    Read(Option<(ID3D12Resource, u64, Option<crate::carddetile::Tiled>)>, u64),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
@@ -1170,13 +1171,19 @@ fn read_late(late: &Late, by_drain: bool) {
         return;
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
+    // The card detiles it, if it can: the bytes go up as they are.
+    let tiled = footprints
+        .filter(|f| !check_on() && late.shape.size as u64 <= f.total.saturating_mul(2) && crate::carddetile::on())
+        .and_then(|f| crate::carddetile::plan(&late.shape.layout, late.shape.size, f.total, &f.parts));
+    let taken = |f: &Footprints| if tiled.is_some() { late.shape.size as u64 } else { f.total };
     let memory = footprints.and_then(|f| {
+        let len = taken(f);
         upload_then(
-            f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+            len,
+            |q| by_drain || q.bytes == 0 || q.bytes + len <= BOUND,
             |q, cut| {
                 if !by_drain {
-                    q.bytes += f.total;
+                    q.bytes += len;
                 }
                 cut
             },
@@ -1189,14 +1196,21 @@ fn read_late(late: &Late, by_drain: bool) {
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
-    let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
-        if check_on() {
-            hash = Some(hash_runs(tiled, &late.shape.runs));
-        }
-        crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
-    });
-    let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
+    let (detiled, _missing) = if tiled.is_some() {
+        // SAFETY: the cut is of that many bytes, ours alone.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(at, late.shape.size) };
+        (true, read_runs(late.address, bytes, &late.shape.runs, reader))
+    } else {
+        with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
+            if check_on() {
+                hash = Some(hash_runs(tiled, &late.shape.runs));
+            }
+            crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
+        })
+    };
+    let counted = if by_drain { 0 } else { taken(f) };
+    let tiled = tiled.map(|t| t.lying_at(offset));
+    if !settle(Bytes::Read(detiled.then_some((buffer, offset, tiled)), counted)) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
         return;
@@ -1230,6 +1244,89 @@ fn read_late(late: &Late, by_drain: bool) {
             }
         });
     }
+}
+
+/// Below this many bytes the drain reads alone: a helper takes longer to wake.
+const SPREAD_FROM: usize = 512 << 10;
+
+/// How `ROCKSTCHE_TEX_SPREAD` is set: `0`, a drain reads alone what the texture
+/// thread has not reached; `compare`, it does so in two of every ten of the
+/// periodic lines, for both to be measured in one run; else never.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Spread {
+    On,
+    Off,
+    Compare,
+}
+
+impl Spread {
+    fn parse(value: Option<&str>) -> Spread {
+        match value.map(str::trim) {
+            Some("0") => Spread::Off,
+            Some("compare") => Spread::Compare,
+            _ => Spread::On,
+        }
+    }
+
+    /// Whether the reads are shared in the stretch before line `line`.
+    fn at(self, line: u64) -> bool {
+        match self {
+            Spread::On => true,
+            Spread::Off => false,
+            Spread::Compare => line % 10 < 8,
+        }
+    }
+}
+
+/// Whether a drain shares its reads with the helpers now.
+pub(crate) fn spread() -> bool {
+    static SET: OnceLock<Spread> = OnceLock::new();
+    SET.get_or_init(|| {
+        let set = Spread::parse(std::env::var("ROCKSTCHE_TEX_SPREAD").ok().as_deref());
+        tracing::info!(?set, "texture events: a drain shares its reads with the helpers (ROCKSTCHE_TEX_SPREAD)");
+        set
+    })
+    .at(crate::submitzones::lines())
+}
+
+#[cfg(test)]
+mod spread_tests {
+    use super::Spread;
+
+    #[test]
+    fn the_reads_are_shared_unless_told_otherwise() {
+        assert_eq!(Spread::parse(None), Spread::On);
+        assert_eq!(Spread::parse(Some("1")), Spread::On);
+        assert_eq!(Spread::parse(Some(" 0 ")), Spread::Off);
+        let compare = Spread::parse(Some("compare"));
+        assert_eq!((0..20).filter(|&l| compare.at(l)).count(), 16);
+        assert!(Spread::On.at(9) && !Spread::Off.at(0));
+    }
+}
+
+/// The drain's reads of what the texture thread has not reached. While many
+/// textures change they are most of a submission's preparing, and the card
+/// waits for it: they are shared with the helpers, the largest first. (Each
+/// upload is read by whoever takes it, as by the texture thread, and no lock
+/// is held over them.)
+fn read_for_drain(mut unread: Vec<Arc<Late>>) {
+    if unread.is_empty() {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let bytes: usize = unread.iter().map(|l| l.shape.size).sum();
+    crate::submitzones::tally(crate::submitzones::Tally::Reads, unread.len() as u64);
+    crate::submitzones::tally(crate::submitzones::Tally::ReadBytes, bytes as u64);
+    if unread.len() > 1 && bytes >= SPREAD_FROM && spread() {
+        unread.sort_by_key(|l| std::cmp::Reverse(l.shape.size));
+        let job = |late: Arc<Late>| Box::new(move || read_late(&late, true)) as Box<dyn FnOnce() + Send>;
+        crate::shadow::wide_run(unread.into_iter().map(job).collect());
+    } else {
+        for late in &unread {
+            read_late(late, true);
+        }
+    }
+    crate::submitzones::part(crate::submitzones::Part::Reads, began);
 }
 
 /// Hands `late` to the texture thread, started at the first one. Without
@@ -1426,26 +1523,34 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             read.resize(size, 0);
         }
         let bytes = &mut read[..size];
-        #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
-        let mut missing = 0;
-        for &(at, len) in runs {
-            let (at, len) = (at as usize, len as usize);
-            let Some(piece) = bytes.get_mut(at..at + len) else { continue };
-            let from = address + at as u64;
-            if !crate::host::read_title(from as *const u8, piece) {
-                add(UNREADABLE + reader as usize, 1);
-                #[cfg(feature = "diagnostics")]
-                {
-                    missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
-                }
-                // The piecewise copy skips what is not there: zeros first,
-                // not the bytes of an earlier read of this thread's.
-                piece.fill(0);
-                crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
-            }
-        }
+        let missing = read_runs(address, bytes, runs, reader);
         (f(bytes), missing)
     })
+}
+
+/// The pieces `runs` of the title's memory from `address` into the same
+/// places of `bytes`, as [`with_runs`] reads them; the bytes that were not
+/// there, as it returns them.
+fn read_runs(address: u64, bytes: &mut [u8], runs: &[(u64, u64)], reader: Reader) -> u64 {
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
+    let mut missing = 0;
+    for &(at, len) in runs {
+        let (at, len) = (at as usize, len as usize);
+        let Some(piece) = bytes.get_mut(at..at + len) else { continue };
+        let from = address + at as u64;
+        if !crate::host::read_title(from as *const u8, piece) {
+            add(UNREADABLE + reader as usize, 1);
+            #[cfg(feature = "diagnostics")]
+            {
+                missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
+            }
+            // The piecewise copy skips what is not there: zeros first,
+            // not the bytes of an earlier read of this thread's.
+            piece.fill(0);
+            crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
+        }
+    }
+    missing
 }
 
 /// Diagnostics: the levels an entry shows were not all there at its read
@@ -3862,6 +3967,9 @@ pub(crate) struct Upload {
     /// The upload memory and the offset of its bytes, with the shape that
     /// lays them out; none: no copy.
     from: Option<(ID3D12Resource, u64, Arc<Shape>)>,
+    /// The bytes are tiled: the rows [`Upload::copies`] names are where the
+    /// card puts them, from their start.
+    tiled: Option<crate::carddetile::Tiled>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Upload {}
@@ -3873,11 +3981,18 @@ impl Upload {
         self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
     }
 
+    /// The upload buffer and what the card has to detile from it.
+    pub(crate) fn tiled(&self) -> Option<(&ID3D12Resource, &crate::carddetile::Tiled)> {
+        Some((&self.from.as_ref()?.0, self.tiled.as_ref()?))
+    }
+
     /// The upload buffer, and per subresource of the host texture the
-    /// footprint of its bytes in it.
+    /// footprint of its bytes in it (of [`Upload::tiled`], from the start of
+    /// the rows).
     pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
         let (buffer, offset, shape) = self.from.as_ref()?;
         let f = shape.footprints.get()?.as_ref()?;
+        let offset = if self.tiled.is_some() { &0 } else { offset };
         let copies = f
             .parts
             .iter()
@@ -3927,9 +4042,7 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
-        }
+        read_for_drain(unread);
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
                 return None;
@@ -3954,16 +4067,16 @@ pub(crate) fn take() -> Option<Drained> {
         late.hosted.queued.fetch_sub(1, Relaxed);
         #[cfg(feature = "diagnostics")]
         waited(now.saturating_sub(p.frame), late.hosted.ready());
-        let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
-            Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
-            _ => None,
+        let (from, tiled) = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
+            Bytes::Read(Some((buffer, offset, tiled)), _) => (Some((buffer, offset, late.shape.clone())), tiled),
+            _ => (None, None),
         };
         if let Some((_, _, shape)) = &from
             && let Some(Some(f)) = shape.footprints.get()
         {
             add(COPIES, f.parts.len() as u64);
         }
-        uploads.push(Upload { hosted: late.hosted.clone(), from });
+        uploads.push(Upload { hosted: late.hosted.clone(), from, tiled });
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);

@@ -64,7 +64,7 @@ impl Cutter {
 }
 
 /// Whether a copy of `size` bytes is one to pack.
-fn packed(size: u64) -> bool {
+pub(crate) fn packed(size: u64) -> bool {
     size.max(1).next_multiple_of(STEP) <= MOST
 }
 
@@ -105,6 +105,52 @@ fn place_in(
     Some((heap, offset))
 }
 
+/// A heap of card memory the CPU maps, for [`FILLING_MAPPED`].
+fn new_mapped() -> Option<ID3D12Heap> {
+    let heap = crate::host::host()?.mapped_buffer_heap(Pool::Copies, SLAB)?;
+    crate::host::name(&heap, || "small host copies the CPU writes, a heap of them in card memory it maps".to_owned());
+    Some(heap)
+}
+
+/// Such heaps made ahead by a thread of ours, 8 MiB of them: making one is a call into the kernel,
+/// on the thread that translates a list, which a submission of the title then waits for.
+static READY: Mutex<Vec<ID3D12Heap>> = Mutex::new(Vec::new());
+static READY_TAKEN: std::sync::Condvar = std::sync::Condvar::new();
+const READY_MOST: usize = 32;
+
+/// A heap of [`READY`], or one made here where none is (with `ROCKSTCHE_COPY_KEEP=0`, always).
+fn ready_mapped() -> Option<ID3D12Heap> {
+    static MAKER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let runs = *MAKER.get_or_init(|| {
+        crate::copykeep::on()
+            && std::thread::Builder::new()
+                .name("rockstche ready copies".to_owned())
+                .spawn(|| {
+                    loop {
+                        let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+                        while ready.len() >= READY_MOST {
+                            ready = READY_TAKEN.wait(ready).unwrap_or_else(|e| e.into_inner());
+                        }
+                        drop(ready);
+                        // With the lock let go: a copy never waits for this.
+                        match new_mapped() {
+                            Some(heap) => READY.lock().unwrap_or_else(|e| e.into_inner()).push(heap),
+                            None => std::thread::sleep(std::time::Duration::from_secs(1)),
+                        }
+                    }
+                })
+                .is_ok()
+    });
+    if runs {
+        let heap = READY.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        READY_TAKEN.notify_one();
+        if heap.is_some() {
+            return heap;
+        }
+    }
+    new_mapped()
+}
+
 /// [`buffer`] in heaps of card memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`,
 /// `crate::host::Host::mapped_buffer_heap`), for the copies the CPU writes there (`crate::shadow`,
 /// `ROCKSTCHE_BUFOBJ_MAPPED`). `None` where it is too large or no such heap could be made: the
@@ -116,11 +162,7 @@ pub(crate) fn mapped_buffer(
     if !packed(size) {
         return None;
     }
-    let placed = place_in(&FILLING_MAPPED, size, || {
-        let heap = crate::host::host()?.mapped_buffer_heap(Pool::Copies, SLAB)?;
-        crate::host::name(&heap, || "small host copies the CPU writes, a heap of them in card memory it maps".to_owned());
-        Some(heap)
-    })
+    let placed = place_in(&FILLING_MAPPED, size, ready_mapped)
     .and_then(|(heap, offset)| make(&heap, offset).filter(|buffer| hold(buffer, &heap)));
     match placed {
         Some(_) => PLACED.fetch_add(1, Relaxed),

@@ -277,22 +277,23 @@ fn starts_again(last: u64, now: u64) -> bool {
     last == u64::MAX || now > last.saturating_add(HOLD_GAP)
 }
 
-/// Whether a stretch of `frames` without a trace was a loading screen, not the map or a menu: half
-/// a second of them drew next to nothing, or the world's data came at a loading screen's pace
+/// Whether a stretch of `frames` without a trace was a loading screen, not the map or a menu: most
+/// of them, and half a second at least, drew next to nothing, or the world's data came at a loading screen's pace
 /// ([`crate::streamload::loaded`]). Not a mere sum of bytes: the map reads a little every frame,
-/// so one left open long enough passed any.
+/// so one left open long enough passed any. Nor a mere count of bare frames: opening and closing the
+/// map draws some thirty of them (33 of 351 in one run, taken for loading: no sun for a second).
 fn was_loading(frames: u64, bytes: u64, bare_frames: u64) -> bool {
-    bare_frames >= 30 || (bytes >= 256 << 20 && bytes / frames.max(1) >= 2 << 20)
+    (bare_frames >= 30 && bare_frames * 2 >= frames) || (bytes >= 256 << 20 && bytes / frames.max(1) >= 2 << 20)
 }
 
 #[cfg(test)]
 #[test]
 fn the_map_is_not_taken_for_a_loading_screen() {
     // Seen in play: (frames, MB read, bare frames) of the map, the last one kept open longer.
-    for (frames, mb, bare) in [(72, 32, 0), (103, 31, 0), (131, 35, 1), (246, 67, 0), (20_000, 5_400, 1)] {
+    for (frames, mb, bare) in [(72, 32, 0), (103, 31, 0), (131, 35, 1), (246, 67, 0), (20_000, 5_400, 1), (351, 3, 33), (240, 3, 24)] {
         assert!(!was_loading(frames, mb << 20, bare), "{frames} {mb}");
     }
-    assert!(was_loading(108, 571 << 20, 107) && was_loading(108, 571 << 20, 0) && was_loading(40, 0, 30));
+    assert!(was_loading(108, 571 << 20, 107) && was_loading(108, 571 << 20, 0) && was_loading(40, 0, 30) && was_loading(286, 1374 << 20, 285));
 }
 
 #[cfg(test)]

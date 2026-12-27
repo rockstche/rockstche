@@ -624,6 +624,62 @@ impl Layout {
         self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
     }
 
+    /// What [`Layout::detile`] of the same subresource copies, as address
+    /// arithmetic, a piece per depth slice: for a detiling elsewhere (a
+    /// shader). `None` where there is none (linear, the XOR modes), where the
+    /// arithmetic does not fit [`Piece`], or where a block of the subresource
+    /// ends past `tiled_len` bytes.
+    pub fn pieces(&self, tiled_len: u64, mip: u32, slice: u32) -> Option<Vec<Piece>> {
+        let m = self.mips.get(mip as usize)?;
+        let three_d = self.desc.dimension == Dimension::Tex3d;
+        let first = if three_d { 0 } else { slice };
+        if self.pattern[0].is_empty() || self.desc.samples != 1 || first >= self.slices || (three_d && slice != 0) {
+            return None;
+        }
+        // Coordinate bit `i` lands on the address bit in nibble `i`.
+        let bits = |axis: usize| {
+            let table = &self.pattern[axis];
+            let n = table.len().trailing_zeros();
+            if !table.len().is_power_of_two() || table.len() != self.block[axis] as usize || n > 8 {
+                return None;
+            }
+            let mut packed = 0;
+            for i in 0..n {
+                let to = table[1 << i];
+                if !to.is_power_of_two() || to.trailing_zeros() > 15 {
+                    return None;
+                }
+                packed |= to.trailing_zeros() << (4 * i);
+            }
+            Some((packed, n))
+        };
+        let (x_bits, y_bits) = (bits(0)?, bits(1)?);
+        let block_log2 = self.alignment.trailing_zeros();
+        let (x, y) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+        let blocks = m.pitch / self.block[0];
+        (0..m.depth)
+            .map(|z| {
+                let (s, inner) = self.split(first + z);
+                let base = u64::from(s) * self.slice_size + m.offset;
+                let last = u64::from((y + m.height - 1) / self.block[1]) * u64::from(blocks)
+                    + u64::from((x + m.width - 1) / self.block[0]);
+                let tiled = base + u64::from(*self.pattern[2].get(inner as usize)?);
+                (base + ((last + 1) << block_log2) <= tiled_len).then_some(Piece {
+                    tiled,
+                    width: m.width,
+                    height: m.height,
+                    element_log2: self.desc.element_bytes.trailing_zeros(),
+                    x,
+                    y,
+                    blocks,
+                    block_log2,
+                    x_bits,
+                    y_bits,
+                })
+            })
+            .collect()
+    }
+
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
     pub fn tile(
         &self,
@@ -738,6 +794,29 @@ impl Layout {
         }
         Ok(())
     }
+}
+
+/// One depth slice of a subresource ([`Layout::pieces`]). Its element
+/// (`cx`, `cy`), with `a = cx + x` and `b = cy + y`, lies at byte `tiled` +
+/// (((b >> yn) * blocks + (a >> xn)) << block_log2) + the low `xn` bits of
+/// `a` and `yn` bits of `b`, each moved to its address bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Piece {
+    pub tiled: u64,
+    /// In elements.
+    pub width: u32,
+    pub height: u32,
+    pub element_log2: u32,
+    /// The element of the blocks it starts at (in the mip tail; else 0).
+    pub x: u32,
+    pub y: u32,
+    /// Blocks in a row of them.
+    pub blocks: u32,
+    pub block_log2: u32,
+    /// The address bit of coordinate bit `i` in nibble `i`, and how many
+    /// bits lie inside a block (`xn`, `yn`).
+    pub x_bits: (u32, u32),
+    pub y_bits: (u32, u32),
 }
 
 fn copy_run<const DETILE: bool>(

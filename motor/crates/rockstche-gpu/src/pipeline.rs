@@ -182,7 +182,24 @@ impl Shader {
                 // Our own code for the program in place of the translation's, its bindings the
                 // translation's (`shader_replace`); after the save, which keeps the translator's
                 // output.
+                // A replacement holds the program with its screen effects: where the settings leave one
+                // out (`shader_cache::postfx_strips`), the translation without it is used. Else the
+                // composite kept its dark edges and vignette while the local-exposure grid went without
+                // them: blocks in the sky and a dark lower part of the picture.
+                let stripped = !without
+                    && done.is_ok()
+                    && crate::shader_replace::has(&self.hash, self.stage)
+                    && crate::shader_cache::postfx_strips(&self.container).any();
+                if stripped {
+                    tracing::info!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        "shader replacement not used: screen effects are left out of this program and its \
+                         replacement has them"
+                    );
+                }
                 match &mut done {
+                    Ok(_) if stripped => {}
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();

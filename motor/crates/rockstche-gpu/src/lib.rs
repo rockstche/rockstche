@@ -15,13 +15,16 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+mod openobj;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
+mod carddetile;
 mod cullfirst;
 mod discard;
 mod drivercache;
+mod copykeep;
 mod ownedslab;
 mod mip_bias;
 pub mod streamload;

@@ -102,13 +102,44 @@ fn boost(up: bool) {
 /// rewrites a global table holds locks the translators wait for.
 pub(crate) struct Raised(Option<i32>);
 
+/// `ROCKSTCHE_SUBMIT_PRIORITY=1`, for tests (no faster on an RX 9070 XT, where nothing took the
+/// processor from it): without it [`submitter`] and [`helper`] change nothing, and the thread
+/// that prepares a submission, and the kept threads it waits for in it, are at the priority they
+/// started with, behind the translators.
+pub(crate) fn submit_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("ROCKSTCHE_SUBMIT_PRIORITY").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "submissions: prepared above the threads that translate lists (ROCKSTCHE_SUBMIT_PRIORITY)");
+        on
+    })
+}
+
+/// This thread above the others until the guard goes: it prepares a submission, and the card has
+/// nothing to do until that is sent.
+pub(crate) fn submitter() -> Raised {
+    if submit_priority() { raise() } else { Raised(None) }
+}
+
+/// This thread does parts of a submission's preparing, which waits for the last of them (they
+/// were at normal priority, below the translators: on a processor with every core busy the
+/// submission waited for threads that did not get to run).
+pub(crate) fn helper() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    if submit_priority() {
+        // SAFETY: this thread's pseudo-handle, used at once.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    }
+}
+
 pub(crate) fn raised() -> Raised {
+    if boost_on() { raise() } else { Raised(None) }
+}
+
+fn raise() -> Raised {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
     };
-    if !boost_on() {
-        return Raised(None);
-    }
     // SAFETY: this thread's pseudo-handle, used at once.
     unsafe {
         let was = GetThreadPriority(GetCurrentThread());
@@ -193,6 +224,11 @@ static PLACED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn committed(took: std::time::Duration) {
     COMMITTED[0].fetch_add(1, Relaxed);
     COMMITTED[1].fetch_add(took.as_micros() as u64, Relaxed);
+}
+
+/// Buffers committed on their own since the start, and the microseconds they took.
+pub(crate) fn committed_so_far() -> [u64; 2] {
+    [0, 1].map(|i| COMMITTED[i].load(Relaxed))
 }
 
 /// Says a creation in the card's memory the driver held for long (50 ms or more), with who asked:

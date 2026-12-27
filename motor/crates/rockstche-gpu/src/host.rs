@@ -7425,8 +7425,10 @@ impl Host {
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained);
         }
+        let flipping = std::time::Instant::now();
         let due = crate::texevents::due();
         if !due.is_empty() {
+            crate::submitzones::tally(crate::submitzones::Tally::Flips, due.len() as u64);
             let began = std::time::Instant::now();
             for handle in due {
                 crate::descriptor::mirror_now(handle);
@@ -7450,6 +7452,7 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
+        crate::submitzones::part(crate::submitzones::Part::Flips, flipping);
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
@@ -7459,6 +7462,7 @@ impl Host {
         for (handle, hosted) in drained.unbind {
             crate::texevents::linger(handle, hosted, number);
         }
+        let began = std::time::Instant::now();
         if !drained.uploads.is_empty() {
             // (Its textures are the title's streamed ones, named by views
             // in heaps: not tracked per flight.)
@@ -7496,10 +7500,17 @@ impl Host {
                     if !to_copy.is_empty() {
                         list.ResourceBarrier(&to_copy);
                     }
-                    for upload in &drained.uploads {
+                    let tiled: Vec<_> = drained.uploads.iter().map(|u| u.tiled()).collect();
+                    let rows = crate::carddetile::send(&list, number, &tiled);
+                    for (upload, rows) in drained.uploads.iter().zip(&rows) {
                         let Some((buffer, copies)) = upload.copies() else { continue };
                         let Some(texture) = upload.hosted.made() else { continue };
-                        for (subresource, footprint) in copies {
+                        if upload.tiled().is_some() && rows.is_none() {
+                            continue;
+                        }
+                        let (buffer, base) = rows.as_ref().map_or((buffer, 0), |(b, at)| (b, *at));
+                        for (subresource, mut footprint) in copies {
+                            footprint.Offset += base;
                             let to = D3D12_TEXTURE_COPY_LOCATION {
                                 pResource: std::mem::transmute_copy(texture),
                                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -7540,9 +7551,13 @@ impl Host {
                 retire(buffer);
             }
         }
+        crate::submitzones::part(crate::submitzones::Part::Uploads, began);
+        let began = std::time::Instant::now();
+        crate::submitzones::tally(crate::submitzones::Tally::Slots, drained.mirrors.len() as u64);
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
+        crate::submitzones::part(crate::submitzones::Part::Slots, began);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -7562,10 +7577,13 @@ impl Host {
     fn mips_send(&self, number: u64) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
+        let began = std::time::Instant::now();
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
         let ops = crate::mips::take();
+        crate::submitzones::part(crate::submitzones::Part::MipTrim, began);
         if ops.is_empty() {
+            crate::submitzones::part(crate::submitzones::Part::Mips, began);
             return;
         }
         let _zone = rockstche_tracy::zone!("mips: the handles' copies");
@@ -7579,7 +7597,10 @@ impl Host {
             if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
                 return Some(i);
             }
-            let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+            let looked = std::time::Instant::now();
+            let texture = hosted.texture(crate::texevents::Maker::Drain).cloned();
+            crate::submitzones::part(crate::submitzones::Part::MipFinds, looked);
+            let texture = texture?;
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             seen.push(Seen { hosted: hosted.clone(), texture, state });
             Some(seen.len() - 1)
@@ -7604,16 +7625,30 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
+                let tiled: Vec<_> = ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        Op::Upload { buffer, tiled, .. } => Some(tiled.as_ref().map(|t| (buffer, t))),
+                        _ => None,
+                    })
+                    .collect();
+                let mut rows = crate::carddetile::send(&list, number, &tiled).into_iter();
                 for op in &ops {
                     match op {
-                        Op::Upload { into, buffer, copies } => {
+                        Op::Upload { into, buffer, copies, tiled } => {
                             buffers.push(buffer.clone());
+                            let rows = rows.next().flatten();
+                            if tiled.is_some() && rows.is_none() {
+                                continue;
+                            }
+                            let (buffer, base) = rows.as_ref().map_or((buffer, 0), |(b, at)| (b, *at));
                             let Some(i) = find(&mut seen, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
                             }
-                            for &(subresource, footprint) in copies {
+                            for &(subresource, mut footprint) in copies {
+                                footprint.Offset += base;
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&seen[i].texture),
                                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -7664,11 +7699,13 @@ impl Host {
                     list.ResourceBarrier(&barriers);
                 }
                 crate::cardzones::layer_close(&list);
+                let sending = std::time::Instant::now();
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
+                crate::submitzones::part(crate::submitzones::Part::MipSends, sending);
                 Ok(())
             })()
         };
@@ -7691,18 +7728,24 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
+        let dropping = std::time::Instant::now();
         for buffer in buffers {
             retire(buffer);
         }
         drop(seen);
         drop(ops);
+        crate::submitzones::part(crate::submitzones::Part::MipDrops, dropping);
+        crate::submitzones::part(crate::submitzones::Part::Mips, began);
+        let began = std::time::Instant::now();
         for (handle, _) in shows {
             let slots = crate::texevents::slots_showing(handle);
+            crate::submitzones::tally(crate::submitzones::Tally::MipSlots, slots.len() as u64);
             crate::mips::remade(slots.len() as u64);
             for slot in slots {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
             }
         }
+        crate::submitzones::part(crate::submitzones::Part::MipSlots, began);
     }
 
     /// Ahead of submission `number`'s lists: the uploads of
@@ -9487,6 +9530,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return submitted;
         }
+        let _above = crate::streamload::submitter();
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
@@ -10014,6 +10058,7 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
+        let opened = std::time::Instant::now();
         let mut sent_objects = std::collections::HashSet::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
@@ -10026,7 +10071,7 @@ impl Host {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                if matches!(crate::shadow::object_open(object), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
                 }
             }
@@ -10035,6 +10080,7 @@ impl Host {
                 crate::bufobj::submitting(used);
             }
         }
+        crate::submitzones::part(crate::submitzones::Part::Open, opened);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
@@ -13465,6 +13511,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        crate::submitzones::frame();
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -13645,6 +13692,7 @@ impl Meter {
             self.logged = std::time::Instant::now();
             self.intervals_line();
             crate::submitahead::line(frames);
+            crate::submitzones::line();
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();

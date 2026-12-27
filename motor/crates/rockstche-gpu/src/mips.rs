@@ -520,8 +520,15 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 /// in the order queued.
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
-    /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    /// footprint of its bytes in `buffer`; with `tiled`, `buffer` holds tiled
+    /// bytes and the footprints are of the rows the card makes of them, from
+    /// their start.
+    Upload {
+        into: Arc<Hosted>,
+        buffer: ID3D12Resource,
+        copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        tiled: Option<crate::carddetile::Tiled>,
+    },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -1333,11 +1340,53 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
+    let mut copies = Vec::with_capacity(parts.len());
+    // The card detiles them, if it can and nobody reads the rows here (a
+    // loaded range's are, [`level_image`], from the upload memory): the bytes
+    // go up as they are.
+    if count == DETILED_BYTES && !cpu && !hashes && crate::carddetile::on() {
+        let on_card = || {
+            let mut all: Option<crate::carddetile::Tiled> = None;
+            let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
+            for slice in slices {
+                let relocated_layout;
+                let (r, in_layout) = if whole {
+                    (layout, slice)
+                } else {
+                    relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
+                    (&relocated_layout, 0)
+                };
+                let these: Vec<crate::texture::Part> = parts
+                    .iter()
+                    .filter(|p| p.1 == slice)
+                    .map(|&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
+                    .collect();
+                let more = crate::carddetile::plan(r, bytes.len(), total, &these)?;
+                match &mut all {
+                    Some(all) => all.join(more),
+                    None => all = Some(more),
+                }
+            }
+            all
+        };
+        if let Some(tiled) = on_card()
+            && let Some((buffer, at, data)) = crate::texevents::upload_memory(len)
+        {
+            // SAFETY: the cut is of that many bytes, ours alone.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+            for &(level, slice, sub, f, rows, _) in &parts {
+                d.done.push((level, slice));
+                add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+                copies.push((sub, f));
+            }
+            d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, tiled: Some(tiled.lying_at(at)) });
+            return d;
+        }
+    }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;
     };
-    let mut copies = Vec::with_capacity(parts.len());
     let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
@@ -1385,7 +1434,7 @@ fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
+        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, tiled: None });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
     d
