@@ -17,23 +17,28 @@
 #include <urlmon.h>
 #include <winhttp.h>
 #include <wincrypt.h>
+#include <bcrypt.h>
 #include <softpub.h>
 #include <wintrust.h>
 #pragma comment(lib, "wintrust.lib")
 #pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "urlmon.lib")
 #pragma comment(lib, "advapi32.lib")
 #include <dxgi.h>
 #pragma comment(lib, "dxgi.lib")
 #include <algorithm>
+#include <atomic>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 #include "recomendado.h"
+#include "sincronia.h"
 
 namespace {
 // Controls. Text, cards and panels are painted by the window itself
@@ -58,13 +63,14 @@ constexpr int AdviseButton = 125;
 constexpr int AdviseHomeButton = 126; // the same, over the banner of "Jogar"
 // The Componentes page's rows: one button each.
 constexpr int PartFirst = 431;
-constexpr int PartCount = 8;
+constexpr int PartCount = 16;
 // Tabs (Jogar, Configurações, Perfis, Componentes), the settings' sections, and the
 // links of the play page's cards.
 constexpr int TabFirst = 401;
 constexpr int TabCount = 4;
 constexpr int SideFirst = 411;
-constexpr int SideCount = 4;
+constexpr int SideCount = 8;
+constexpr int FolderSection = 7; // Jogo e cache: rows of its own, not lists
 constexpr int LinkProfiles = 421;
 constexpr int LinkSettings = 422;
 constexpr int LinkShaders = 423;
@@ -102,6 +108,14 @@ constexpr int AdviseHomeX = (ClientW - AdviseHomeW) / 2;
 constexpr int AdviseHomeY = BannerH - 52; // under the name, from the banner's top
 constexpr int BottomY = 600;
 constexpr int SideW = 250;
+// The rows of the settings' sections and of Componentes: what does not fit is scrolled to.
+constexpr int RowsTop = TopH + 62;
+constexpr int RowH = 76;
+constexpr int RowsShown = 6;
+constexpr int PartH = 59;
+constexpr int PartsShown = 8;
+constexpr int ListW = 330;
+constexpr int ListX = ClientW - 36 - ListW;
 
 HBRUSH backgroundBrush = nullptr;
 HBRUSH fieldBrush = nullptr;
@@ -113,6 +127,9 @@ int hoveredButton = 0;
 // The page shown (0 Jogar, 1 Configurações, 2 Perfis, 3 Componentes) and the settings' section.
 int currentPage = 0;
 int currentSection = 0;
+// The first row seen of each section, and of Componentes.
+int sectionAt[SideCount]{};
+int partsAt = 0;
 // The line at the bottom: what happened last.
 std::wstring statusText;
 std::wstring statusTitle;
@@ -121,80 +138,63 @@ std::wstring gpuName;
 void SetStatus(HWND window, const std::wstring& text, const std::wstring& title = {});
 void GoTo(HWND window, int page, int section = -1);
 
+// The page "Configurações": opcoes.h, written by opcoes.py from the engine's own list of
+// options, so that a value the engine does not know cannot be here.
+// `key`: the profile's line ("RTCHE_OPCAO_<key>": an option of F10's; "TECLAS:<key>": a line
+// of the file of the mouse and the keys). `fresh`: new in this version. `usual`: the value
+// one never chosen stands for; or `first`: the entry ahead of the options, which leaves the
+// profile without the line (the engine's own value).
 struct Choice { const wchar_t* label; const char* value; };
 struct GraphicSetting {
     const wchar_t* label;
     const wchar_t* help;
     const char* key;
     int section;
-    Choice options[24]; // the last stays empty: the lists end there
+    bool fresh;
+    const char* usual;
+    const wchar_t* first;
+    const Choice* options;
+    int count;
 };
-// The RTche engine's own settings (read by `ROCKSTCHE-motor.exe play`, also
-// changed by F10 in the game). The first entry of each list, "Padrão", leaves
-// the profile without the line: the engine's own value.
-constexpr GraphicSetting Settings[] = {
-    // "play" reads it: the console the title sees, or (PlayStation 5 Pro) the detail
-    // of that console's profile over the Series X. "Padrão" is the Series X.
-    {L"Perfil do console", L"Os gráficos de qual console o jogo usa. Series S é o mais leve; PlayStation 5 Pro tem mais detalhes e pede placa de 12 GB ou mais.",
-     "RTCHE_CONSOLE", 0, {{L"Xbox Series S (mais leve)", "series-s"}, {L"PlayStation 5 Pro (mais detalhes)", "ps5-pro"}}},
-    {L"Janela", L"Tela cheia sem borda ocupa o monitor todo. Em janela dá para ver a área de trabalho.",
-     "RTCHE_WINDOW", 0, {{L"Tela cheia sem borda", "borderless"}, {L"Janela", "windowed"}}},
-    {L"Limite de FPS na tela", L"O máximo de quadros por segundo. Acima de 60, só com monitor de mais de 60 Hz ou sincronização vertical desligada (F10).",
-     "RTCHE_FPS", 0, {{L"30 FPS", "30"}, {L"40 FPS", "40"}, {L"50 FPS", "50"}, {L"60 FPS", "60"}, {L"120 FPS", "120"}, {L"Ilimitado", "300"}}},
-    {L"Painel F3 ao abrir", L"FPS, memória e processador no canto da tela. F3 liga e desliga no jogo.",
-     "RTCHE_PANEL", 0, {{L"Ligado", "1"}, {L"Desligado", "0"}}},
-    {L"Resolução", L"O tamanho da imagem na tela. Escolha a do seu monitor.",
-     "RTCHE_RESOLUCAO", 1, {{L"1920 × 1080", "1920x1080"}, {L"2560 × 1440", "2560x1440"}, {L"3440 × 1440 (ultrawide)", "3440x1440"}, {L"3840 × 2160 (4K)", "3840x2160"}}},
-    {L"Upscaler", L"Padrão: DLSS nas placas NVIDIA RTX, FSR nas AMD. O DLSS é o do próprio driver da NVIDIA (em teste).",
-     "RTCHE_UPSCALER", 1, {{L"FSR 4", "fsr"}, {L"FSR 3.1 (mais FPS, imagem menos limpa)", "fsr31"}, {L"DLSS (NVIDIA RTX, teste)", "dlss"}}},
-    {L"Qualidade do upscaler", L"Quanto da resolução o jogo desenha antes de o FSR ou o DLSS ampliar. Quanto menos, mais FPS e menos nitidez.",
-     "RTCHE_QUALIDADE", 1, {{L"Nativo (100%)", "nativo"}, {L"Qualidade (67%)", "qualidade"}, {L"Equilíbrio (58%)", "equilibrio"}, {L"Desempenho (50%)", "desempenho"}, {L"Do próprio jogo (67%, sem FSR nem DLSS)", "desligado"}}},
-    // The engine's ROCKSTCHE_STREAM_BUDGET ("play" reads RTCHE_TEXTURAS). "Padrão" is
-    // automatic by the card's memory, in the engine; its list item says how much.
-    {L"Memória de texturas", L"Automático pela sua placa: 12 GB ou mais usa o do jogo; 8 GB, metade da memória. Texturas borradas ou sem carregar: suba. Se o jogo cair: desça.",
-     "RTCHE_TEXTURAS", 1, {{L"2500 MB (mais leve)", "2500"}, {L"3000 MB", "3000"}, {L"3500 MB", "3500"}, {L"4000 MB", "4000"}, {L"4500 MB", "4500"}, {L"5000 MB", "5000"}, {L"Do jogo (6 GB, placas de 12 GB ou mais)", "jogo"}}},
-    {L"Geração de quadros", L"Cria quadros entre os reais: mais FPS na tela, um pouco mais de atraso. FSR 4 FG só nas RX 9000. XeSS FG (a do Xbox) funciona em qualquer placa e usa o XeLL para reduzir o atraso.",
-     "RTCHE_FG", 1, {{L"FSR 3 FG (2×)", "fsr3"}, {L"FSR 4 FG (RX 9000)", "fsr4"}, {L"DLSS FG (RTX 40/50, teste)", "dlss"}, {L"XeSS FG 2× (com XeLL)", "xess2"}, {L"XeSS FG 3× (com XeLL)", "xess3"}, {L"XeSS FG 4× (com XeLL)", "xess4"},
-        {L"Chimas Gen 2× (teste)", "chimas"}, {L"Chimas Gen 3× (teste)", "chimas3"},
-        {L"Desligada", "0"}}},
-    // The engine's ROCKSTCHE_SUBRENDER_WORKERS ("play" reads RTCHE_PARALELO). "Padrão": the engine
-    // measures while playing and chooses at the next start.
-    {L"Placa e processador em paralelo", L"Automático: mede quem tem folga e liga sozinho na próxima abertura. Ligado: já começa agora (teste).",
-     "RTCHE_PARALELO", 1, {{L"Ligado (teste)", "1"}, {L"Desligado", "0"}}},
-    // The same line the engine's F10 switch keeps (RTCHE_JOGO_ROCKSTCHE_MNK): the
-    // engine reads it at start. "Padrão" (no line) starts with the controller.
-    {L"Começar com", L"Como o jogo abre: com mouse e teclado ligados ou com controle. Sem controle, escolha Mouse e teclado. No jogo dá para trocar pelo F10.",
-     "RTCHE_JOGO_ROCKSTCHE_MNK", 2, {{L"Mouse e teclado", "on"}, {L"Controle", "off"}}},
-    // The same lines the engine's F10 mouse options keep: the launcher and F10
-    // show and change one value. Vertical, aiming and weapon wheel are in F10.
-    {L"Sensibilidade do mouse", L"A velocidade da câmera com o mouse (1.0 é a normal). No F10 também tem sensibilidade vertical, mirando e da roleta de armas.",
-     "RTCHE_JOGO_ROCKSTCHE_MOUSE_SCALE", 2, {{L"0.1", "0.1"}, {L"0.2", "0.2"}, {L"0.3", "0.3"}, {L"0.4", "0.4"}, {L"0.5", "0.5"}, {L"0.6", "0.6"}, {L"0.7", "0.7"}, {L"0.8", "0.8"}, {L"0.9", "0.9"}, {L"1.0 (normal)", "1.0"}, {L"1.25", "1.25"}, {L"1.5", "1.5"}, {L"1.75", "1.75"}, {L"2.0", "2.0"}, {L"2.5", "2.5"}, {L"3.0", "3.0"}, {L"3.5", "3.5"}, {L"4.0", "4.0"}, {L"4.5", "4.5"}, {L"5.0", "5.0"}, {L"5.5", "5.5"}, {L"6.0", "6.0"}}},
-    {L"Inverter mouse Y", L"Mouse para cima olha para baixo. Também muda pelo F10.",
-     "RTCHE_JOGO_ROCKSTCHE_MOUSE_INVERT_Y", 2, {{L"Não", "off"}, {L"Sim", "on"}}},
-    {L"Mod Menu", L"Menu de trapaças do modo história. F4 abre no jogo (no controle, RB + seta esquerda). Já vem ligado; aqui você desliga.",
-     "RTCHE_MODMENU", 2, {{L"Desligado", "0"}, {L"Kerosene", "kerosene"}}},
-};
+#include "opcoes.h"
 constexpr int SettingCount = static_cast<int>(ARRAYSIZE(Settings));
+static_assert(GraphicsFirst + SettingCount <= 350, "the lists' numbers run into the others");
+const std::string KeysMark = "TECLAS:";
 
-// The lists without a "Padrão" of their own: the value one never chosen shows, as
-// the engine takes it; null for the others.
-const char* Unchosen(const char* key)
+// What the lists hold now: the options, the monitors connected, and a value chosen in F10
+// that the options do not have.
+struct Entry { std::wstring label; std::string value; bool none = false; };
+std::vector<Entry> Lists[SettingCount];
+
+// `fresh`: (nearly) all of it is new, said beside its name and not at each row.
+struct Section { const wchar_t* name; const wchar_t* title; const wchar_t* subtitle; bool fresh; };
+constexpr Section Sections[SideCount] = {
+    {L"Tela e saída", L"TELA E SAÍDA", L"Perfil do console, janela, monitor, FPS, HDR e painel F3", false},
+    {L"Renderização", L"RENDERIZAÇÃO", L"Resolução, upscaler, geração de quadros e memória da placa", false},
+    {L"Imagem", L"IMAGEM", L"Texturas, distância, reflexos, efeitos e filtros", true},
+    {L"NVIDIA RTX", L"NVIDIA RTX", L"Reflex, Ray Reconstruction, geração DLSS e DLSS 5", true},
+    {L"Controles", L"CONTROLES", L"Mouse, teclado, controle e DualSense", false},
+    {L"Jogo e som", L"JOGO E SOM", L"Idioma, mod menu, primeira pessoa, som e clima", false},
+    {L"Avançado", L"AVANÇADO", L"Ajustes finos. Na dúvida, deixe no padrão", true},
+    {L"Jogo e cache", L"JOGO E CACHE", L"Pasta do jogo, shaders, registros, arquivos e disco dos shaders", false},
+};
+constexpr int FolderRows = 5;
+
+// How many rows a section has.
+constexpr int RowsOf(int section)
 {
-    if (strcmp(key, "RTCHE_RESOLUCAO") == 0) return "2560x1440";
-    if (strcmp(key, "RTCHE_QUALIDADE") == 0) return "nativo";
-    return nullptr;
+    int rows = section == FolderSection ? FolderRows : 0;
+    for (const auto& setting : Settings) rows += setting.section == section;
+    return rows;
 }
 
-// The entries of setting `i`'s list ahead of its options: "Padrão", or none.
-int Ahead(int i) { return Unchosen(Settings[i].key) ? 0 : 1; }
-
-struct Section { const wchar_t* name; const wchar_t* title; const wchar_t* subtitle; int count; };
-constexpr Section Sections[SideCount] = {
-    {L"Tela e saída", L"TELA E SAÍDA", L"Perfil do console, janela, limite de FPS e painel", 4},
-    {L"Renderização", L"RENDERIZAÇÃO", L"Resolução, upscaler, memória da placa, geração de quadros e paralelo", 6},
-    {L"Controles", L"CONTROLES", L"Mouse e teclado ou controle, mouse e mod menu", 4},
-    {L"Jogo e cache", L"JOGO E CACHE", L"Pasta do jogo, shaders, registros, arquivos e disco dos shaders", 5},
-};
+// Where setting `i` lies among the rows of its section.
+constexpr int SettingRow(int i)
+{
+    int row = 0;
+    for (int k = 0; k < i; ++k) row += Settings[k].section == Settings[i].section;
+    return row;
+}
 
 std::filesystem::path LauncherFolder()
 {
@@ -206,8 +206,18 @@ std::filesystem::path LauncherFolder()
     return std::filesystem::path(path).parent_path();
 }
 
+// RTCHE_PERFIL_TESTE names another profile's folder, for a trial that must not
+// touch the player's own.
+std::filesystem::path TrialProfile()
+{
+    wchar_t path[MAX_PATH]{};
+    const DWORD length = GetEnvironmentVariableW(L"RTCHE_PERFIL_TESTE", path, MAX_PATH);
+    return length > 0 && length < MAX_PATH ? std::filesystem::path(path) : std::filesystem::path();
+}
+
 std::filesystem::path ProfileFolder()
 {
+    if (const auto trial = TrialProfile(); !trial.empty()) return trial;
     wchar_t path[MAX_PATH]{};
     if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, path))) {
         throw std::runtime_error("profile folder unavailable");
@@ -221,97 +231,139 @@ bool IsSettingLine(const std::string& line, const std::string& key)
            line.size() > key.size() && line[key.size()] == '=';
 }
 
+// UTF-8 and Windows' own text.
+std::string Utf8(const std::wstring& text)
+{
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(size, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(), size, nullptr, nullptr);
+    return out;
+}
+
+std::wstring Wide(const std::string& text)
+{
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    std::wstring out(size, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size);
+    return out;
+}
+
+// A text file's lines; none without the file. One that is there and does not open is an
+// error: written back, it would be lost.
+std::vector<std::string> LinesOf(const std::filesystem::path& path)
+{
+    std::vector<std::string> lines;
+    std::error_code error;
+    if (!std::filesystem::exists(path, error)) return lines;
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("file unreadable");
+    for (std::string line; std::getline(input, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(line);
+    }
+    if (input.bad()) throw std::runtime_error("file read failed");
+    return lines;
+}
+
+void WriteLines(const std::filesystem::path& path, const std::vector<std::string>& lines, const char* end)
+{
+    std::filesystem::create_directories(path.parent_path());
+    wchar_t temporary[MAX_PATH]{};
+    if (!GetTempFileNameW(path.parent_path().c_str(), L"rec", 0, temporary)) throw std::runtime_error("temporary file unavailable");
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    for (const auto& line : lines) output << line << end;
+    output.close();
+    if (!output || !MoveFileExW(temporary, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temporary);
+        throw std::runtime_error("settings save failed");
+    }
+}
+
+std::string Trimmed(const std::string& text)
+{
+    const auto first = text.find_first_not_of(" \t\r");
+    return first == std::string::npos ? std::string() : text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
+}
+
+// The mouse and the keys (teclas.ini, which the engine reads and its F10 writes too):
+// "Key = Value", "# comment".
+std::filesystem::path KeysFile() { return ProfileFolder() / L"teclas.ini"; }
+
+bool IsKeyLine(const std::string& line, const std::string& key)
+{
+    const auto code = line.substr(0, line.find('#'));
+    const auto equals = code.find('=');
+    if (equals == std::string::npos) return false;
+    const auto name = Trimmed(code.substr(0, equals));
+    return _stricmp(name.c_str(), key.c_str()) == 0 || (key == "AimSensitivity" && _stricmp(name.c_str(), "MouseSensitivity") == 0);
+}
+
+std::string KeysValue(const std::string& key)
+{
+    std::string value;
+    for (const auto& line : LinesOf(KeysFile())) {
+        if (IsKeyLine(line, key)) value = Trimmed(line.substr(line.find('=') + 1, line.find('#') - line.find('=') - 1));
+    }
+    return value;
+}
+
+// A file not made yet starts with the engine's usual keys (teclas-padrao.ini, beside the
+// launcher); without those too, the engine adds them itself.
+void SetKeys(const sincronia::Values& values)
+{
+    auto lines = LinesOf(KeysFile());
+    if (lines.empty()) lines = LinesOf(LauncherFolder() / L"teclas-padrao.ini");
+    if (!lines.empty() && lines[0].rfind("\xEF\xBB\xBF", 0) == 0) lines[0].erase(0, 3);
+    for (const auto& [key, value] : values) {
+        const std::string said = key + " = " + value;
+        std::vector<std::string> now;
+        bool put = false;
+        for (const auto& line : lines) {
+            if (!IsKeyLine(line, key)) {
+                now.push_back(line);
+            } else if (!put) {
+                now.push_back(said);
+                put = true;
+            }
+        }
+        if (!put) now.insert(now.begin(), said);
+        lines = std::move(now);
+    }
+    WriteLines(KeysFile(), lines, "\r\n");
+}
+
 // Writes the settings chosen since the last call to the profile: a value
-// replaces its line, "Padrão" (the first entry) takes the line away.
+// replaces its line, the first entry ("Padrão") takes the line away.
 void SaveGraphics(HWND window, const std::filesystem::path& folder)
 {
-    const auto profile = folder / L"scarlett-pc-settings.txt";
-    std::map<std::string, std::string> changes;
+    sincronia::Values changes, keys;
     for (int i = 0; i < SettingCount; ++i) {
         HWND combo = GetDlgItem(window, GraphicsFirst + i);
-        if (!GetPropW(combo, L"Changed")) {
-            continue;
-        }
+        if (!GetPropW(combo, L"Changed")) continue;
         const auto selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
-        int entries = 0;
-        while (Settings[i].options[entries].label) ++entries;
-        // (The entry after the last is F10's own choice, whose lines stay.)
-        const auto option = selected - Ahead(i);
-        if (selected >= 0 && option < entries) {
-            changes.emplace(Settings[i].key, option >= 0 ? Settings[i].options[option].value : "");
+        if (selected < 0 || static_cast<size_t>(selected) >= Lists[i].size()) continue;
+        const auto& entry = Lists[i][static_cast<size_t>(selected)];
+        const std::string key = Settings[i].key;
+        if (key.rfind(KeysMark, 0) == 0) {
+            keys[key.substr(KeysMark.size())] = entry.value;
+        } else {
+            // (An option of F10's at its own value needs no line.)
+            const bool usual = Settings[i].usual && key.rfind(sincronia::Line, 0) == 0 && entry.value == Settings[i].usual;
+            changes[key] = entry.none || usual ? std::string() : entry.value;
         }
     }
-    if (changes.empty()) {
-        return;
-    }
-
-    std::string contents;
-    if (std::filesystem::exists(profile)) {
-        std::ifstream input(profile, std::ios::binary);
-        if (!input) {
-            throw std::runtime_error("profile unreadable");
+    if (!changes.empty()) {
+        const auto profile = folder / L"scarlett-pc-settings.txt";
+        const auto old = LinesOf(profile);
+        auto lines = sincronia::Read(old);
+        for (const auto& [key, value] : changes) {
+            if (value.empty()) lines.erase(key);
+            else lines[key] = value;
         }
-        for (std::string line; std::getline(input, line);) {
-            bool replaced = false;
-            for (const auto& change : changes) {
-                // A setting changed here again drops what F10 kept of it in the game
-                // (RTCHE_JOGO_<engine variable>, written by the engine's menu).
-                static const std::map<std::string, std::vector<std::string>> fromGame = {
-                    {"RTCHE_RESOLUCAO", {"ROCKSTCHE_RESOLUTION"}},
-                    {"RTCHE_QUALIDADE", {"ROCKSTCHE_UPSCALER", "ROCKSTCHE_UPSCALER_SCALE"}},
-                    {"RTCHE_UPSCALER", {"ROCKSTCHE_UPSCALER", "ROCKSTCHE_FSR_VERSION"}},
-                    {"RTCHE_FG", {"ROCKSTCHE_FRAME_GENERATION", "ROCKSTCHE_FRAME_GENERATOR", "ROCKSTCHE_XESS_FG"}},
-                    {"RTCHE_FPS", {"ROCKSTCHE_FRAME_RATE"}},
-                    {"RTCHE_WINDOW", {"ROCKSTCHE_BORDERLESS"}},
-                };
-                const auto game = fromGame.find(change.first);
-                if (game != fromGame.end()) {
-                    for (const auto& variable : game->second) {
-                        if (IsSettingLine(line, "RTCHE_JOGO_" + variable)) replaced = true;
-                    }
-                }
-                // The launcher's older lines for the mouse, now the F10 menu's.
-                static const std::map<std::string, std::string> older = {
-                    {"RTCHE_JOGO_ROCKSTCHE_MOUSE_SCALE", "RTCHE_MOUSE"},
-                    {"RTCHE_JOGO_ROCKSTCHE_MOUSE_INVERT_Y", "RTCHE_INVERT"},
-                };
-                const auto old = older.find(change.first);
-                if (old != older.end() && IsSettingLine(line, old->second)) replaced = true;
-                if (IsSettingLine(line, change.first)) {
-                    replaced = true;
-                    break;
-                }
-            }
-            if (!replaced) {
-                if (!line.empty() && line.back() == '\r') line.pop_back();
-                contents += line + "\r\n";
-            }
-        }
-        if (input.bad()) {
-            throw std::runtime_error("profile read failed");
-        }
+        if (const auto now = sincronia::Rewrite(old, lines); now != old) WriteLines(profile, now, "\r\n");
     }
-    for (const auto& [key, value] : changes) {
-        if (!value.empty()) {
-            contents += key + "=" + value + "\r\n";
-        }
-    }
-
-    std::filesystem::create_directories(folder);
-    wchar_t temporary[MAX_PATH]{};
-    if (!GetTempFileNameW(folder.c_str(), L"gfx", 0, temporary)) {
-        throw std::runtime_error("temporary profile unavailable");
-    }
-    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-    output << contents;
-    output.close();
-    if (!output || !MoveFileExW(temporary, profile.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(temporary);
-        throw std::runtime_error("profile save failed");
-    }
-    for (int i = 0; i < SettingCount; ++i) {
-        RemovePropW(GetDlgItem(window, GraphicsFirst + i), L"Changed");
-    }
+    if (!keys.empty()) SetKeys(keys);
+    for (int i = 0; i < SettingCount; ++i) RemovePropW(GetDlgItem(window, GraphicsFirst + i), L"Changed");
 }
 
 HWND AddControl(HWND parent, const wchar_t* type, const wchar_t* text, DWORD style,
@@ -395,173 +447,71 @@ void SetProfileValue(const std::string& key, const std::string& value)
     }
 }
 
-// What F10 changed in the game (RTCHE_JOGO_<engine variable>, written by the
-// engine's menu) and the launcher's own lines are one choice: each opening of
-// the launcher turns the game's lines into the launcher's, so both show and
-// use the same. A choice the launcher's lists do not have (a size and a mode
-// of F10's alone) keeps its lines, and its list shows it as F10's.
-std::map<std::string, std::wstring> FromF10;
+std::filesystem::path TitleFolder();
+bool RtxCard();
 
+// F10's options (the engine writes them), and which of the launcher's choices the engine
+// gave them last.
+std::filesystem::path GameMenuFile() { return TitleFolder() / L"rockstche.ini"; }
+std::filesystem::path GivenFile() { return TitleFolder() / L"launcher-escolhas.txt"; }
+
+// The key and the value of a line of F10's file ("key = value", "; comment").
+bool GameMenuLine(const std::string& line, std::string& key, std::string& value)
+{
+    const std::string whole = Trimmed(line);
+    const auto equals = whole.find('=');
+    if (whole.empty() || whole[0] == ';' || whole[0] == '#' || whole[0] == '[' || equals == std::string::npos) return false;
+    key = Trimmed(whole.substr(0, equals));
+    value = Trimmed(whole.substr(equals + 1, whole.find_first_of(";#", equals) - equals - 1));
+    return true;
+}
+
+// The values of a list of the page.
+std::vector<std::string> ValuesOf(const GraphicSetting& setting)
+{
+    std::vector<std::string> values;
+    for (int k = 0; k < setting.count; ++k) values.push_back(setting.options[k].value);
+    return values;
+}
+
+// What F10 changed in the game and the launcher's own lines are one choice (sincronia.h):
+// each opening of the launcher takes the game's changes into its lines, and the lines of
+// older versions into those of now.
 void TakeGameChoices()
 {
-    FromF10.clear();
     const auto profile = ProfileFolder() / L"scarlett-pc-settings.txt";
-    std::vector<std::string> lines;
-    std::map<std::string, std::string> saved;
-    {
-        std::ifstream input(profile, std::ios::binary);
-        for (std::string line; std::getline(input, line);) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            const auto equals = line.find('=');
-            if (equals != std::string::npos) saved[line.substr(0, equals)] = line.substr(equals + 1);
-            lines.push_back(line);
-        }
+    const auto old = LinesOf(profile);
+    auto lines = sincronia::Read(old);
+    std::vector<sincronia::Option> options;
+    std::vector<std::string> sizes;
+    for (const auto& setting : Settings) {
+        const std::string key = setting.key, usual = setting.usual ? setting.usual : "";
+        if (key == "RTCHE_RESOLUCAO") sizes = ValuesOf(setting);
+        if (key.rfind(sincronia::Line, 0) == 0) options.push_back({key.substr(sincronia::Line.size()), usual, ValuesOf(setting)});
+        if (key.rfind(KeysMark, 0) == 0) options.push_back({key.substr(KeysMark.size()), usual, ValuesOf(setting)});
     }
-    const auto own = [&](const char* key) {
-        const auto at = saved.find(key);
-        return at == saved.end() ? std::string() : at->second;
-    };
-    const auto game = [&](const char* variable) { return own((std::string("RTCHE_JOGO_") + variable).c_str()); };
-    std::vector<std::string> drop;
-    std::map<std::string, std::string> set;
-    const auto taken = [&](const char* variable) { drop.push_back(std::string("RTCHE_JOGO_") + variable); };
-    // An empty line (written by 1.24.0 and before) took the launcher's choice away,
-    // and the game ran at its own: a 3840x2160 output, half of it drawn. That is what
-    // the player has been playing at, so that is what the list says from now on.
-    const bool ownSize = saved.count("RTCHE_JOGO_ROCKSTCHE_RESOLUTION") && game("ROCKSTCHE_RESOLUTION").empty();
-    const bool ownScale = saved.count("RTCHE_JOGO_ROCKSTCHE_UPSCALER_SCALE") && game("ROCKSTCHE_UPSCALER_SCALE").empty();
-    for (const char* variable : {"ROCKSTCHE_RESOLUTION", "ROCKSTCHE_UPSCALER", "ROCKSTCHE_UPSCALER_SCALE",
-                                 "ROCKSTCHE_FRAME_GENERATION", "ROCKSTCHE_FRAME_GENERATOR", "ROCKSTCHE_FRAME_RATE",
-                                 "ROCKSTCHE_BORDERLESS"}) {
-        if (saved.count(std::string("RTCHE_JOGO_") + variable) && game(variable).empty()) taken(variable);
+    const auto menu = LinesOf(GameMenuFile());
+    sincronia::Values game, keys;
+    std::string key, value;
+    for (const auto& line : menu) {
+        if (GameMenuLine(line, key, value)) game[key] = value;
     }
-    // The window: F10's switch is the launcher's "Janela" by another name.
-    if (const auto whole = game("ROCKSTCHE_BORDERLESS"); whole == "on" || whole == "off") {
-        set["RTCHE_WINDOW"] = whole == "on" ? "borderless" : "windowed";
-        taken("ROCKSTCHE_BORDERLESS");
+    const auto panel = sincronia::Of(game, "perf_overlay");
+    sincronia::TakeOlder(lines, sizes, options, !panel.empty() && panel != "off" && panel != "default", keys);
+    const auto givenLines = LinesOf(GivenFile());
+    auto given = sincronia::Read(givenLines);
+    if (!menu.empty()) sincronia::TakeF10(lines, game, given, options, RtxCard());
+    // The lines first: stopped between the two, the engine only gives F10 its own choice.
+    if (const auto now = sincronia::Rewrite(old, lines); now != old) WriteLines(profile, now, "\r\n");
+    if (menu.empty()) {
+        // F10's file was taken away: the engine is to give the launcher's choices again.
+        std::error_code error;
+        std::filesystem::remove(GivenFile(), error);
+    } else if (const auto now = sincronia::Rewrite(givenLines, given); now != givenLines) {
+        WriteLines(GivenFile(), now, "\n");
     }
-    // The frame cap.
-    if (const auto fps = game("ROCKSTCHE_FRAME_RATE"); fps == "30" || fps == "40" || fps == "50" || fps == "60" ||
-        fps == "120" || fps == "300") {
-        set["RTCHE_FPS"] = fps;
-        taken("ROCKSTCHE_FRAME_RATE");
-    }
-    // The picture's size, and the part of it the game draws. Up to 1.33.2 one line,
-    // RTCHE_FSR, said both: it becomes the two.
-    struct Part { const char* value; double scale; };
-    static constexpr Part parts[] = {{"nativo", 1.0}, {"qualidade", 0.667}, {"equilibrio", 0.58}, {"desempenho", 0.5}};
-    static constexpr const char* sizes[] = {"1920x1080", "2560x1440", "3440x1440", "3840x2160"};
-    std::string part = own("RTCHE_QUALIDADE").empty() ? "nativo" : own("RTCHE_QUALIDADE");
-    if (saved.count("RTCHE_FSR")) {
-        struct Old { const char* value; const char* size; const char* part; };
-        static constexpr Old olds[] = {
-            {"nativo", "2560x1440", "nativo"}, {"qualidade", "2560x1440", "qualidade"}, {"equilibrio", "2560x1440", "equilibrio"},
-            {"desempenho", "2560x1440", "desempenho"}, {"1080nativo", "1920x1080", "desligado"}, {"720p1080", "1920x1080", "qualidade"},
-            {"4kqualidade", "3840x2160", "qualidade"}, {"4kdesempenho", "3840x2160", "desempenho"},
-            {"uw1440", "3440x1440", "nativo"}, {"uw1440qualidade", "3440x1440", "qualidade"},
-        };
-        for (const auto& old : olds) {
-            if (own("RTCHE_FSR") != old.value) continue;
-            set["RTCHE_RESOLUCAO"] = old.size;
-            set["RTCHE_QUALIDADE"] = part = old.part;
-        }
-        drop.push_back("RTCHE_FSR");
-    }
-    const auto upscaler = game("ROCKSTCHE_UPSCALER");
-    const auto output = ownSize ? std::string("3840x2160") : game("ROCKSTCHE_RESOLUTION");
-    const auto scale = ownScale ? std::string("0.5") : game("ROCKSTCHE_UPSCALER_SCALE");
-    // (FSR 3.1 chosen here stays while F10 only says "fsr", without a version of its own.)
-    const auto fsrVersion = game("ROCKSTCHE_FSR_VERSION");
-    const bool older = fsrVersion == "3.1" || (fsrVersion.empty() && own("RTCHE_UPSCALER") == "fsr31");
-    if (upscaler == "fsr" || upscaler == "dlss") {
-        set["RTCHE_UPSCALER"] = upscaler == "fsr" && older ? "fsr31" : upscaler;
-    }
-    // Chimas Upscaler was a test's: what it left in the profile is FSR again.
-    if (own("RTCHE_UPSCALER") == "chimas" && !set.count("RTCHE_UPSCALER")) set["RTCHE_UPSCALER"] = "fsr";
-    if (saved.count("RTCHE_JOGO_ROCKSTCHE_CHIMAS_UPSCALER")) taken("ROCKSTCHE_CHIMAS_UPSCALER");
-    if (!output.empty()) {
-        if (std::any_of(std::begin(sizes), std::end(sizes), [&](const char* size) { return output == size; })) {
-            set["RTCHE_RESOLUCAO"] = output;
-            taken("ROCKSTCHE_RESOLUTION");
-        } else {
-            std::wstring shown(output.begin(), output.end());
-            if (const auto by = shown.find(L'x'); by != std::wstring::npos) shown.replace(by, 1, L" × ");
-            FromF10["RTCHE_RESOLUCAO"] = shown + L" (F10)";
-        }
-    }
-    if (!upscaler.empty() || !scale.empty()) {
-        const bool upscaled = upscaler.empty() ? part != "desligado" : upscaler != "off";
-        double drawn = 1.0;
-        for (const auto& one : parts) {
-            if (part == one.value) drawn = one.scale;
-        }
-        if (!scale.empty()) drawn = std::atof(scale.c_str());
-        std::string same = upscaled ? "" : "desligado";
-        for (const auto& one : parts) {
-            if (upscaled && std::fabs(drawn - one.scale) < 0.01) same = one.value;
-        }
-        if (!same.empty()) {
-            set["RTCHE_QUALIDADE"] = same;
-            taken("ROCKSTCHE_UPSCALER");
-            taken("ROCKSTCHE_UPSCALER_SCALE");
-        } else {
-            FromF10["RTCHE_QUALIDADE"] = (drawn < 0.42 ? L"Ultra desempenho (" : L"Outra (") +
-                                         std::to_wstring(std::lround(drawn * 100)) + L"%, F10)";
-            if (!upscaler.empty() && part != "desligado") taken("ROCKSTCHE_UPSCALER");
-        }
-    }
-    // Frame generation and what makes it. XeSS's is the launcher's alone: F10
-    // turns it off and on, and picking another generator there replaces it.
-    const auto each = game("ROCKSTCHE_FRAME_GENERATION"), maker = game("ROCKSTCHE_FRAME_GENERATOR");
-    const std::string before = own("RTCHE_FG");
-    if (each == "off") {
-        set["RTCHE_FG"] = "0";
-        taken("ROCKSTCHE_FRAME_GENERATION");
-        taken("ROCKSTCHE_FRAME_GENERATOR");
-    } else if (!maker.empty() || !each.empty()) {
-        const bool was = !before.empty() && before != "0";
-        if (each.empty() && !was) {
-            // A maker picked with generation off: still off.
-            taken("ROCKSTCHE_FRAME_GENERATOR");
-        } else {
-            // XeSS picked in F10: the launcher's XeSS entry, with F10's count (2x unless 3x or 4x), so the
-            // next opening makes its swap chain (before, it became FSR 3 here).
-            const std::string xess = each == "3x" ? "xess3" : each == "4x" ? "xess4"
-                                   : before.rfind("xess", 0) == 0 && each.empty() ? before : "xess2";
-            // Chimas Gen makes one or two (2x, 3x), an entry each; asked for 4x it makes 3x.
-            const std::string chimas = each == "3x" || each == "4x" ? "chimas3"
-                                     : before.rfind("chimas", 0) == 0 && each.empty() ? before : "chimas";
-            const std::string now = maker == "dlss" ? "dlss" : maker == "chimasnet" || (maker.empty() && before.rfind("chimas", 0) == 0) ? chimas : maker == "xess" ? xess
-                                  : maker == "fsr" ? (before == "fsr4" ? "fsr4" : "fsr3") : was ? before : "fsr3";
-            set["RTCHE_FG"] = now;
-            taken("ROCKSTCHE_FRAME_GENERATOR");
-            if (each.empty() || each == "2x" || now.rfind("xess", 0) == 0 || now.rfind("chimas", 0) == 0) {
-                taken("ROCKSTCHE_FRAME_GENERATION");
-            } else {
-                FromF10["RTCHE_FG"] = std::wstring(now == "dlss" ? L"DLSS FG " : L"FSR FG ") +
-                                      std::wstring(1, static_cast<wchar_t>(each[0])) + L"× (F10)";
-            }
-        }
-    }
-    std::string contents;
-    bool changed = false;
-    for (const auto& line : lines) {
-        const bool gone = std::any_of(drop.begin(), drop.end(), [&](const auto& key) { return IsSettingLine(line, key); }) ||
-                          std::any_of(set.begin(), set.end(), [&](const auto& kept) { return IsSettingLine(line, kept.first); });
-        if (gone) changed = true;
-        else contents += line + "\r\n";
-    }
-    for (const auto& [key, value] : set) {
-        contents += key + "=" + value + "\r\n";
-        changed = true;
-    }
-    if (!changed) return;
-    wchar_t temporary[MAX_PATH]{};
-    if (!GetTempFileNameW(ProfileFolder().c_str(), L"f10", 0, temporary)) return;
-    std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-    out << contents;
-    out.close();
-    if (!out || !MoveFileExW(temporary, profile.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) DeleteFileW(temporary);
+    for (auto at = keys.begin(); at != keys.end();) at = KeysValue(at->first).empty() ? std::next(at) : keys.erase(at);
+    if (!keys.empty()) SetKeys(keys);
 }
 
 // Where the engine keeps the shaders it made (with the pipelines and the
@@ -571,7 +521,13 @@ constexpr char ShaderDiskKey[] = "RTCHE_SHADERS_DISCO";
 
 std::filesystem::path ShaderFolder(const std::string& disk)
 {
-    if (disk.empty()) return ProfileFolder() / L"cache-rtche";
+    if (disk.empty()) {
+        // A trial's profile takes the shaders already made.
+        wchar_t made[MAX_PATH]{};
+        const DWORD length = GetEnvironmentVariableW(L"ROCKSTCHE_CACHE_DIR", made, MAX_PATH);
+        if (!TrialProfile().empty() && length > 0 && length < MAX_PATH) return made;
+        return ProfileFolder() / L"cache-rtche";
+    }
     return std::filesystem::path(std::wstring(1, static_cast<wchar_t>(disk[0])) + L":\\ROCKSTCHE-shaders");
 }
 
@@ -691,20 +647,27 @@ std::wstring JsonValue(const std::string& text, const std::string& key, size_t f
 // answer) and, of a redirect (not followed), where to. Its pages have no
 // limit of requests per address, as its API has (60 an hour, shared by all
 // of an internet provider's clients behind one address).
-DWORD GitHubHead(const std::wstring& path, std::wstring& location)
+HINTERNET HttpSession(int answerMs)
 {
-    location.clear();
-    DWORD status = 0;
     const HINTERNET session = WinHttpOpen(L"ROCKSTCHE", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                           WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) return 0;
-    WinHttpSetTimeouts(session, 10000, 10000, 10000, 15000);
+    if (!session) return nullptr;
+    WinHttpSetTimeouts(session, 10000, 10000, 10000, answerMs);
     // (Asked for by name: an old Windows setting may leave TLS 1.2 out.)
     DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
     if (!WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols))) {
         protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
         WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
     }
+    return session;
+}
+
+DWORD GitHubHead(const std::wstring& path, std::wstring& location)
+{
+    location.clear();
+    DWORD status = 0;
+    const HINTERNET session = HttpSession(15000);
+    if (!session) return 0;
     const HINTERNET host = WinHttpConnect(session, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
     const HINTERNET request = host ? WinHttpOpenRequest(host, L"HEAD", path.c_str(), nullptr, WINHTTP_NO_REFERER,
                                                         WINHTTP_DEFAULT_ACCEPT_TYPES,
@@ -832,14 +795,6 @@ DWORD WINAPI CheckForUpdate(LPVOID parameter)
     // After it: the stars never keep the version from being seen.
     LookForStars(window, temp);
     return 0;
-}
-
-std::string Utf8(const std::wstring& text)
-{
-    const int size = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(size, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(), size, nullptr, nullptr);
-    return out;
 }
 
 bool VictoryIsRunning();
@@ -1030,8 +985,10 @@ struct PackageFile { std::wstring path; unsigned long long size; };
 // place, each at its own click.
 enum class RepairStep { Both, Download, Install };
 struct VerifyJob { HWND window; std::wstring version; std::vector<std::wstring> missing; RepairStep step = RepairStep::Both; };
-// What is being downloaded now, for the line at the bottom.
+// What is being downloaded now, for the line at the bottom; `packageBusy`: the package is
+// being downloaded or put in place.
 std::wstring partDownloading;
+bool packageBusy = false;
 constexpr UINT PackageDownloaded = WM_APP + 22;
 constexpr UINT PartProgress = WM_APP + 23;
 
@@ -1290,43 +1247,23 @@ std::string NewestLog(std::filesystem::file_time_type since = (std::filesystem::
     return std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
 }
 
-// NVIDIA's shader heap (driver setting 0x001ABC0F) for the engine: at the
-// driver's 512 MB the game's ~90 thousand pipelines end sessions in
-// 0x887A0005. The engine's own "nv-profile" reads it (no administrator) and
-// sets it to 2048 MB (administrator). False only when it said it is not set.
+// The NVIDIA driver's setting for the engine (more room for shaders: at the driver's own
+// the game's many pipelines end sessions in 0x887A0005). The engine's "nvprofile" looks
+// at it and sets it where it may; 2: only an administrator can. False only then.
 bool NvShaderHeapSet()
 {
     const auto folder = LauncherFolder();
     const auto motor = (folder / L"ROCKSTCHE-motor.exe").wstring();
-    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
-    HANDLE read = nullptr, write = nullptr;
-    if (!CreatePipe(&read, &write, &inherit, 0)) return true;
-    SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOW startup{sizeof(startup)};
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdOutput = write;
-    startup.hStdError = write;
     PROCESS_INFORMATION process{};
-    std::wstring command = L"\"" + motor + L"\" nv-profile";
-    const bool started = CreateProcessW(motor.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                                        nullptr, folder.c_str(), &startup, &process) != FALSE;
-    CloseHandle(write);
-    std::string out;
-    if (started) {
-        char buffer[4096];
-        DWORD got = 0;
-        while (out.size() < (1u << 20) && ReadFile(read, buffer, sizeof(buffer), &got, nullptr) && got) out.append(buffer, got);
-        WaitForSingleObject(process.hProcess, 10000);
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
-    }
-    CloseHandle(read);
-    // "ROCKSTCHE-motor.exe: profile "...", shader heap 2048 MiB (0x80000000)"
-    // or "ROCKSTCHE-motor.exe: in no profile, shader heap not set (...)".
-    const auto at = out.find("ROCKSTCHE-motor.exe:");
-    if (at == std::string::npos) return true;
-    const auto line = out.substr(at, out.find('\n', at) - at);
-    return line.find("1024 MiB") != std::string::npos || line.find("2048 MiB") != std::string::npos;
+    std::wstring command = L"\"" + motor + L"\" nvprofile";
+    if (!CreateProcessW(motor.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, folder.c_str(), &startup, &process)) return true;
+    DWORD code = 0;
+    const bool ended = WaitForSingleObject(process.hProcess, 15000) == WAIT_OBJECT_0 && GetExitCodeProcess(process.hProcess, &code);
+    if (!ended) TerminateProcess(process.hProcess, 1);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return !ended || code != 2;
 }
 
 bool SetNvShaderHeap()
@@ -1337,7 +1274,7 @@ bool SetNvShaderHeap()
     run.fMask = SEE_MASK_NOCLOSEPROCESS;
     run.lpVerb = L"runas";
     run.lpFile = motor.c_str();
-    run.lpParameters = L"nv-profile --mb 2048";
+    run.lpParameters = L"nvprofile";
     run.lpDirectory = folder.c_str();
     run.nShow = SW_HIDE;
     if (!ShellExecuteExW(&run) || !run.hProcess) return false;
@@ -1347,6 +1284,9 @@ bool SetNvShaderHeap()
     CloseHandle(run.hProcess);
     return code == 0;
 }
+
+// What this card uses and the folder lacks, by name (Componentes).
+std::wstring LackedByCard();
 
 std::vector<Issue> Diagnose()
 {
@@ -1396,8 +1336,11 @@ std::vector<Issue> Diagnose()
         return name.find(L"NVIDIA") != std::wstring::npos;
     });
     if (nvidia && fs::is_regular_file(LauncherFolder() / L"ROCKSTCHE-motor.exe", error) && !NvShaderHeapSet()) {
-        issues.push_back({L"Placa NVIDIA: a memória de shaders do driver está no padrão (512 MB), o que derruba o jogo (erro 0x887A0005). "
-                          L"Aumento para 2048 MB (o Windows vai pedir permissão de administrador).", Fix::NvShaderHeap, {}});
+        issues.push_back({L"Placa NVIDIA: falta um ajuste no driver que dá mais espaço para os shaders. Sem ele o jogo pode fechar com o erro 0x887A0005. "
+                          L"Faço o ajuste (o Windows vai pedir permissão de administrador).", Fix::NvShaderHeap, {}});
+    }
+    if (const auto lacked = LackedByCard(); !lacked.empty()) {
+        issues.push_back({L"Faltam componentes que a sua placa usa: " + lacked + L". Baixe na aba Componentes.", Fix::None, {}});
     }
     MEMORYSTATUSEX memory{sizeof(memory)};
     if (GlobalMemoryStatusEx(&memory)) {
@@ -1540,6 +1483,7 @@ void CheckAndFix(HWND window, int button)
 void StartRepair(HWND window, int button, const std::vector<std::wstring>& missing, RepairStep step)
 {
     EnableWindow(GetDlgItem(window, button), FALSE);
+    packageBusy = true;
     SetStatus(window, step == RepairStep::Install ? std::wstring(L"Instalando o que falta...")
                           : L"Baixando o pacote completo " + (appVersion.empty() ? std::wstring(L"mais recente") : appVersion) +
                           L" para colocar o que falta... (pode levar alguns minutos)", {});
@@ -1548,6 +1492,7 @@ void StartRepair(HWND window, int button, const std::vector<std::wstring>& missi
         CloseHandle(thread);
     } else {
         delete job;
+        packageBusy = false;
         EnableWindow(GetDlgItem(window, button), TRUE);
     }
 }
@@ -1555,14 +1500,52 @@ void StartRepair(HWND window, int button, const std::vector<std::wstring>& missi
 // ---------------------------------------------------------------------------
 // Componentes: what the game needs or can use on this PC, each with its state
 // and, where something is missing, a button that gets it. The package's own
-// parts come from this version's zip on GitHub ([`RepairFiles`]); Visual C++
+// parts come from this version's zip on GitHub ([`RepairFiles`]); the runtimes of
+// Intel and NVIDIA and the add-ons for RTX cards from their own pages, each file
+// looked at (SHA-256) before it is put in place ([`FetchRuntime`]); Visual C++
 // and the DirectX runtime from Microsoft, opened only with Microsoft's
 // signature; a driver from its maker's page.
+enum Row { RowMotor, RowDirectX12, RowSdl, RowFidelity, RowXess, RowDlss, RowRr, RowStreamline, RowWarp, RowNr50, RowNr40, RowInt8, RowMfg,
+           RowVisual, RowDirectX, RowDriver };
+static_assert(RowDriver + 1 == PartCount, "a row without its button");
+// The cards a component is for.
+enum class Fits { Any, Rtx, Rtx50, Rtx20to40, Rtx20or30 };
+struct RuntimeFile { const wchar_t* name; const wchar_t* member; unsigned long long size; const char* sha; };
+// `pin`: the SHA-256 of the zip that `url` is; null: the files lie at `url` themselves.
+// `size`: of the download. `official`: from the maker's own page. `bulk`: "Baixar tudo que
+// falta" takes it too, where the card uses it.
+struct Runtime {
+    int row;
+    const wchar_t* name;
+    const wchar_t* about;
+    const wchar_t* folder;
+    const wchar_t* url;
+    const char* pin;
+    const wchar_t* maker;
+    unsigned long long size;
+    Fits fits;
+    bool official;
+    bool bulk;
+    const RuntimeFile* files;
+    int count;
+};
+#include "componentes.h"
+
+const Runtime* RuntimeOf(int row)
+{
+    for (const auto& one : Runtimes) {
+        if (one.row == row) return &one;
+    }
+    return nullptr;
+}
+
+// The rows that come with the package.
+bool OfPackage(int row) { return row <= RowFidelity || row == RowWarp; }
+
 enum class PartState { Ok, Missing, Optional, Old };
 struct Part { std::wstring name, about, shown, button; PartState state = PartState::Ok; };
 std::vector<Part> parts;
-// Downloaded and waiting for "Instalar": the package (rows 0 to 4) and
-// Microsoft's installers (rows 5 and 6).
+// Downloaded and waiting for "Instalar": the package and Microsoft's installers.
 bool packageReady = false;
 std::map<int, std::filesystem::path> installers;
 std::wstring driverPage;
@@ -1571,9 +1554,18 @@ struct InstallerJob { HWND window; std::wstring url; std::filesystem::path file;
 constexpr wchar_t VcRedistUrl[] = L"https://aka.ms/vs/17/release/vc_redist.x64.exe";
 constexpr wchar_t DirectXUrl[] = L"https://download.microsoft.com/download/1/7/1/1718CCC4-6315-4D8E-9543-8E28A4E18C4C/dxwebsetup.exe";
 
+// The runtime being fetched (its row; -1: none), its percent, and the rows waiting.
+int fetching = -1;
+int fetchedPercent = 0;
+std::vector<int> fetchQueue;
+std::atomic<bool> fetchStop{false};
+constexpr UINT RuntimeProgress = WM_APP + 25;
+constexpr UINT RuntimeDone = WM_APP + 26;
+struct RuntimeJob { HWND window; const Runtime* runtime; std::filesystem::path folder; };
+
 // The name of the card with the most memory of its own: the one the game runs on,
 // where the processor has graphics too.
-std::wstring MainCard()
+std::wstring FindMainCard()
 {
     IDXGIFactory1* factory = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) return {};
@@ -1591,6 +1583,84 @@ std::wstring MainCard()
     factory->Release();
     return name;
 }
+
+const std::wstring& MainCard()
+{
+    static const std::wstring card = FindMainCard();
+    return card;
+}
+
+// The series of an RTX card (3: an RTX 3060); 0: another card.
+int RtxSeries()
+{
+    const auto card = recomendado::Upper(MainCard());
+    return recomendado::Has(card, L"NVIDIA") ? recomendado::NumberAfter(card, L"RTX") / 1000 : 0;
+}
+
+bool RtxCard() { return recomendado::Has(recomendado::Upper(MainCard()), L"NVIDIA") && recomendado::Has(recomendado::Upper(MainCard()), L"RTX"); }
+
+// Whether this PC's card uses what is for `fits`, and which cards do.
+bool Suits(Fits fits)
+{
+    const int series = RtxSeries();
+    switch (fits) {
+    case Fits::Rtx: return RtxCard();
+    case Fits::Rtx50: return series == 5;
+    case Fits::Rtx20to40: return series >= 2 && series <= 4;
+    case Fits::Rtx20or30: return series == 2 || series == 3;
+    default: return true;
+    }
+}
+
+std::wstring OnlyFor(Fits fits)
+{
+    switch (fits) {
+    case Fits::Rtx: return L"Só para placas RTX";
+    case Fits::Rtx50: return L"Só para RTX 50";
+    case Fits::Rtx20to40: return L"Só para RTX 20, 30 e 40";
+    case Fits::Rtx20or30: return L"Só para RTX 20 e 30";
+    default: return {};
+    }
+}
+
+// How many of a runtime's files are in place; `other`: one of them of another size (a
+// version put there by hand).
+int FilesInPlace(const Runtime& one, bool* other = nullptr)
+{
+    int there = 0;
+    const auto folder = LauncherFolder() / one.folder;
+    for (int k = 0; k < one.count; ++k) {
+        std::error_code error;
+        const auto size = std::filesystem::file_size(folder / one.files[k].name, error);
+        if (error) continue;
+        ++there;
+        if (other && size != one.files[k].size) *other = true;
+    }
+    return there;
+}
+
+// Whether a file of the package belongs to a runtime's row.
+bool OfRuntime(const std::wstring& path)
+{
+    for (const auto& one : Runtimes) {
+        for (int k = 0; k < one.count; ++k) {
+            if (_wcsicmp(path.c_str(), (std::wstring(one.folder) + L"\\" + one.files[k].name).c_str()) == 0) return true;
+        }
+    }
+    return false;
+}
+
+std::wstring LackedByCard()
+{
+    std::wstring names;
+    for (const auto& one : Runtimes) {
+        if (!one.bulk || one.fits == Fits::Any || !Suits(one.fits) || FilesInPlace(one) == one.count) continue;
+        names += (names.empty() ? L"" : L", ") + std::wstring(one.name);
+    }
+    return names;
+}
+
+std::wstring Megabytes(unsigned long long bytes) { return std::to_wstring((bytes + (1ull << 19)) >> 20) + L" MB"; }
 
 // The driver of the PC's card: its version and day, from Windows' own record.
 bool CardDriver(std::wstring* card, std::wstring* version, SYSTEMTIME* day)
@@ -1649,22 +1719,51 @@ void ScanParts()
         part.button = part.state == PartState::Missing ? L"Baixar" : L"";
     };
     const auto has = [&](const wchar_t* file) { return fs::is_regular_file(folder / file, error); };
-    const size_t directx = lacks({L"D3D12\\"}), fidelity = lacks({L"fidelityfx-fsr4\\"}), dlss = lacks({L"dlss\\"}), xess = lacks({L"xess\\"});
-    own(0, L"Motor ROCKSTCHE", L"O motor, os shaders prontos e as bibliotecas que vêm no pacote",
-        missing.size() - directx - fidelity - dlss - xess, has(L"ROCKSTCHE-motor.exe"));
-    if (parts[0].state == PartState::Ok && fs::exists(folder / L"atualizacao-falhou.txt", error)) {
-        parts[0].state = PartState::Missing;
-        parts[0].shown = L"Atualização pela metade";
-        parts[0].button = L"Baixar";
+    const size_t directx = lacks({L"D3D12\\"}), controls = lacks({L"sdl\\"}), fidelity = lacks({L"fidelityfx-fsr4\\"}), warp = lacks({L"dlss\\nvngx_latewarp.dll"});
+    const size_t fetched = static_cast<size_t>(std::count_if(missing.begin(), missing.end(), OfRuntime));
+    own(RowMotor, L"Motor ROCKSTCHE", L"O motor, os shaders prontos e as bibliotecas que vêm no pacote",
+        missing.size() - directx - controls - fidelity - warp - fetched, has(L"ROCKSTCHE-motor.exe"));
+    if (parts[RowMotor].state == PartState::Ok && fs::exists(folder / L"atualizacao-falhou.txt", error)) {
+        parts[RowMotor].state = PartState::Missing;
+        parts[RowMotor].shown = L"Atualização pela metade";
+        parts[RowMotor].button = L"Baixar";
     }
-    own(1, L"DirectX 12 (Agility SDK)", L"A versão do DirectX 12 que o motor usa. Sem ela o jogo não abre", directx, has(L"D3D12\\D3D12Core.dll"));
-    own(2, L"AMD FidelityFX", L"FSR (upscaler) e o gerador de quadros FSR 3 e FSR 4", fidelity, has(L"fidelityfx-fsr4\\amd_fidelityfx_loader_dx12.dll"));
-    own(3, L"NVIDIA DLSS", L"DLSS (upscaler) e o gerador de quadros DLSS, para placas RTX", dlss, has(L"dlss\\nvngx_dlss.dll") && has(L"dlss\\nvngx_dlssg.dll"));
-    own(4, L"Intel XeSS", L"Gerador de quadros XeSS com o XeLL, para qualquer placa", xess, has(L"xess\\libxess_fg.dll") && has(L"xess\\libxell.dll"));
+    own(RowDirectX12, L"DirectX 12 (Agility SDK)", L"A versão do DirectX 12 que o motor usa. Sem ela o jogo não abre", directx, has(L"D3D12\\D3D12Core.dll"));
+    own(RowSdl, L"SDL 3", L"Controles: PlayStation (DualSense e DualShock 4), vibração, gatilhos e touchpad", controls, has(L"sdl\\SDL3.dll"));
+    own(RowFidelity, L"AMD FidelityFX", L"FSR (upscaler) e o gerador de quadros FSR, para qualquer placa", fidelity, has(L"fidelityfx-fsr4\\amd_fidelityfx_loader_dx12.dll"));
+    own(RowWarp, L"NVIDIA Reflex Frame Warp", L"A câmera responde mais rápido. Para placas RTX com o Reflex ligado", warp, has(L"dlss\\nvngx_latewarp.dll"));
+    if (!RtxCard()) {
+        auto& part = parts[RowWarp];
+        part.shown = part.state == PartState::Ok ? L"Instalado (só placas RTX usam)" : L"Só para placas RTX";
+        part.state = PartState::Optional;
+    }
+    for (const auto& one : Runtimes) {
+        auto& part = parts[one.row];
+        part.name = one.name;
+        part.about = one.about;
+        bool other = false;
+        const int there = FilesInPlace(one, &other);
+        const bool suits = Suits(one.fits);
+        if (there == one.count) {
+            part.state = suits ? PartState::Ok : PartState::Optional;
+            part.shown = !suits ? L"Instalado (esta placa não usa)" : other ? L"Instalado (outra versão)" : L"Instalado";
+            part.button = other ? L"Baixar" : L"";
+        } else {
+            part.state = suits && one.bulk ? PartState::Missing : PartState::Optional;
+            part.shown = !suits ? OnlyFor(one.fits) : there ? L"Faltam arquivos" : one.bulk ? L"Faltando" : L"Opcional, não instalado";
+            part.button = L"Baixar";
+        }
+        const bool waiting = std::find(fetchQueue.begin(), fetchQueue.end(), one.row) != fetchQueue.end();
+        if (fetching == one.row || waiting) {
+            part.state = PartState::Old;
+            part.shown = waiting ? std::wstring(L"Na fila") : L"Baixando " + std::to_wstring(fetchedPercent) + L"%";
+            part.button = L"Cancelar";
+        }
+    }
 
     wchar_t system[MAX_PATH]{};
     GetSystemDirectoryW(system, MAX_PATH);
-    auto& visual = parts[5];
+    auto& visual = parts[RowVisual];
     visual.name = L"Visual C++ 2015-2022 (x64)";
     visual.about = L"Opcional: o motor já traz o dele. Outros programas e mods usam";
     const std::wstring installed = RegText(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64", L"Version");
@@ -1673,7 +1772,7 @@ void ScanParts()
     visual.state = visualThere ? PartState::Ok : PartState::Optional;
     visual.shown = visualThere ? (installed.empty() ? L"Instalado" : L"Instalado (" + installed + L")") : L"Não instalado";
     visual.button = visualThere ? L"" : L"Baixar";
-    auto& runtime = parts[6];
+    auto& runtime = parts[RowDirectX];
     runtime.name = L"DirectX Runtime (junho de 2010)";
     runtime.about = L"Opcional: o motor não usa. Jogos antigos e alguns mods usam";
     int older = 0;
@@ -1684,7 +1783,7 @@ void ScanParts()
     runtime.shown = older == 5 ? L"Instalado" : older ? L"Incompleto" : L"Não instalado";
     runtime.button = older == 5 ? L"" : L"Baixar";
 
-    auto& driver = parts[7];
+    auto& driver = parts[RowDriver];
     driver.name = L"Driver da placa de vídeo";
     driver.button = L"Abrir site";
     std::wstring card, version;
@@ -1768,6 +1867,17 @@ std::wstring EndedMessage(DWORD code, std::filesystem::file_time_type since)
     return text;
 }
 
+// The buttons of the rows that are seen, each in its place.
+void PlaceParts(HWND window)
+{
+    for (int i = 0; i < PartCount; ++i) {
+        const int row = i - partsAt;
+        const bool seen = currentPage == 3 && row >= 0 && row < PartsShown && i < static_cast<int>(parts.size()) && !parts[i].button.empty();
+        SetWindowPos(GetDlgItem(window, PartFirst + i), nullptr, ClientW - 40 - 150, RowsTop + (std::clamp)(row, 0, PartsShown - 1) * PartH + 8, 0, 0,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOCOPYBITS | (seen ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    }
+}
+
 // Scans, and puts the rows' buttons as each one needs.
 void ShowParts(HWND window)
 {
@@ -1776,19 +1886,272 @@ void ShowParts(HWND window)
     for (int i = 0; i < PartCount; ++i) {
         HWND button = GetDlgItem(window, PartFirst + i);
         // Got already: the same button installs it.
-        const bool ready = i < 5 ? packageReady : installers.count(i) != 0;
-        if (i != 7 && !parts[i].button.empty() && ready) {
+        const bool ready = OfPackage(i) ? packageReady : installers.count(i) != 0;
+        if (i != RowDriver && !RuntimeOf(i) && !parts[i].button.empty() && ready) {
             parts[i].button = L"Instalar";
             parts[i].shown = L"Baixado, falta instalar";
             if (parts[i].state == PartState::Missing) parts[i].state = PartState::Old;
         }
         SetWindowTextW(button, parts[i].button.c_str());
-        ShowWindow(button, currentPage == 3 && !parts[i].button.empty() ? SW_SHOW : SW_HIDE);
-        if (i < 5 && !parts[i].button.empty()) wanted = true;
+        InvalidateRect(button, nullptr, FALSE);
+        if (OfPackage(i) ? !parts[i].button.empty() : RuntimeOf(i) && parts[i].state == PartState::Missing) wanted = true;
     }
-    SetDlgItemTextW(window, FetchAllButton, wanted && packageReady ? L"Instalar tudo" : L"Baixar tudo que falta");
-    EnableWindow(GetDlgItem(window, FetchAllButton), wanted);
+    PlaceParts(window);
+    SetDlgItemTextW(window, FetchAllButton, packageReady ? L"Instalar tudo" : L"Baixar tudo que falta");
+    EnableWindow(GetDlgItem(window, FetchAllButton), wanted && !packageBusy);
     InvalidateRect(window, nullptr, FALSE);
+}
+
+// ---------------------------------------------------------------------------
+// The runtimes' downloads: https only, on a thread of their own, one at a time. What
+// comes is looked at (the zip's SHA-256, then each file's) before anything is put in the
+// ROCKSTCHE folder; what is not what it should be is thrown away.
+class Sha256 {
+public:
+    Sha256() { if (BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash_, nullptr, 0, nullptr, 0, 0) != 0) hash_ = nullptr; }
+    ~Sha256() { if (hash_) BCryptDestroyHash(hash_); }
+    Sha256(const Sha256&) = delete;
+    Sha256& operator=(const Sha256&) = delete;
+    void Add(char* data, size_t size) { if (hash_ && BCryptHashData(hash_, reinterpret_cast<PUCHAR>(data), static_cast<ULONG>(size), 0) != 0) failed_ = true; }
+    // As in componentes.h: 64 small letters and digits; "" if Windows could not.
+    std::string Text()
+    {
+        unsigned char sum[32]{};
+        if (!hash_ || failed_ || BCryptFinishHash(hash_, sum, sizeof(sum), 0) != 0) return {};
+        std::string text;
+        for (const unsigned char byte : sum) {
+            text += "0123456789abcdef"[byte >> 4];
+            text += "0123456789abcdef"[byte & 15];
+        }
+        return text;
+    }
+private:
+    BCRYPT_HASH_HANDLE hash_ = nullptr;
+    bool failed_ = false;
+};
+
+std::string Sha256Of(const std::filesystem::path& file)
+{
+    std::ifstream input(file, std::ios::binary);
+    if (!input) return {};
+    Sha256 sum;
+    std::vector<char> buffer(1u << 20);
+    while (input.read(buffer.data(), static_cast<std::streamsize>(buffer.size())) || input.gcount() > 0) sum.Add(buffer.data(), static_cast<size_t>(input.gcount()));
+    return input.bad() ? std::string() : sum.Text();
+}
+
+// `url` into `file`. `tell` hears how much has come; false from it stops. Whether all of it
+// came; if not, `why`.
+bool Download(const std::wstring& url, const std::filesystem::path& file, const std::function<bool(unsigned long long)>& tell, std::wstring& why)
+{
+    struct Handle {
+        HINTERNET h;
+        ~Handle() { if (h) WinHttpCloseHandle(h); }
+    };
+    why = L"Confira a internet e tente de novo.";
+    wchar_t host[256]{}, path[2048]{};
+    URL_COMPONENTSW address{sizeof(address)};
+    address.lpszHostName = host;
+    address.dwHostNameLength = ARRAYSIZE(host);
+    address.lpszUrlPath = path;
+    address.dwUrlPathLength = ARRAYSIZE(path);
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &address) || address.nScheme != INTERNET_SCHEME_HTTPS) return false;
+    const Handle session{HttpSession(30000)};
+    const Handle connection{session.h ? WinHttpConnect(session.h, host, address.nPort, 0) : nullptr};
+    // (GitHub answers with the address of the file's own server, followed as long as it is https.)
+    const Handle request{connection.h ? WinHttpOpenRequest(connection.h, L"GET", path, nullptr, WINHTTP_NO_REFERER,
+                                                           WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr};
+    if (!request.h || !WinHttpSendRequest(request.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request.h, nullptr)) return false;
+    DWORD status = 0, size = sizeof(status);
+    WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
+    if (status != 200) {
+        why = L"O site respondeu com o erro " + std::to_wstring(status) + L". Tente de novo mais tarde.";
+        return false;
+    }
+    DWORD expected = 0;
+    size = sizeof(expected);
+    const bool known = WinHttpQueryHeaders(request.h, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                                           &expected, &size, WINHTTP_NO_HEADER_INDEX) != FALSE;
+    std::ofstream output(file, std::ios::binary | std::ios::trunc);
+    std::vector<char> buffer(256u << 10);
+    unsigned long long got = 0;
+    for (;;) {
+        DWORD read = 0;
+        if (!WinHttpReadData(request.h, buffer.data(), static_cast<DWORD>(buffer.size()), &read)) return false;
+        if (!read) break;
+        if (!output.write(buffer.data(), read)) {
+            why = L"Não consegui gravar no disco: veja se há espaço livre.";
+            return false;
+        }
+        got += read;
+        if (!tell(got)) return false;
+    }
+    output.close();
+    if (!output) {
+        why = L"Não consegui gravar no disco: veja se há espaço livre.";
+        return false;
+    }
+    return !known || got == expected;
+}
+
+// Gets a runtime and puts it in place; what went wrong, or "".
+std::wstring GetRuntime(const RuntimeJob& job, const std::filesystem::path& work)
+{
+    namespace fs = std::filesystem;
+    const auto& one = *job.runtime;
+    std::error_code error;
+    fs::remove_all(work, error);
+    fs::create_directories(work);
+    unsigned long long needed = one.size + (200ull << 20);
+    for (int k = 0; k < one.count; ++k) needed += one.files[k].size;
+    ULARGE_INTEGER room{};
+    if (GetDiskFreeSpaceExW(work.c_str(), &room, nullptr, nullptr) && room.QuadPart < needed) {
+        return L"Falta espaço no disco " + work.root_name().wstring() + L" para baixar: libere " + Megabytes(needed - room.QuadPart) + L" e tente de novo.";
+    }
+    unsigned long long before = 0;
+    int last = -1;
+    const auto tell = [&](unsigned long long got) {
+        const int percent = static_cast<int>((std::min)(100ull, (before + got) * 100 / one.size));
+        if (percent != last) {
+            last = percent;
+            PostMessageW(job.window, RuntimeProgress, static_cast<WPARAM>(one.row), percent);
+        }
+        return !fetchStop.load();
+    };
+    const auto from = [&](int k) { return work / (one.pin ? one.files[k].member : one.files[k].name); };
+    std::wstring why;
+    if (one.pin) {
+        const auto zip = work / L"pacote.zip";
+        if (!Download(one.url, zip, tell, why)) return L"Não consegui baixar. " + why;
+        if (Sha256Of(zip) != one.pin) return L"O arquivo baixado não é o esperado, então não usei. Tente de novo.";
+        wchar_t system[MAX_PATH]{};
+        GetSystemDirectoryW(system, MAX_PATH);
+        std::wstring command = L"\"" + std::wstring(system) + L"\\tar.exe\" -xf \"" + zip.wstring() + L"\" -C \"" + work.wstring() + L"\"";
+        for (int k = 0; k < one.count; ++k) command += L" \"" + std::wstring(one.files[k].member) + L"\"";
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION process{};
+        if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, work.c_str(), &startup, &process)) {
+            return L"Não consegui abrir o pacote baixado: falta o tar.exe do Windows.";
+        }
+        WaitForSingleObject(process.hProcess, INFINITE);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    } else {
+        for (int k = 0; k < one.count; ++k) {
+            if (!Download(std::wstring(one.url) + L"/" + one.files[k].name, from(k), tell, why)) return L"Não consegui baixar. " + why;
+            before += one.files[k].size;
+        }
+    }
+    // Every file is looked at before the first is put in place.
+    for (int k = 0; k < one.count; ++k) {
+        if (fs::file_size(from(k), error) != one.files[k].size || error || Sha256Of(from(k)) != one.files[k].sha) {
+            return std::wstring(L"O arquivo ") + one.files[k].name + L" não é o esperado, então não usei nada. Tente de novo.";
+        }
+    }
+    for (int k = 0; k < one.count; ++k) {
+        const auto to = job.folder / one.folder / one.files[k].name;
+        const auto beside = fs::path(to.wstring() + L".novo");
+        fs::create_directories(to.parent_path(), error);
+        if (!CopyFileW(from(k).c_str(), beside.c_str(), FALSE) ||
+            !MoveFileExW(beside.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(beside.c_str());
+            return std::wstring(L"Não consegui colocar ") + one.files[k].name + L" na pasta do ROCKSTCHE. Feche o jogo, veja se o antivírus não bloqueou e tente de novo.";
+        }
+    }
+    return {};
+}
+
+DWORD WINAPI FetchRuntime(LPVOID parameter)
+{
+    const std::unique_ptr<RuntimeJob> job(static_cast<RuntimeJob*>(parameter));
+    auto* result = new std::wstring;
+    try {
+        wchar_t temp[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, temp);
+        const auto work = std::filesystem::path(temp) / (L"rockstche-componente-" + std::to_wstring(job->runtime->row));
+        *result = GetRuntime(*job, work);
+        std::error_code error;
+        std::filesystem::remove_all(work, error);
+    } catch (const std::exception&) {
+        *result = L"Não consegui gravar os arquivos. Veja se há espaço livre no disco.";
+    }
+    PostMessageW(job->window, RuntimeDone, static_cast<WPARAM>(job->runtime->row), reinterpret_cast<LPARAM>(result));
+    return 0;
+}
+
+// The next of the rows waiting, once nothing else is being fetched.
+void NextFetch(HWND window)
+{
+    if (fetching >= 0 || packageBusy || fetchQueue.empty()) return;
+    const int row = fetchQueue.front();
+    fetchQueue.erase(fetchQueue.begin());
+    fetching = row;
+    fetchedPercent = 0;
+    fetchStop = false;
+    auto* job = new RuntimeJob{window, RuntimeOf(row), LauncherFolder()};
+    if (HANDLE thread = CreateThread(nullptr, 0, FetchRuntime, job, 0, nullptr)) {
+        CloseHandle(thread);
+        SetStatus(window, std::wstring(L"Baixando ") + RuntimeOf(row)->name + L"... (o launcher continua respondendo)", {});
+    } else {
+        delete job;
+        fetching = -1;
+    }
+}
+
+// The button of a runtime's row: gets it, or gives up while it comes.
+void AskRuntime(HWND window, const Runtime& one)
+{
+    if (const auto at = std::find(fetchQueue.begin(), fetchQueue.end(), one.row); at != fetchQueue.end()) {
+        fetchQueue.erase(at);
+        ShowParts(window);
+        return;
+    }
+    if (fetching == one.row) {
+        fetchStop = true;
+        SetStatus(window, std::wstring(L"Cancelando o download: ") + one.name + L"...", {});
+        return;
+    }
+    std::wstring ask = std::wstring(L"Baixar e instalar: ") + one.name + L"?\n\nDe onde vem: " + one.maker + L"\nTamanho: " + Megabytes(one.size) +
+                       L"\n\nO arquivo é conferido antes de entrar na pasta do ROCKSTCHE. Saves e configurações ficam como estão.";
+    if (one.row == RowNr50) ask += L"\n\nAtenção: a página não é da NVIDIA. O arquivo tem a assinatura dela e é conferido.";
+    else if (!one.official) ask += L"\n\nAtenção: não é um arquivo oficial da NVIDIA. É feito ou modificado por outro projeto. Instale só se quiser testar.";
+    if (!Suits(one.fits)) ask += L"\n\n" + OnlyFor(one.fits) + L": na placa deste PC ele não muda nada.";
+    if (one.row == RowMfg || one.row == RowInt8 || !one.bulk) ask += L"\n\nDepois de instalar, ligue em Configurações → NVIDIA RTX.";
+    if (MessageBoxW(window, ask.c_str(), L"ROCKSTCHE - componentes", MB_YESNO | (one.official ? MB_ICONQUESTION : MB_ICONWARNING)) != IDYES) return;
+    fetchQueue.push_back(one.row);
+    NextFetch(window);
+    ShowParts(window);
+}
+
+// "Baixar tudo que falta": the package's parts and the runtimes this card uses.
+void FetchEverything(HWND window)
+{
+    bool package = false;
+    std::vector<int> rows;
+    std::wstring list;
+    for (int i = 0; i < PartCount; ++i) {
+        if (OfPackage(i) && !parts[i].button.empty()) package = true;
+        if (const auto* one = RuntimeOf(i); one && parts[i].state == PartState::Missing) {
+            rows.push_back(i);
+            list += L"\n• " + parts[i].name + L" (" + Megabytes(one->size) + L", " + one->maker + L")";
+        }
+    }
+    if (package) list = L"\n• Pacote do ROCKSTCHE (cerca de 250 MB, página do ROCKSTCHE no GitHub)" + list;
+    if (list.empty()) return;
+    if (MessageBoxW(window, (L"Baixar e instalar o que falta neste PC?\n" + list +
+                             L"\n\nTudo é conferido antes de entrar na pasta. Saves, perfis e configurações ficam como estão.").c_str(),
+                    L"ROCKSTCHE - componentes", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    fetchQueue.insert(fetchQueue.end(), rows.begin(), rows.end());
+    if (package) {
+        std::error_code error;
+        std::filesystem::remove(LauncherFolder() / L"atualizacao-falhou.txt", error);
+        partDownloading = L"Baixando o pacote do ROCKSTCHE";
+        StartRepair(window, VerifyButton, MissingFiles(nullptr));
+    } else {
+        NextFetch(window);
+    }
+    ShowParts(window);
 }
 
 // Whether Windows trusts the file's signature and Microsoft made it.
@@ -1819,6 +2182,14 @@ bool SignedByMicrosoft(const std::filesystem::path& file)
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &data);
     return good;
+}
+
+// Where Microsoft's installer of row `i` is downloaded to.
+std::filesystem::path InstallerFile(int i)
+{
+    wchar_t temp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temp);
+    return std::filesystem::path(temp) / (i == RowVisual ? L"rockstche-vc_redist.x64.exe" : L"rockstche-dxwebsetup.exe");
 }
 
 // Microsoft's installer: downloaded (wParam + 100 in the answer: got), or, `run`,
@@ -1860,10 +2231,10 @@ DWORD WINAPI RunInstaller(LPVOID parameter)
     return 0;
 }
 
-// The button of row `i` (-1: everything of the package that is missing).
+// The button of row `i` (-1: everything that is missing).
 void FetchPart(HWND window, int i)
 {
-    if (i == 7) {
+    if (i == RowDriver) {
         ShellExecuteW(window, L"open", driverPage.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
@@ -1871,9 +2242,17 @@ void FetchPart(HWND window, int i)
         MessageBoxW(window, L"Feche o jogo antes de instalar.", L"ROCKSTCHE", MB_OK | MB_ICONINFORMATION);
         return;
     }
-    if (i < 5) {
+    if (const auto* one = RuntimeOf(i)) {
+        AskRuntime(window, *one);
+        return;
+    }
+    if (i < 0 && !packageReady) {
+        FetchEverything(window);
+        return;
+    }
+    if (i < 0 || OfPackage(i)) {
         const bool install = packageReady;
-        if (!install && MessageBoxW(window, L"Baixar o pacote do ROCKSTCHE no GitHub (cerca de 150 MB)?\n\n"
+        if (!install && MessageBoxW(window, L"Baixar o pacote do ROCKSTCHE no GitHub (cerca de 250 MB)?\n\n"
                                             L"Depois é só clicar em Instalar: entra só o que está faltando. "
                                             L"Saves, perfis e configurações ficam como estão.",
                                     L"ROCKSTCHE - componentes", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
@@ -1884,7 +2263,9 @@ void FetchPart(HWND window, int i)
         }
         partDownloading = L"Baixando o pacote do ROCKSTCHE";
         EnableWindow(GetDlgItem(window, FetchAllButton), FALSE);
-        for (int row = 0; row < 5; ++row) EnableWindow(GetDlgItem(window, PartFirst + row), FALSE);
+        for (int row = 0; row < PartCount; ++row) {
+            if (OfPackage(row)) EnableWindow(GetDlgItem(window, PartFirst + row), FALSE);
+        }
         StartRepair(window, VerifyButton, MissingFiles(nullptr), install ? RepairStep::Install : RepairStep::Download);
         return;
     }
@@ -1893,12 +2274,9 @@ void FetchPart(HWND window, int i)
     if (!install && MessageBoxW(window, (L"Baixar do site da Microsoft?\n\n" + name +
                                          L"\n\nDepois é só clicar em Instalar (o Windows vai pedir permissão de administrador).").c_str(),
                                 L"ROCKSTCHE - componentes", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
-    wchar_t temp[MAX_PATH]{};
-    GetTempPathW(MAX_PATH, temp);
-    const auto file = std::filesystem::path(temp) / (i == 5 ? L"rockstche-vc_redist.x64.exe" : L"rockstche-dxwebsetup.exe");
     installers.erase(i);
     partDownloading = L"Baixando " + name;
-    auto* job = new InstallerJob{window, i == 5 ? VcRedistUrl : DirectXUrl, file, name, i, install};
+    auto* job = new InstallerJob{window, i == RowVisual ? VcRedistUrl : DirectXUrl, InstallerFile(i), name, i, install};
     EnableWindow(GetDlgItem(window, PartFirst + i), FALSE);
     SetStatus(window, install ? L"Instalando: " + name + L"..." : partDownloading + L"...", {});
     if (HANDLE thread = CreateThread(nullptr, 0, RunInstaller, job, 0, nullptr)) {
@@ -2306,7 +2684,7 @@ void ImportSave(HWND window)
 // The Kerosene mod menu comes in `mods` beside the launcher, where the engine
 // loads every .dll and .asi. It is on unless the player turns it off. Off, it must not load and the player's
 // own mods must: with nothing but Kerosene there the engine leaves the folder
-// alone (ROCKSTCHE_NO_MODS, the returned value); with other mods there only
+// alone (RTCHE_SEM_MODS, the returned value); with other mods there only
 // Kerosene.asi is put aside. On, it is put back, and the first time its settings
 // come from settings-padrao.ini (an update never writes over the player's own).
 // `missing`: on, but its files are not there.
@@ -2328,7 +2706,7 @@ bool PrepareModMenu(const std::filesystem::path& mods, bool on, bool& missing)
         return false;
     }
     if (!fs::exists(menu, error) && !fs::exists(aside, error)) return false;
-    // The engine's other mods folders too: ROCKSTCHE_NO_MODS stops all of them.
+    // The engine's other mods folders too: RTCHE_SEM_MODS stops all of them.
     std::vector<fs::path> folders{mods, mods.parent_path().parent_path() / L"mods"};
     wchar_t local[MAX_PATH]{};
     if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) > 0) folders.push_back(fs::path(local) / L"rockstche" / L"mods");
@@ -2355,7 +2733,7 @@ void Launch(HWND window, bool preload)
     const auto launcher = LauncherFolder();
     const auto victory = launcher / L"ROCKSTCHE-motor.exe";
     if (folder.empty() || !std::filesystem::is_regular_file(game)) {
-        GoTo(window, 1, 3);
+        GoTo(window, 1, FolderSection);
         MessageBoxW(window, L"Selecione em Configurações a pasta que contém game_scarlett_master.exe.",
                     L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
         return;
@@ -2382,7 +2760,7 @@ void Launch(HWND window, bool preload)
                 L"Como você vai jogar?\n\n"
                 L"Sim: mouse e teclado\n"
                 L"Não: controle\n\n"
-                L"Dá para trocar depois em Configurações → Controles → Começar com, ou no jogo pelo F10.",
+                L"Dá para trocar depois em Configurações → Controles → Começar com.",
                 L"ROCKSTCHE", MB_YESNO | MB_ICONQUESTION);
             SendMessageW(combo, CB_SETCURSEL, answer == IDYES ? 1 : 2, 0);
             SetPropW(combo, L"Changed", reinterpret_cast<HANDLE>(1));
@@ -2396,15 +2774,10 @@ void Launch(HWND window, bool preload)
                     L"ROCKSTCHE", MB_OK | MB_ICONERROR);
         return;
     }
-    // The card's maker, for the engine's default upscaler (DLSS on NVIDIA,
-    // FSR on the rest): an NVIDIA RTX card and no AMD one.
+    // The card's maker, for the engine's default upscaler (DLSS on an RTX, FSR on the rest),
+    // and its memory, for how far the textures keep their detail.
     {
-        const auto adapters = GraphicsAdapters();
-        const auto has = [&](const wchar_t* word) {
-            return std::any_of(adapters.begin(), adapters.end(),
-                               [&](const std::wstring& name) { return name.find(word) != std::wstring::npos; });
-        };
-        SetEnvironmentVariableW(L"RTCHE_GPU_NVIDIA", has(L"NVIDIA") && has(L"RTX") && !has(L"Radeon") ? L"1" : nullptr);
+        SetEnvironmentVariableW(L"RTCHE_GPU_NVIDIA", RtxCard() ? L"1" : nullptr);
         const unsigned long long vram = CardMemoryMB();
         SetEnvironmentVariableW(L"RTCHE_VRAM_MB", vram ? std::to_wstring(vram).c_str() : nullptr);
     }
@@ -2420,11 +2793,19 @@ void Launch(HWND window, bool preload)
         std::error_code error;
         const auto shaders = ShaderFolder(disk);
         const bool there = !disk.empty() && std::filesystem::create_directories(shaders, error) | std::filesystem::is_directory(shaders, error);
-        SetEnvironmentVariableW(L"ROCKSTCHE_CACHE_DIR", there ? shaders.c_str() : nullptr);
+        if (there || TrialProfile().empty()) SetEnvironmentVariableW(L"ROCKSTCHE_CACHE_DIR", there ? shaders.c_str() : nullptr);
         if (!disk.empty() && !there) {
             MessageBoxW(window, (L"O disco " + std::wstring(1, static_cast<wchar_t>(disk[0])) +
                                  L": escolhido para os shaders não está disponível. Desta vez eles ficam na pasta do usuário.").c_str(),
                         L"ROCKSTCHE", MB_OK | MB_ICONWARNING);
+        }
+        // Never prepared for this engine: said before the window that does it opens.
+        if (!preload && !std::filesystem::exists(ShaderFolder(there ? disk : std::string()) / L"motor2" / L"preparado.txt", error) &&
+            MessageBoxW(window, L"Na primeira vez, o ROCKSTCHE prepara os shaders do jogo para a sua placa.\n\n"
+                                L"Uma janela mostra quanto falta (uns 10 minutos, mais num processador antigo). Depois o jogo abre sozinho. "
+                                L"Nas próximas vezes ele abre direto.\n\nAbrir agora?",
+                        L"ROCKSTCHE - primeira vez", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK) {
+            return;
         }
     }
     // A mod menu loader beside the engine runs before the engine's own code, so
@@ -2432,27 +2813,18 @@ void Launch(HWND window, bool preload)
     // of modmenu-env.txt beside the launcher ("{menu}" becomes the choice),
     // set with the mod menu on and cleared with it off. "[0] NAME=VALUE" is the
     // other way round: set with the mod menu off, cleared with it on.
-    std::wstring modMenu;
-    bool modChosen = false;
-    for (int i = 0; i < SettingCount; ++i) {
-        if (strcmp(Settings[i].key, "RTCHE_MODMENU") != 0) continue;
-        const auto selected = SendMessageW(GetDlgItem(window, GraphicsFirst + i), CB_GETCURSEL, 0, 0);
-        // Never chosen: on.
-        if (selected <= 0) modMenu = L"kerosene";
-        else if (strcmp(Settings[i].options[selected - 1].value, "0") != 0) {
-            const char* value = Settings[i].options[selected - 1].value;
-            modMenu.assign(value, value + strlen(value));
-            modChosen = true;
-        }
-    }
-    // ABRIR-MODO-SEGURO.cmd opens the game without it.
-    if (GetEnvironmentVariableW(L"ROCKSTCHE_SEM_MODMENU", nullptr, 0) > 0) modMenu.clear();
+    std::wstring modMenu = L"kerosene"; // never chosen: on
+    const auto menuLine = ProfileValue("RTCHE_MODMENU");
+    const bool modChosen = menuLine == "kerosene";
+    if (!menuLine.empty()) modMenu = Wide(menuLine);
+    // (Off; and ABRIR-MODO-SEGURO.cmd opens the game without it.)
+    if (menuLine == "0" || GetEnvironmentVariableW(L"RTCHE_SEM_MODMENU", nullptr, 0) > 0) modMenu.clear();
     bool modOn = !preload && !modMenu.empty();
     bool menuMissing = false;
     const bool noMods = PrepareModMenu(LauncherFolder() / L"mods", modOn, menuMissing);
     if (menuMissing) modOn = false;
     SetEnvironmentVariableW(L"ROCKSTCHE_MODMENU", modOn ? modMenu.c_str() : nullptr);
-    SetEnvironmentVariableW(L"ROCKSTCHE_NO_MODS", noMods ? L"1" : nullptr);
+    SetEnvironmentVariableW(L"RTCHE_SEM_MODS", noMods ? L"1" : nullptr);
     if (menuMissing && modChosen) {
         MessageBoxW(window, L"O Mod Menu está ligado, mas os arquivos do Kerosene não estão na pasta mods "
                             L"(o antivírus pode ter tirado). O jogo abre sem o menu.\n\n"
@@ -2904,81 +3276,136 @@ void Accent(Gdiplus::Graphics& g, float x, float y, float w, float h)
     g.FillRectangle(&brush, x, y, w, h);
 }
 
-// "Padrão" of a setting's list. For "Memória de texturas", what the engine's
-// automatic picks for this PC's card (rockstche-gpu pager, auto_stream_budget:
-// 10 GB or more the game's own, 7 GB or more half, else a third).
-std::wstring DefaultLabel(const char* key)
+// How wide `text` comes out in one line, drawn by [`Txt`].
+float TextWidth(Gdiplus::Graphics& g, const std::wstring& text, float size, int weight)
 {
-    if (strcmp(key, "RTCHE_MODMENU") == 0) return L"Kerosene (padrão)";
-    if (strcmp(key, "RTCHE_CONSOLE") == 0) return L"Xbox Series X (padrão)";
-    if (const char* value = Unchosen(key)) {
-        for (const auto& setting : Settings) {
-            for (int k = 0; strcmp(setting.key, key) == 0 && setting.options[k].label; ++k) {
-                if (strcmp(setting.options[k].value, value) == 0) return setting.options[k].label;
+    static const wchar_t* const names[] = {L"Segoe UI", L"Segoe UI Semibold", L"Segoe UI", L"Segoe UI Black"};
+    Gdiplus::FontFamily family(names[weight]);
+    Gdiplus::FontFamily plain(L"Segoe UI");
+    const bool found = family.GetLastStatus() == Gdiplus::Ok;
+    Gdiplus::Font font(found ? &family : &plain, size, weight == 2 || (!found && weight > 0) ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat format;
+    format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+    Gdiplus::RectF box;
+    g.MeasureString(text.c_str(), -1, &font, Gdiplus::PointF(0, 0), &format, &box);
+    return box.Width;
+}
+
+// "NOVO", beside what this version brings.
+void NewMark(Gdiplus::Graphics& g, float x, float y)
+{
+    Gdiplus::GraphicsPath pill;
+    RoundedRect(pill, x, y, 40, 15, 7.0f);
+    Gdiplus::SolidBrush back(Gc(RGB(42, 30, 22)));
+    g.FillPath(&back, &pill);
+    Gdiplus::Pen edge(Gc(Amber, 130), 1.0f);
+    g.DrawPath(&edge, &pill);
+    Txt(g, L"NOVO", Gdiplus::RectF(x, y, 41, 16), 9.5f, 1, Amber, Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
+}
+
+// What a setting never chosen shows.
+std::wstring DefaultLabel(const GraphicSetting& setting)
+{
+    if (setting.first) return setting.first;
+    for (int k = 0; setting.usual && k < setting.count; ++k) {
+        if (strcmp(setting.options[k].value, setting.usual) == 0) return setting.options[k].label;
+    }
+    return L"Padrão";
+}
+
+// The monitors connected: the name each has in Windows, and its device path, which the
+// engine's "Monitor do jogo" takes.
+std::vector<Entry> Monitors()
+{
+    const auto lower = [](std::wstring text) {
+        std::transform(text.begin(), text.end(), text.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+        return text;
+    };
+    std::map<std::wstring, std::wstring> names;
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) == ERROR_SUCCESS) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) == ERROR_SUCCESS) {
+            for (UINT32 i = 0; i < pathCount; ++i) {
+                DISPLAYCONFIG_TARGET_DEVICE_NAME name{};
+                name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+                name.header.size = sizeof(name);
+                name.header.adapterId = paths[i].targetInfo.adapterId;
+                name.header.id = paths[i].targetInfo.id;
+                if (DisplayConfigGetDeviceInfo(&name.header) == ERROR_SUCCESS) names[lower(name.monitorDevicePath)] = name.monitorFriendlyDeviceName;
             }
         }
     }
-    if (strcmp(key, "RTCHE_PARALELO") == 0) return L"Automático";
-    if (strcmp(key, "RTCHE_TEXTURAS") != 0) return L"Padrão";
-    static const unsigned long long vram = CardMemoryMB();
-    if (vram == 0) return L"Automático";
-    const auto gb = std::to_wstring((vram + 512) / 1024);
-    if (vram >= 10240) return L"Automático (do jogo, placa de " + gb + L" GB)";
-    const unsigned long long mb = vram >= 7168 ? vram / 2 : vram / 3;
-    return L"Automático (cerca de " + std::to_wstring(mb / 100 * 100) + L" MB, placa de " + gb + L" GB)";
-}
-
-// The entries of setting `i`'s list after "Padrão".
-int OptionCount(int i)
-{
-    int count = 0;
-    while (Settings[i].options[count].label) ++count;
-    return count;
+    std::vector<Entry> list;
+    DISPLAY_DEVICEW output{sizeof(output)};
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &output, 0); ++i) {
+        DISPLAY_DEVICEW monitor{sizeof(monitor)};
+        if ((output.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) && EnumDisplayDevicesW(output.DeviceName, 0, &monitor, EDD_GET_DEVICE_INTERFACE_NAME)) {
+            std::wstring label = names[lower(monitor.DeviceID)];
+            if (label.empty()) label = monitor.DeviceString;
+            DEVMODEW mode{};
+            mode.dmSize = sizeof(mode);
+            if (EnumDisplaySettingsW(output.DeviceName, ENUM_CURRENT_SETTINGS, &mode)) {
+                label += L" (" + std::to_wstring(mode.dmPelsWidth) + L" × " + std::to_wstring(mode.dmPelsHeight) + L")";
+            }
+            list.push_back({label, Utf8(monitor.DeviceID)});
+        }
+        output = DISPLAY_DEVICEW{sizeof(output)};
+    }
+    return list;
 }
 
 // What setting `i` is set to now, as its list shows it.
 std::wstring Chosen(HWND window, int i)
 {
     const auto selected = SendDlgItemMessageW(window, GraphicsFirst + i, CB_GETCURSEL, 0, 0);
-    const auto option = selected - Ahead(i);
-    if (selected < 0 || option < 0) return DefaultLabel(Settings[i].key);
-    if (option >= OptionCount(i)) return FromF10[Settings[i].key];
-    return Settings[i].options[option].label;
+    return selected >= 0 && static_cast<size_t>(selected) < Lists[i].size() ? Lists[i][static_cast<size_t>(selected)].label : DefaultLabel(Settings[i]);
 }
 
 // Every setting's list with what the profile says, the game's F10 choices taken in.
 void FillSettings(HWND window)
 {
-    std::map<std::string, std::string> saved;
-    try {
-        TakeGameChoices();
-        std::ifstream input(ProfileFolder() / L"scarlett-pc-settings.txt", std::ios::binary);
-        for (std::string line; std::getline(input, line);) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            const auto delimiter = line.find('=');
-            if (delimiter != std::string::npos) saved[line.substr(0, delimiter)] = line.substr(delimiter + 1);
-        }
-    } catch (const std::exception&) {
-        // The profile directory may not exist until the first run.
-    }
+    sincronia::Values saved;
+    try { TakeGameChoices(); } catch (const std::exception&) {} // (No profile until the first run.)
+    try { saved = sincronia::Read(LinesOf(ProfileFolder() / L"scarlett-pc-settings.txt")); } catch (const std::exception&) {}
+    const auto monitors = Monitors();
     for (int i = 0; i < SettingCount; ++i) {
         const auto& setting = Settings[i];
-        HWND list = GetDlgItem(window, GraphicsFirst + i);
-        SendMessageW(list, CB_RESETCONTENT, 0, 0);
-        if (Ahead(i)) SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(DefaultLabel(setting.key).c_str()));
-        auto now = saved[setting.key];
-        if (now.empty() && !Ahead(i)) now = Unchosen(setting.key);
-        int selected = 0;
-        for (int option = 0; setting.options[option].label; ++option) {
-            SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(setting.options[option].label));
-            if (now == setting.options[option].value) selected = option + Ahead(i);
+        const std::string key = setting.key;
+        auto& list = Lists[i];
+        list.clear();
+        if (setting.first) list.push_back({setting.first, "", true});
+        for (int k = 0; k < setting.count; ++k) list.push_back({setting.options[k].label, setting.options[k].value});
+        if (key == "RTCHE_VAR_DISPLAY") list.insert(list.end(), monitors.begin(), monitors.end());
+
+        std::string now = sincronia::Of(saved, key);
+        if (key.rfind(KeysMark, 0) == 0) {
+            try { now = KeysValue(key.substr(KeysMark.size())); } catch (const std::exception&) {}
         }
-        // Chosen in the game and in none of the entries: one of its own, last.
-        if (const auto f10 = FromF10.find(setting.key); f10 != FromF10.end()) {
-            selected = static_cast<int>(SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(f10->second.c_str())));
+        if (now.empty() && setting.usual) now = setting.usual;
+        size_t selected = 0;
+        if (!now.empty()) {
+            // (The same value in other words, "1.0" and "1", is the list's.)
+            const auto fit = sincronia::Fit(ValuesOf(setting), now);
+            const auto at = std::find_if(list.begin(), list.end(), [&](const Entry& entry) {
+                return !entry.none && (entry.value == fit || _stricmp(entry.value.c_str(), now.c_str()) == 0);
+            });
+            if (at == list.end()) {
+                // Chosen in the game and in none of the entries: one of its own, last.
+                auto shown = Wide(now);
+                if (key == "RTCHE_RESOLUCAO" && shown.find(L'x') != std::wstring::npos) shown.replace(shown.find(L'x'), 1, L" × ");
+                list.push_back({key == "RTCHE_VAR_DISPLAY" ? std::wstring(L"Monitor que não está ligado agora") : shown + L" (F10)", now});
+                selected = list.size() - 1;
+            } else {
+                selected = static_cast<size_t>(at - list.begin());
+            }
         }
-        SendMessageW(list, CB_SETCURSEL, selected, 0);
-        RemovePropW(list, L"Changed");
+        HWND combo = GetDlgItem(window, GraphicsFirst + i);
+        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+        for (const auto& entry : list) SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(entry.label.c_str()));
+        SendMessageW(combo, CB_SETCURSEL, selected, 0);
+        RemovePropW(combo, L"Changed");
     }
 }
 
@@ -3002,7 +3429,11 @@ bool GameFolderFound(std::filesystem::path* where = nullptr)
 }
 
 // A list's entry without what it has in brackets.
-std::wstring Plain(const std::wstring& label) { return label.substr(0, label.find(L" (")); }
+std::wstring Plain(const std::wstring& label)
+{
+    if (label.rfind(L"Automático: ", 0) == 0) return L"Automático";
+    return label.substr(0, label.find(L" ("));
+}
 
 // The size and the upscaler's quality in one line.
 std::wstring Scene(HWND window)
@@ -3035,11 +3466,14 @@ void PaintPlay(HWND window, Gdiplus::Graphics& g)
     Txt(g, L"Cada perfil tem o próprio save.", Gdiplus::RectF(24, top + 96, column - 48, 18), 12.5f, 0, Dim);
     // Tela e renderização.
     float x = column + 24;
-    Txt(g, Scene(window), Gdiplus::RectF(x, top + 46, column - 48, 26), 18.0f, 1, Foreground);
-    Txt(g, L"Geração de quadros: " + Chosen(window, SettingIndex("RTCHE_FG")), Gdiplus::RectF(x, top + 78, column - 48, 18), 12.5f, 0, Grey);
-    Txt(g, L"Limite: " + Chosen(window, SettingIndex("RTCHE_FPS")) + L"  ·  Janela: " + Chosen(window, SettingIndex("RTCHE_WINDOW")),
+    // (A long pair of them, "3440 × 1440 Ultra Qualidade", in smaller letters: whole.)
+    const std::wstring scene = Scene(window);
+    const float room = column - 48, wide = TextWidth(g, scene, 18.0f, 1);
+    Txt(g, scene, Gdiplus::RectF(x, top + 46, column - 40, 26), wide > room ? (std::max)(13.0f, 18.0f * room / wide) : 18.0f, 1, Foreground);
+    Txt(g, L"Geração de quadros: " + Plain(Chosen(window, SettingIndex("RTCHE_FG"))), Gdiplus::RectF(x, top + 78, column - 48, 18), 12.5f, 0, Grey);
+    Txt(g, L"Limite: " + Plain(Chosen(window, SettingIndex("RTCHE_FPS"))) + L"  ·  " + Plain(Chosen(window, SettingIndex("RTCHE_WINDOW"))),
         Gdiplus::RectF(x, top + 98, column - 48, 18), 12.5f, 0, Grey);
-    Txt(g, L"Perfil: " + Chosen(window, SettingIndex("RTCHE_CONSOLE")), Gdiplus::RectF(x, top + 118, column - 48, 18), 12.5f, 0, Grey);
+    Txt(g, L"Perfil: " + Plain(Chosen(window, SettingIndex("RTCHE_CONSOLE"))), Gdiplus::RectF(x, top + 118, column - 48, 18), 12.5f, 0, Grey);
     // Shaders.
     x = column * 2 + 24;
     Txt(g, L"Pré-carregar antes de jogar", Gdiplus::RectF(x, top + 46, column - 48, 26), 18.0f, 1, Foreground);
@@ -3054,58 +3488,90 @@ void PaintPlay(HWND window, Gdiplus::Graphics& g)
         Gdiplus::RectF(x, top + 78, column - 48, 64), 12.5f, 0, Grey, Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentNear, true);
 }
 
-void PaintSettings(HWND window, Gdiplus::Graphics& g)
+// What of the page shown is scrolled: its first row seen, how many it has and shows, and
+// how high each is. `at` null: nothing.
+struct Rows { int* at; int count; int shown; int height; };
+Rows Scrolled()
+{
+    if (currentPage == 1) return {&sectionAt[currentSection], RowsOf(currentSection), RowsShown, RowH};
+    if (currentPage == 3) return {&partsAt, PartCount, PartsShown, PartH};
+    return {nullptr, 0, 0, 0};
+}
+
+// The bar that says where the page is, at its right edge, and its thumb: where on it, how high.
+constexpr float TrackX = ClientW - 22.0f;
+struct Track { float height, thumb, y; };
+Track TrackOf(const Rows& rows)
+{
+    const float height = static_cast<float>(rows.shown * rows.height - 6);
+    const float thumb = (std::max)(40.0f, height * rows.shown / rows.count);
+    return {height, thumb, RowsTop + (height - thumb) * *rows.at / (rows.count - rows.shown)};
+}
+
+void PaintTrack(Gdiplus::Graphics& g)
+{
+    const auto rows = Scrolled();
+    if (!rows.at || rows.count <= rows.shown) return;
+    const auto track = TrackOf(rows);
+    Gdiplus::GraphicsPath groove, thumb;
+    RoundedRect(groove, TrackX, static_cast<float>(RowsTop), 7, track.height, 7.0f);
+    Gdiplus::SolidBrush back(Gc(RGB(20, 29, 38)));
+    g.FillPath(&back, &groove);
+    RoundedRect(thumb, TrackX, track.y, 7, track.thumb, 7.0f);
+    Gdiplus::SolidBrush front(Gc(RGB(92, 110, 126)));
+    g.FillPath(&front, &thumb);
+}
+
+// "1 a 6 de 24".
+std::wstring RowsSeen()
+{
+    const auto rows = Scrolled();
+    return std::to_wstring(*rows.at + 1) + L" a " + std::to_wstring((std::min)(rows.count, *rows.at + rows.shown)) + L" de " + std::to_wstring(rows.count);
+}
+
+void PaintSettings(Gdiplus::Graphics& g)
 {
     const float bottom = static_cast<float>(BottomY);
     Fill(g, SideBack, 0, TopH, SideW, bottom - TopH);
     Fill(g, LineColour, SideW - 1.0f, TopH, 1, bottom - TopH);
     Txt(g, L"CONFIGURAÇÃO", Gdiplus::RectF(24, TopH + 22.0f, SideW - 48.0f, 18), 11.5f, 1, Dim);
     // At the foot of the list: when the choices count.
-    Accent(g, 24, bottom - 104, 3, 16);
-    Txt(g, L"QUANDO VALE", Gdiplus::RectF(34, bottom - 106, SideW - 58.0f, 18), 11.5f, 1, Orange);
+    Accent(g, 24, bottom - 92, 3, 16);
+    Txt(g, L"QUANDO VALE", Gdiplus::RectF(34, bottom - 94, SideW - 58.0f, 18), 11.5f, 1, Orange);
     Txt(g, L"Ao abrir o jogo. No jogo, o F10 muda as mesmas opções.",
-        Gdiplus::RectF(24, bottom - 82, SideW - 48.0f, 60), 12.5f, 0, Grey, Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentNear, true);
+        Gdiplus::RectF(24, bottom - 70, SideW - 48.0f, 60), 12.5f, 0, Grey, Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentNear, true);
 
     const auto& section = Sections[currentSection];
     const float left = SideW + 36.0f, right = ClientW - 36.0f;
     Txt(g, section.title, Gdiplus::RectF(left, TopH + 20.0f, 400, 22), 14.0f, 1, Orange);
-    Txt(g, section.subtitle, Gdiplus::RectF(left + 300, TopH + 22.0f, right - left - 300, 20), 12.5f, 0, Dim, Gdiplus::StringAlignmentFar);
+    const bool idle = currentSection == 3 && !RtxCard();
+    Txt(g, idle ? L"Só para placas GeForce RTX. Este PC não tem uma, então nada aqui muda o jogo" : section.subtitle,
+        Gdiplus::RectF(left + 200, TopH + 22.0f, right - left - 200, 20), 12.5f, 0, idle ? Amber : Dim, Gdiplus::StringAlignmentFar);
     Fill(g, LineColour, left, TopH + 54.0f, right - left, 1);
 
-    auto row = [&](int r, const wchar_t* label, const wchar_t* help) {
-        const float y = TopH + 62.0f + r * 76.0f;
+    const int first = sectionAt[currentSection];
+    auto row = [&](int r, const wchar_t* label, const wchar_t* help, bool fresh) {
+        if (r < first || r >= first + RowsShown) return;
+        const float y = static_cast<float>(RowsTop + (r - first) * RowH);
         Txt(g, label, Gdiplus::RectF(left, y + 12, 460, 22), 15.5f, 1, Foreground);
+        if (fresh) NewMark(g, left + TextWidth(g, label, 15.5f, 1) + 4, y + 16);
         Txt(g, help, Gdiplus::RectF(left, y + 36, 470, 36), 12.5f, 0, Grey, Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentNear, true);
         Fill(g, LineColour, left, y + 75, right - left, 1);
     };
-    if (currentSection == 3) {
-        row(0, L"Pasta do jogo", L"A pasta que tem o game_scarlett_master.exe.");
-        row(1, L"Shaders", L"Prepara os shaders antes de jogar. Faça depois de atualizar o ROCKSTCHE ou o driver de vídeo.");
-        row(2, L"Registros das partidas", L"Os logs de cada partida: servem para achar a causa de travadas.");
-        row(3, L"Verificar e corrigir", L"Confere arquivos, pasta do jogo e ajustes do Windows. Corrige sozinho o que for simples e diz o que você precisa fazer.");
-        row(4, L"Disco dos shaders", L"Onde ficam os shaders prontos (alguns GB). Num SSD com espaço livre o jogo trava menos. Ao trocar, dá para mover os que já existem.");
-        return; // no summary under this section: its rows fill the page
-    } else {
-        int r = 0;
-        for (int i = 0; i < SettingCount; ++i) {
-            if (Settings[i].section == currentSection) row(r++, Settings[i].label, Settings[i].help);
-        }
-        if (r > 4) return; // five rows or more fill the page, as in the section above
+    if (currentSection == FolderSection) {
+        row(0, L"Pasta do jogo", L"A pasta que tem o game_scarlett_master.exe.", false);
+        row(1, L"Shaders", L"Prepara os shaders antes de jogar. Faça depois de atualizar o ROCKSTCHE ou o driver de vídeo.", false);
+        row(2, L"Registros das partidas", L"Os logs de cada partida: servem para achar a causa de travadas.", false);
+        row(3, L"Verificar e corrigir", L"Confere arquivos, pasta do jogo e ajustes do Windows. Corrige sozinho o que for simples e diz o que você precisa fazer.", false);
+        row(4, L"Disco dos shaders", L"Onde ficam os shaders prontos (alguns GB). Num SSD com espaço livre o jogo trava menos. Ao trocar, dá para mover os que já existem.", false);
+        return;
     }
-
-    // What the game opens with.
-    const float boxY = bottom - 132, boxH = 108;
-    Card(g, left, boxY, right - left, boxH);
-    Accent(g, left, boxY + 16, 3, boxH - 32);
-    Txt(g, L"RESUMO ATIVO", Gdiplus::RectF(left + 22, boxY + 14, 300, 18), 11.5f, 1, Dim);
-    const char* keys[] = {"RTCHE_RESOLUCAO", "RTCHE_FG", "RTCHE_FPS", "RTCHE_WINDOW"};
-    const wchar_t* names[] = {L"RENDERIZAÇÃO", L"GERAÇÃO DE QUADROS", L"LIMITE DE FPS", L"JANELA"};
-    const float cell = (right - left - 22) / 4;
-    for (int k = 0; k < 4; ++k) {
-        const float x = left + 22 + cell * k;
-        if (k) Fill(g, LineColour, x - 12, boxY + 44, 1, 46);
-        Txt(g, names[k], Gdiplus::RectF(x, boxY + 44, cell - 24, 16), 10.5f, 1, Dim);
-        Txt(g, k == 0 ? Scene(window) : Chosen(window, SettingIndex(keys[k])), Gdiplus::RectF(x, boxY + 62, cell - 24, 24), 15.0f, 1, k == 0 ? Green : Foreground);
+    for (int i = 0; i < SettingCount; ++i) {
+        if (Settings[i].section == currentSection) row(SettingRow(i), Settings[i].label, Settings[i].help, Settings[i].fresh && !section.fresh);
+    }
+    PaintTrack(g);
+    if (RowsOf(currentSection) > RowsShown) {
+        Txt(g, RowsSeen() + L"  ·  role a roda do mouse para ver mais", Gdiplus::RectF(left, static_cast<float>(RowsTop + RowsShown * RowH + 3), right - left, 18), 12.0f, 0, Dim);
     }
 }
 
@@ -3139,10 +3605,10 @@ void PaintParts(Gdiplus::Graphics& g)
     const float left = 40.0f, right = ClientW - 40.0f;
     Accent(g, left, TopH + 22.0f, 3, 18);
     Txt(g, L"COMPONENTES", Gdiplus::RectF(left + 12, TopH + 20.0f, 400, 22), 14.0f, 1, Orange);
-    Txt(g, L"O que o jogo precisa ou pode usar neste PC.", Gdiplus::RectF(left + 140, TopH + 21.0f, 420, 20), 13.0f, 0, Grey);
-    for (int i = 0; i < static_cast<int>(parts.size()); ++i) {
+    Txt(g, L"O que o jogo precisa ou pode usar neste PC.  ·  " + RowsSeen() + L", role para ver mais", Gdiplus::RectF(left + 140, TopH + 21.0f, 540, 20), 13.0f, 0, Grey);
+    for (int i = partsAt; i < static_cast<int>(parts.size()) && i < partsAt + PartsShown; ++i) {
         const auto& part = parts[i];
-        const float y = TopH + 62.0f + i * 59.0f;
+        const float y = static_cast<float>(RowsTop + (i - partsAt) * PartH);
         Card(g, left, y, right - left, 53);
         const COLORREF colour = part.state == PartState::Ok ? Green : part.state == PartState::Missing ? RGB(237, 84, 84)
                               : part.state == PartState::Old ? Amber : Grey;
@@ -3152,6 +3618,7 @@ void PaintParts(Gdiplus::Graphics& g)
         Txt(g, part.about, Gdiplus::RectF(left + 44, y + 29, 620, 18), 12.5f, 0, Grey);
         Txt(g, part.shown, Gdiplus::RectF(right - 440, y + 16, 270, 20), 13.5f, 1, colour, Gdiplus::StringAlignmentFar);
     }
+    PaintTrack(g);
 }
 
 void Paint(HWND window, HDC target)
@@ -3195,7 +3662,7 @@ void Paint(HWND window, HDC target)
         }
 
         if (currentPage == 0) PaintPlay(window, g);
-        else if (currentPage == 1) PaintSettings(window, g);
+        else if (currentPage == 1) PaintSettings(g);
         else if (currentPage == 2) PaintProfiles(g);
         else PaintParts(g);
 
@@ -3228,11 +3695,10 @@ void SetStatus(HWND window, const std::wstring& text, const std::wstring& title)
 // ---------------------------------------------------------------------------
 // "Configurar para este PC": looks at the card, its memory, the processor, the RAM
 // and the screen, and sets what `recomendado.h` advises for them, in the launcher's
-// profile and in the F10 menu's file. Shown first, done only on a yes, and what
+// profile (the engine gives it to F10's file). Shown first, done only on a yes, and what
 // stood before is kept, to go back to. Everything stays free to change afterwards.
 
 std::filesystem::path BeforeAdvice() { return ProfileFolder() / L"antes-do-recomendado.txt"; }
-std::filesystem::path GameMenuFile() { return TitleFolder() / L"settings.ini"; }
 
 recomendado::Pc ThisPc()
 {
@@ -3273,97 +3739,25 @@ recomendado::Pc ThisPc()
     return pc;
 }
 
-// The key and the value of a line of the F10 menu's file ("key = value", "; comment").
-bool GameMenuLine(const std::string& line, std::string& key, std::string& value)
-{
-    const auto trim = [](std::string text) {
-        const auto first = text.find_first_not_of(" \t\r");
-        return first == std::string::npos ? std::string() : text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
-    };
-    const std::string whole = trim(line);
-    const auto equals = whole.find('=');
-    if (whole.empty() || whole[0] == ';' || whole[0] == '#' || whole[0] == '[' || equals == std::string::npos) return false;
-    key = trim(whole.substr(0, equals));
-    value = trim(whole.substr(equals + 1, whole.find_first_of(";#", equals) - equals - 1));
-    return true;
-}
-
-std::vector<std::string> LinesOf(const std::filesystem::path& path)
-{
-    std::vector<std::string> lines;
-    std::ifstream input(path, std::ios::binary);
-    for (std::string line; std::getline(input, line);) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        lines.push_back(line);
-    }
-    return lines;
-}
-
-void WriteLines(const std::filesystem::path& path, const std::vector<std::string>& lines, const char* end)
-{
-    std::filesystem::create_directories(path.parent_path());
-    wchar_t temporary[MAX_PATH]{};
-    if (!GetTempFileNameW(path.parent_path().c_str(), L"rec", 0, temporary)) throw std::runtime_error("temporary file unavailable");
-    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-    for (const auto& line : lines) output << line << end;
-    output.close();
-    if (!output || !MoveFileExW(temporary, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(temporary);
-        throw std::runtime_error("settings save failed");
-    }
-}
-
 // What each of `picks` stands at now, in the same order.
 std::vector<recomendado::Pick> StandingAt(const std::vector<recomendado::Pick>& picks)
 {
-    std::map<std::string, std::string> profile, game;
-    for (const auto& line : LinesOf(ProfileFolder() / L"scarlett-pc-settings.txt")) {
-        if (const auto equals = line.find('='); equals != std::string::npos) profile[line.substr(0, equals)] = line.substr(equals + 1);
-    }
-    std::string key, value;
-    for (const auto& line : LinesOf(GameMenuFile())) {
-        if (GameMenuLine(line, key, value)) game[key] = value;
-    }
+    const auto lines = sincronia::Read(LinesOf(ProfileFolder() / L"scarlett-pc-settings.txt"));
     std::vector<recomendado::Pick> now;
-    for (const auto& pick : picks) {
-        const auto& from = pick.f10 ? game : profile;
-        const auto at = from.find(pick.key);
-        now.push_back({pick.key, at != from.end() ? at->second : pick.f10 ? "default" : "", pick.f10});
-    }
+    for (const auto& pick : picks) now.push_back({pick.key, sincronia::Of(lines, pick.key)});
     return now;
 }
 
 void SetPicks(const std::vector<recomendado::Pick>& picks)
 {
     const auto profile = ProfileFolder() / L"scarlett-pc-settings.txt";
-    std::vector<std::string> kept;
-    for (const auto& line : LinesOf(profile)) {
-        if (std::none_of(picks.begin(), picks.end(), [&](const auto& pick) { return !pick.f10 && IsSettingLine(line, pick.key); })) kept.push_back(line);
-    }
+    const auto old = LinesOf(profile);
+    auto lines = sincronia::Read(old);
     for (const auto& pick : picks) {
-        if (!pick.f10 && !pick.value.empty()) kept.push_back(pick.key + "=" + pick.value);
+        if (pick.value.empty()) lines.erase(pick.key);
+        else lines[pick.key] = pick.value;
     }
-    auto menu = LinesOf(GameMenuFile());
-    bool changed = false;
-    for (const auto& pick : picks) {
-        if (!pick.f10) continue;
-        std::string key, value;
-        bool found = false;
-        for (auto& line : menu) {
-            if (!GameMenuLine(line, key, value) || key != pick.key) continue;
-            found = true;
-            if (value == pick.value) continue;
-            line = pick.key + " = " + pick.value;
-            changed = true;
-        }
-        if (!found && pick.value != "default") {
-            if (menu.empty()) menu.push_back("[untested]");
-            menu.push_back(pick.key + " = " + pick.value);
-            changed = true;
-        }
-    }
-    if (changed) WriteLines(GameMenuFile(), menu, "\n");
-    WriteLines(profile, kept, "\r\n");
+    if (const auto now = sincronia::Rewrite(old, lines); now != old) WriteLines(profile, now, "\r\n");
 }
 
 int AskAdvice(HWND window, const std::wstring& text, UINT kind)
@@ -3376,17 +3770,14 @@ std::wstring AdviceWord(const recomendado::Pick& pick)
 {
     for (const auto& setting : Settings) {
         if (pick.key != setting.key) continue;
-        for (const auto& option : setting.options) {
-            if (option.label && pick.value == option.value) return option.label;
+        for (int k = 0; k < setting.count; ++k) {
+            if (pick.value == setting.options[k].value) return Plain(setting.options[k].label);
         }
-        return DefaultLabel(setting.key);
+        return pick.value.empty() ? Plain(DefaultLabel(setting)) : Wide(pick.value);
     }
-    static const std::map<std::string, std::wstring> words = {
-        {"default", L"do jogo"}, {"low", L"baixo"}, {"medium", L"médio"}, {"high", L"alto"}, {"ultra", L"ultra"},
-        {"1 level down", L"um nível abaixo"}, {"2 levels down", L"dois níveis abaixo"}, {"full", L"completo"}};
-    if (const auto at = words.find(pick.value); at != words.end()) return at->second;
-    if (pick.key == "RTCHE_JOGO_ROCKSTCHE_TEXTURE_DETAIL" && pick.value.empty()) return L"completo";
-    return pick.value.empty() ? L"100%" : std::wstring(pick.value.begin(), pick.value.end());
+    static const std::map<std::string, std::wstring> words = {{"", L"do jogo"}, {"low", L"baixo"}, {"medium", L"médio"}, {"high", L"alto"}, {"ultra", L"ultra"}};
+    const auto at = words.find(pick.value);
+    return at != words.end() ? at->second : Wide(pick.value);
 }
 
 void ConfigureForThisPc(HWND window)
@@ -3403,10 +3794,10 @@ void ConfigureForThisPc(HWND window)
     const auto now = StandingAt(picks);
     static const std::map<std::string, std::wstring> names = {
         {"RTCHE_UPSCALER", L"Upscaler"}, {"RTCHE_CONSOLE", L"Perfil do console"}, {"RTCHE_TEXTURAS", L"Memória de texturas"},
-        {"RTCHE_FG", L"Geração de quadros"}, {"RTCHE_JOGO_ROCKSTCHE_TEXTURE_DETAIL", L"Detalhe das texturas (F10)"},
-        {"RTCHE_JOGO_ROCKSTCHE_CROWD_DENSITY", L"Pessoas na rua (F10)"}, {"RTCHE_JOGO_ROCKSTCHE_TRAFFIC_DENSITY", L"Carros na rua (F10)"},
-        {"RTCHE_JOGO_ROCKSTCHE_DRAW_SCALE", L"Distância dos objetos (F10)"}, {"directional_shadow_quality", L"Sombras do sol (F10)"},
-        {"local_shadow_quality", L"Sombras das luzes (F10)"}, {"shadow_grass_shadows", L"Sombras da grama (F10)"}};
+        {"RTCHE_FG", L"Geração de quadros"}, {"RTCHE_OPCAO_texture_detail", L"Detalhe das texturas"},
+        {"RTCHE_OPCAO_crowd_density", L"Pessoas na rua"}, {"RTCHE_OPCAO_traffic_density", L"Carros na rua"},
+        {"RTCHE_OPCAO_draw_scale", L"Distância de desenho"}, {"RTCHE_OPCAO_directional_shadow_quality", L"Sombras do sol"},
+        {"RTCHE_OPCAO_local_shadow_quality", L"Sombras das luzes"}, {"RTCHE_OPCAO_shadow_grass_shadows", L"Sombras da grama"}};
     std::vector<recomendado::Pick> set, before;
     std::wstring list, scene;
     bool sceneChanges = false;
@@ -3419,7 +3810,7 @@ void ConfigureForThisPc(HWND window)
         before.push_back(now[i]);
         const auto name = names.find(pick.key);
         if (name != names.end()) list += L"\n• " + name->second + L": " + AdviceWord(now[i]) + L" → " + AdviceWord(pick);
-        else sceneChanges = true; // the size, the scene and their F10 lines: one line for all
+        else sceneChanges = true; // the size and the part of it: one line for both
     }
     if (sceneChanges) list = L"\n• Renderização: " + Scene(window) + L" → " + scene + list;
 
@@ -3432,7 +3823,10 @@ void ConfigureForThisPc(HWND window)
         for (const auto& line : LinesOf(BeforeAdvice())) {
             const auto equals = line.find('=');
             if (line.size() < 3 || line[1] != ' ' || equals == std::string::npos) continue;
-            old.push_back({line.substr(2, equals - 2), line.substr(equals + 1), line[0] == 'F'});
+            // ("F": written by an earlier launcher in F10's own file, a line here now.)
+            const auto value = line.substr(equals + 1);
+            if (line[0] == 'F') old.push_back({sincronia::Line + line.substr(2, equals - 2), value == "default" ? std::string() : value});
+            else old.push_back({line.substr(2, equals - 2), value});
             // Kept by 1.33.2 or before: one line for what are two lists now.
             if (old.back().key == "RTCHE_FSR") {
                 old.push_back({"RTCHE_RESOLUCAO", ""});
@@ -3461,7 +3855,7 @@ void ConfigureForThisPc(HWND window)
         return;
     }
     std::vector<std::string> kept;
-    for (const auto& pick : before) kept.push_back(std::string(pick.f10 ? "F " : "P ") + pick.key + "=" + pick.value);
+    for (const auto& pick : before) kept.push_back("P " + pick.key + "=" + pick.value);
     WriteLines(BeforeAdvice(), kept, "\r\n");
     SetPicks(set);
     FillSettings(window);
@@ -3670,7 +4064,8 @@ void DrawButton(const DRAWITEMSTRUCT& item)
             if (active) Accent(canvas, 0, 0, 3, fh);
             Txt(canvas, label, Gdiplus::RectF(24, 0, fw - 70, fh), 15.0f, active ? 1 : 0, active || hover ? Foreground : Grey,
                 Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentCenter);
-            Txt(canvas, std::to_wstring(Sections[id - SideFirst].count), Gdiplus::RectF(fw - 50, 0, 26, fh), 12.5f, 1,
+            if (Sections[id - SideFirst].fresh) NewMark(canvas, fw - 100, fh / 2 - 8);
+            Txt(canvas, std::to_wstring(RowsOf(id - SideFirst)), Gdiplus::RectF(fw - 50, 0, 26, fh), 12.5f, 1,
                 active ? Orange : Dim, Gdiplus::StringAlignmentFar, Gdiplus::StringAlignmentCenter);
             break;
         }
@@ -3751,35 +4146,79 @@ bool IsButton(int id)
            (id >= LinkProfiles && id <= LinkFolder);
 }
 
+// The lists of the section shown, each at its row; those scrolled out are hidden.
+void PlaceRows(HWND window)
+{
+    const HWND focus = GetFocus();
+    HDWP moves = BeginDeferWindowPos(SettingCount);
+    for (int i = 0; i < SettingCount; ++i) {
+        const int row = SettingRow(i) - sectionAt[Settings[i].section];
+        const bool seen = currentPage == 1 && Settings[i].section == currentSection && row >= 0 && row < RowsShown;
+        HWND list = GetDlgItem(window, GraphicsFirst + i);
+        if (!seen && !(GetWindowLongPtrW(list, GWL_STYLE) & WS_VISIBLE)) continue;
+        if (!seen && list == focus) SetFocus(window);
+        if (moves) {
+            moves = DeferWindowPos(moves, list, nullptr, ListX, RowsTop + (std::clamp)(row, 0, RowsShown - 1) * RowH + 22, 0, 0,
+                                   SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOCOPYBITS | (seen ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+        }
+    }
+    if (moves) EndDeferWindowPos(moves);
+}
+
+// Scrolls the page shown so that row `at` comes first.
+void ScrollTo(HWND window, int at)
+{
+    const auto rows = Scrolled();
+    if (!rows.at) return;
+    at = (std::clamp)(at, 0, (std::max)(0, rows.count - rows.shown));
+    if (at == *rows.at) return;
+    *rows.at = at;
+    if (currentPage == 1) PlaceRows(window);
+    else PlaceParts(window);
+    const RECT page{currentPage == 1 ? SideW : 0, TopH, ClientW, BottomY};
+    InvalidateRect(window, &page, FALSE);
+    UpdateWindow(window);
+}
+
+// Whether one of the lists is open: the wheel and the keys are then its own.
+bool ListOpen(HWND window)
+{
+    for (int id : {SaveProfileCombo, ProfilesCombo, ShaderDiskCombo}) {
+        if (SendDlgItemMessageW(window, id, CB_GETDROPPEDSTATE, 0, 0)) return true;
+    }
+    for (int i = 0; i < SettingCount; ++i) {
+        if (Settings[i].section == currentSection && SendDlgItemMessageW(window, GraphicsFirst + i, CB_GETDROPPEDSTATE, 0, 0)) return true;
+    }
+    return false;
+}
+
 // Shows the controls of `page` (and of the settings' `section`), hides the rest.
 void GoTo(HWND window, int page, int section)
 {
     currentPage = page;
     if (section >= 0) currentSection = section;
+    // All at once: shown one by one, each button was seen white before it painted itself.
+    const bool seen = IsWindowVisible(window) != FALSE;
+    if (seen) SendMessageW(window, WM_SETREDRAW, FALSE, 0);
     auto show = [&](int id, bool on) { ShowWindow(GetDlgItem(window, id), on ? SW_SHOW : SW_HIDE); };
     for (int id : {SaveProfileCombo, LinkProfiles, LinkSettings, LinkShaders, LinkFolder}) show(id, page == 0);
     for (int i = 0; i < SideCount; ++i) show(SideFirst + i, page == 1);
     show(AdviseButton, page == 1);
     show(AdviseHomeButton, page == 0);
-    for (int i = 0; i < SettingCount; ++i) show(GraphicsFirst + i, page == 1 && Settings[i].section == currentSection);
-    for (int id : {PathField, BrowseButton, PreloadButton, LogsButton, VerifyButton, ShaderDiskCombo}) show(id, page == 1 && currentSection == 3);
+    PlaceRows(window);
+    for (int id : {PathField, BrowseButton, PreloadButton, LogsButton, VerifyButton, ShaderDiskCombo}) show(id, page == 1 && currentSection == FolderSection);
     for (int id : {ProfilesCombo, NewProfileButton, ImportSaveButton, SavesFolderButton}) show(id, page == 2);
     for (int id : {ScanButton, FetchAllButton}) show(id, page == 3);
     if (page == 3) ShowParts(window);
-    else for (int i = 0; i < PartCount; ++i) show(PartFirst + i, false);
+    else PlaceParts(window);
     for (int i = 0; i < TabCount; ++i) InvalidateRect(GetDlgItem(window, TabFirst + i), nullptr, FALSE);
     for (int i = 0; i < SideCount; ++i) InvalidateRect(GetDlgItem(window, SideFirst + i), nullptr, FALSE);
-    InvalidateRect(window, nullptr, FALSE);
-}
-
-// Where a setting's list lies on its section's page.
-int SettingRow(int i)
-{
-    int r = 0;
-    for (int k = 0; k < i; ++k) {
-        if (Settings[k].section == Settings[i].section) ++r;
+    if (seen) {
+        SendMessageW(window, WM_SETREDRAW, TRUE, 0);
+        RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    } else {
+        InvalidateRect(window, nullptr, FALSE);
     }
-    return r;
 }
 
 void OpenFolder(const std::filesystem::path& folder)
@@ -3936,6 +4375,11 @@ void ChangeShaderDisk(HWND window)
     SetStatus(window, L"Disco dos shaders: " + target.wstring() + L". Vale ao abrir o jogo.");
 }
 
+// Page Up and Page Down, from the message loop (wParam: -1 or 1).
+constexpr UINT ScrollKey = WM_APP + 27;
+// Where on the scroll bar's thumb the mouse holds it; -1: it does not.
+float trackHeld = -1;
+
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 {
     switch (message) {
@@ -3959,15 +4403,14 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                             AdviseHomeX, TopH + AdviseHomeY, AdviseHomeW, 44, AdviseHomeButton), RGB(30, 22, 48));
         // Configurações: the sections and their settings.
         for (int i = 0; i < SideCount; ++i) {
-            SetUnder(AddControl(window, L"BUTTON", Sections[i].name, BS_OWNERDRAW, 0, TopH + 50 + i * 46, SideW - 1, 44, SideFirst + i), SideBack);
+            SetUnder(AddControl(window, L"BUTTON", Sections[i].name, BS_OWNERDRAW, 0, TopH + 50 + i * 40, SideW - 1, 39, SideFirst + i), SideBack);
         }
         SetUnder(AddControl(window, L"BUTTON", L"Configurar para este PC", WS_TABSTOP | BS_OWNERDRAW,
-                            16, TopH + 50 + SideCount * 46 + 20, SideW - 33, 42, AdviseButton), SideBack);
-        const int controlX = ClientW - 36 - 330;
+                            16, TopH + 50 + SideCount * 40 + 14, SideW - 33, 42, AdviseButton), SideBack);
+        constexpr int controlX = ListX;
         for (int i = 0; i < SettingCount; ++i) {
-            const int y = TopH + 62 + SettingRow(i) * 76 + 22;
             HWND list = AddControl(window, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                   controlX, y, 330, 300, GraphicsFirst + i);
+                                   controlX, RowsTop + 22, ListW, 320, GraphicsFirst + i);
             DarkControl(list);
             SendMessageW(list, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 24);
         }
@@ -4002,7 +4445,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         SetUnder(AddControl(window, L"BUTTON", L"Escanear de novo", WS_TABSTOP | BS_OWNERDRAW, ClientW - 40 - 400, TopH + 12, 180, 38, ScanButton), Background);
         SetUnder(AddControl(window, L"BUTTON", L"Baixar tudo que falta", WS_TABSTOP | BS_OWNERDRAW, ClientW - 40 - 210, TopH + 12, 210, 38, FetchAllButton), Background);
         for (int i = 0; i < PartCount; ++i) {
-            SetUnder(AddControl(window, L"BUTTON", L"", WS_TABSTOP | BS_OWNERDRAW, ClientW - 40 - 150, TopH + 62 + i * 59 + 8, 134, 37, PartFirst + i), CardBack);
+            SetUnder(AddControl(window, L"BUTTON", L"", WS_TABSTOP | BS_OWNERDRAW, ClientW - 40 - 150, RowsTop + 8, 134, 37, PartFirst + i), CardBack);
         }
         SetUnder(AddControl(window, L"BUTTON", L"ABRIR JOGO", WS_TABSTOP | BS_OWNERDRAW,
                             ClientW - 330, BottomY + 16, 306, 58, PlayButton), BarBack);
@@ -4052,7 +4495,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         try {
             std::ifstream file(LauncherFolder() / L"aviso-atualizacao.txt", std::ios::binary);
             const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-            const std::string version(appVersion.begin(), appVersion.end());
+            const std::string version = Utf8(appVersion);
             if (!text.empty() && !version.empty() && ProfileValue(NoticeSeenKey) != version) {
                 const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
                 std::wstring wide(static_cast<size_t>(size), L'\0');
@@ -4075,7 +4518,46 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case AskStar:
         ShowStarAsk(window);
         return 0;
+    case WM_MOUSEWHEEL: {
+        // A notch, a row; a finer wheel's parts are added up.
+        static int turned = 0;
+        turned += GET_WHEEL_DELTA_WPARAM(wParam);
+        const int notches = turned / WHEEL_DELTA;
+        turned -= notches * WHEEL_DELTA;
+        if (const auto rows = Scrolled(); notches && rows.at && !ListOpen(window)) ScrollTo(window, *rows.at - notches);
+        return 0;
+    }
+    case ScrollKey:
+        if (const auto rows = Scrolled(); rows.at) ScrollTo(window, *rows.at + static_cast<int>(wParam) * (rows.shown - 1));
+        return 0;
+    case WM_LBUTTONDOWN: {
+        // The scroll bar: its thumb is dragged; a click beside it brings it there.
+        const auto rows = Scrolled();
+        const float x = static_cast<float>(GET_X_LPARAM(lParam)), y = static_cast<float>(GET_Y_LPARAM(lParam));
+        if (!rows.at || rows.count <= rows.shown || x < TrackX - 8 || y < RowsTop) break;
+        const auto track = TrackOf(rows);
+        if (y > RowsTop + track.height) break;
+        trackHeld = y >= track.y && y <= track.y + track.thumb ? y - track.y : track.thumb / 2;
+        SetCapture(window);
+        SendMessageW(window, WM_MOUSEMOVE, wParam, lParam);
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (const auto rows = Scrolled(); trackHeld >= 0 && rows.at) {
+            const auto track = TrackOf(rows);
+            const float part = (GET_Y_LPARAM(lParam) - trackHeld - RowsTop) / (track.height - track.thumb);
+            ScrollTo(window, static_cast<int>(std::lround(part * (rows.count - rows.shown))));
+            return 0;
+        }
+        break;
+    case WM_CAPTURECHANGED:
+        trackHeld = -1;
+        return 0;
     case WM_LBUTTONUP:
+        if (trackHeld >= 0) {
+            ReleaseCapture();
+            return 0;
+        }
         if (githubStars >= 0 && starsBox.Contains(static_cast<float>(GET_X_LPARAM(lParam)), static_cast<float>(GET_Y_LPARAM(lParam)))) {
             ShellExecuteW(window, L"open", RepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
             return 0;
@@ -4194,10 +4676,12 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     case VerifyDone: {
         std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lParam));
+        packageBusy = false;
         EnableWindow(GetDlgItem(window, VerifyButton), TRUE);
         for (int row = 0; row < PartCount; ++row) EnableWindow(GetDlgItem(window, PartFirst + row), TRUE);
-        if (currentPage == 3) ShowParts(window);
         SetStatus(window, *text, {});
+        NextFetch(window);
+        if (currentPage == 3) ShowParts(window);
         MessageBoxW(window, text->c_str(), L"ROCKSTCHE - verificar arquivos", MB_OK | MB_ICONINFORMATION);
         return 0;
     }
@@ -4206,19 +4690,41 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     case PackageDownloaded:
         packageReady = true;
+        packageBusy = false;
         EnableWindow(GetDlgItem(window, VerifyButton), TRUE);
-        for (int row = 0; row < 5; ++row) EnableWindow(GetDlgItem(window, PartFirst + row), TRUE);
-        if (currentPage == 3) ShowParts(window);
+        for (int row = 0; row < PartCount; ++row) EnableWindow(GetDlgItem(window, PartFirst + row), TRUE);
         SetStatus(window, L"Pacote baixado. Clique em Instalar para colocar o que falta.", {});
+        NextFetch(window);
+        if (currentPage == 3) ShowParts(window);
         return 0;
+    case RuntimeProgress:
+        fetchedPercent = static_cast<int>(lParam);
+        if (const int row = static_cast<int>(wParam); row == fetching && !fetchStop && row < static_cast<int>(parts.size())) {
+            parts[row].shown = L"Baixando " + std::to_wstring(fetchedPercent) + L"%";
+            if (currentPage == 3) {
+                const RECT page{0, RowsTop, ClientW, BottomY};
+                InvalidateRect(window, &page, FALSE);
+            }
+            SetStatus(window, std::wstring(L"Baixando ") + RuntimeOf(row)->name + L": " + std::to_wstring(fetchedPercent) + L"%", {});
+        }
+        return 0;
+    case RuntimeDone: {
+        // "" : in place; else what went wrong, or, given up by a click, nothing to tell.
+        const std::unique_ptr<std::wstring> wrong(reinterpret_cast<std::wstring*>(lParam));
+        const std::wstring name = RuntimeOf(static_cast<int>(wParam))->name;
+        const bool stopped = fetchStop.exchange(false);
+        fetching = -1;
+        SetStatus(window, wrong->empty() ? name + L": instalado. Vale ao abrir o jogo."
+                          : stopped ? L"Download cancelado: " + name + L"." : name + L": não foi instalado.", {});
+        NextFetch(window);
+        if (currentPage == 3) ShowParts(window);
+        if (!wrong->empty() && !stopped) MessageBoxW(window, (name + L"\n\n" + *wrong).c_str(), L"ROCKSTCHE - componentes", MB_OK | MB_ICONWARNING);
+        return 0;
+    }
     case InstallerReady: {
         std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lParam));
         const int part = static_cast<int>(wParam % 100);
-        if (wParam >= 100) {
-            wchar_t temp[MAX_PATH]{};
-            GetTempPathW(MAX_PATH, temp);
-            installers[part] = std::filesystem::path(temp) / (part == 5 ? L"rockstche-vc_redist.x64.exe" : L"rockstche-dxwebsetup.exe");
-        }
+        if (wParam >= 100) installers[part] = InstallerFile(part);
         EnableWindow(GetDlgItem(window, PartFirst + part), TRUE);
         if (currentPage == 3) ShowParts(window);
         SetStatus(window, *text, {});
@@ -4305,7 +4811,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             } else if (id == LinkSettings) {
                 GoTo(window, 1, 1);
             } else if (id == LinkFolder) {
-                GoTo(window, 1, 3);
+                GoTo(window, 1, FolderSection);
             } else if (id == BrowseButton) {
                 Browse(window);
                 InvalidateRect(window, nullptr, FALSE);
@@ -4346,6 +4852,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         return 0;
     }
+    case WM_CLOSE:
+        if (fetching >= 0 && MessageBoxW(window, L"Um componente ainda está sendo baixado. Fechar assim mesmo?", L"ROCKSTCHE", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES) return 0;
+        break;
     case WM_DESTROY:
         KillTimer(window, HoverTimer);
         if (preloadProcess) {
@@ -4397,7 +4906,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     RECT frame{0, 0, ClientW, ClientH};
     AdjustWindowRectEx(&frame, style, FALSE, 0);
-    constexpr wchar_t windowTitle[] = L"ROCKSTCHE";
+    const wchar_t* windowTitle = TrialProfile().empty() ? L"ROCKSTCHE" : L"ROCKSTCHE - teste do motor novo";
     HWND window = CreateWindowW(windowClass.lpszClassName, windowTitle, style,
         CW_USEDEFAULT, CW_USEDEFAULT, frame.right - frame.left, frame.bottom - frame.top, nullptr, nullptr, instance, nullptr);
     if (!window) {
@@ -4411,12 +4920,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     ShowWindow(window, show);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-        // The wheel over a closed list changed its choice unseen (and saved it):
-        // only an open one takes it.
-        if (message.message == WM_MOUSEWHEEL) {
-            wchar_t kind[16]{};
-            GetClassNameW(message.hwnd, kind, ARRAYSIZE(kind));
-            if (_wcsicmp(kind, L"ComboBox") == 0 && !SendMessageW(message.hwnd, CB_GETDROPPEDSTATE, 0, 0)) continue;
+        // The wheel (and Page Up and Down) over a closed list changed its choice unseen, and
+        // saved it: only an open one takes them, the page the others.
+        const bool ours = message.hwnd == window || IsChild(window, message.hwnd);
+        if (ours && message.message == WM_MOUSEWHEEL && !ListOpen(window)) {
+            SendMessageW(window, WM_MOUSEWHEEL, message.wParam, message.lParam);
+            continue;
+        }
+        if (ours && message.message == WM_KEYDOWN && (message.wParam == VK_PRIOR || message.wParam == VK_NEXT) && !ListOpen(window)) {
+            SendMessageW(window, ScrollKey, message.wParam == VK_PRIOR ? static_cast<WPARAM>(-1) : 1, 0);
+            continue;
         }
         if (!IsDialogMessageW(window, &message)) {
             TranslateMessage(&message);

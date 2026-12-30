@@ -10,18 +10,20 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY, GetLastError,
+    HANDLE, INVALID_HANDLE_VALUE, SetLastError,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    SEC_RESERVE, UnmapViewOfFile, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -32,10 +34,45 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+mod lowmap;
+
 const MIB: usize = 1 << 20;
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
+
+/// The layout of every live `XMemAllocDefault` block, by the user pointer
+/// handed out: the trusted record a free is checked against (the header
+/// below the pointer is the title's to corrupt and proves nothing).
+static REGISTRY: [LazyLock<Mutex<HashMap<usize, Layout>>>; 32] =
+    [const { LazyLock::new(|| Mutex::new(HashMap::new())) }; 32];
+
+fn registry_for(user: usize) -> &'static Mutex<HashMap<usize, Layout>> {
+    // Mix in higher bits so page-aligned blocks also spread across shards.
+    &REGISTRY[((user >> 6) ^ (user >> 14)) & (REGISTRY.len() - 1)]
+}
+
+/// Records `user`'s layout in `registry`, reserving room for the entry
+/// first, under the same lock acquisition: `false` (nothing recorded) when
+/// the reserve fails. Reserving fallibly matters because this runs inside
+/// `XMemAllocDefault`, an `extern "system"` allocator: an infallible
+/// `insert` that had to grow the map under memory pressure would abort
+/// across that boundary instead of letting the caller return null.
+fn register_block(
+    registry: &Mutex<HashMap<usize, Layout>>,
+    user: usize,
+    layout: Layout,
+    reserve: impl FnOnce(&mut HashMap<usize, Layout>) -> Result<(), std::collections::TryReserveError>,
+) -> bool {
+    let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if reserve(&mut registry).is_err() {
+        return false;
+    }
+    // Cannot allocate: the reserve above made room for this entry while
+    // holding this same lock.
+    registry.insert(user, layout);
+    true
+}
 
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
@@ -58,66 +95,6 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// windows-sys' memory module).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
-/// Virtual address space reserved below 4 GiB before `D3D12CreateDevice` runs,
-/// so AMD's `amdxc64.dll` cannot exhaust the low 4 GiB before the title's
-/// `ADDRESS_32BIT` `XMemVirtualAlloc` (185 MiB descriptor heap) runs.
-static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
-
-/// Reserves a 512 MiB virtual-only (`MEM_RESERVE`, zero commit) cushion below
-/// 4 GiB before the host D3D12 device is created. Released automatically if a
-/// 32-bit `XMemVirtualAlloc` needs the space.
-pub fn reserve_low4g_cushion() {
-    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.is_some() {
-        return;
-    }
-    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
-        LowestStartingAddress: std::ptr::null_mut(),
-        HighestEndingAddress: u32::MAX as usize as *mut c_void,
-        Alignment: 0,
-    };
-    let mut parameter = MEM_EXTENDED_PARAMETER::default();
-    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
-    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-    for mb in [512usize, 384, 256] {
-        // SAFETY: reserves virtual address space only (no commit).
-        let at = unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                std::ptr::null(),
-                mb * MIB,
-                MEM_RESERVE,
-                PAGE_NOACCESS,
-                &mut parameter,
-                1,
-            )
-        };
-        if !at.is_null() {
-            *slot = Some(at as usize);
-            tracing::info!(
-                at = format_args!("{at:p}"),
-                size_mb = mb,
-                "xmem: reserved low-4GiB cushion for 32-bit title allocations"
-            );
-            return;
-        }
-    }
-}
-
-fn release_low4g_cushion() -> bool {
-    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(at) = slot.take() else {
-        return false;
-    };
-    // SAFETY: address returned by `VirtualAlloc2(..., MEM_RESERVE, ...)` above.
-    unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
-    tracing::info!(
-        at = format_args!("{at:#x}"),
-        "xmem: released low-4GiB cushion for 32-bit title allocation"
-    );
-    true
-}
-
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
 /// title's big pools would otherwise crowd out) up to 46 down to 40 bits
@@ -134,6 +111,166 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// The title's 32-bit graphics heap (`XMemVirtualAlloc` of this size).
+const TITLE_LOW_HEAP: usize = 185 * MIB;
+
+/// What the cushion tries to take, in MiB, the biggest first.
+const CUSHION_MB: [usize; 4] = [512, 384, 256, 192];
+// The heap may ask for 2 MiB alignment, and the cushion starts anywhere on a
+// 64 KiB boundary: even the smallest must hold the heap after that.
+const _: () = assert!(CUSHION_MB[CUSHION_MB.len() - 1] * MIB >= TITLE_LOW_HEAP + 2 * MIB);
+
+/// Keep a contiguous range available for the title's 185 MiB graphics heap
+/// during device creation. Mods, the title's image and driver cache mappings
+/// can otherwise fragment the low 4 GiB even on a machine with ample RAM
+/// (DriifterSelf, RockstcheCity #736).
+static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
+
+/// Whether the log already says what takes the low addresses.
+static LOW4G_REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// How [`reserve_low4g_cushion`] went. Logged apart from it: its first call
+/// comes before there is a log.
+#[must_use]
+pub struct CushionResult(Cushion);
+
+enum Cushion {
+    /// An earlier call's is still there.
+    Held,
+    Reserved(usize),
+    Failed(lowmap::LowMap),
+}
+
+impl CushionResult {
+    /// `when`: "at the start" or "before device creation".
+    pub fn log(&self, when: &str) {
+        match &self.0 {
+            Cushion::Held => {}
+            Cushion::Reserved(mb) => {
+                LOW4G_REPORTED.store(false, Ordering::Relaxed);
+                tracing::info!(
+                    mb,
+                    "xmem: reserved low address space for 32-bit title allocations {when}"
+                );
+            }
+            Cushion::Failed(map) => {
+                LOW4G_REPORTED.store(true, Ordering::Relaxed);
+                tracing::warn!("xmem: could not reserve low address space {when}");
+                map.log();
+            }
+        }
+    }
+}
+
+/// A private reservation only. It has no commit charge or GPU bookkeeping.
+/// Called first of all when the title is to run, and once more before the
+/// device is made, which does nothing while the first one's is there.
+pub fn reserve_low4g_cushion() -> CushionResult {
+    CushionResult(reserve_cushion(&LOW4G_CUSHION, |mb| {
+        host_alloc(
+            std::ptr::null_mut(),
+            mb * MIB,
+            MEM_RESERVE,
+            PAGE_NOACCESS,
+            ADDRESS_32BIT,
+            0,
+        )
+    }))
+}
+
+fn reserve_cushion(
+    cushion: &Mutex<Option<usize>>,
+    mut allocate: impl FnMut(usize) -> Result<*mut c_void, u32>,
+) -> Cushion {
+    let mut held = cushion.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_some() {
+        return Cushion::Held;
+    }
+    for mb in CUSHION_MB {
+        if let Ok(at) = allocate(mb) {
+            *held = Some(at as usize);
+            return Cushion::Reserved(mb);
+        }
+    }
+    Cushion::Failed(lowmap::LowMap::take())
+}
+
+fn host_alloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+    flags: u64,
+    alignment: usize,
+) -> Result<*mut c_void, u32> {
+    let (lowest, highest) = address_range(flags);
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest as *mut c_void,
+        HighestEndingAddress: highest as *mut c_void,
+        Alignment: alignment,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    let constrained = base.is_null();
+    // SAFETY: the address requirements live through the call and are only
+    // passed when the host chooses the address.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            base,
+            size,
+            kind,
+            protect,
+            if constrained {
+                &mut parameter
+            } else {
+                std::ptr::null_mut()
+            },
+            constrained.into(),
+        )
+    };
+    if at.is_null() {
+        // SAFETY: read this thread's error before any logging or cleanup.
+        Err(unsafe { GetLastError() })
+    } else {
+        Ok(at)
+    }
+}
+
+fn allocate_with_cushion(
+    cushion: &Mutex<Option<usize>>,
+    base: *mut c_void,
+    flags: u64,
+    mut allocate: impl FnMut() -> Result<*mut c_void, u32>,
+) -> Result<*mut c_void, u32> {
+    if !base.is_null() || flags & ADDRESS_32BIT == 0 {
+        return allocate();
+    }
+    // Serialize low-address requests through the retry so another title
+    // allocation cannot take the freed span before this request uses it.
+    let mut held = cushion.lock().unwrap_or_else(|e| e.into_inner());
+    let first = allocate();
+    let (Err(ERROR_NOT_ENOUGH_MEMORY | ERROR_OUTOFMEMORY), Some(at)) = (first, *held) else {
+        return first;
+    };
+    // SAFETY: only the base of our own private reservation is stored here.
+    if unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) } == 0 {
+        // SAFETY: VirtualFree just failed on this thread.
+        let error = unsafe { GetLastError() };
+        tracing::warn!(error, "xmem: could not release low address space");
+        return first;
+    }
+    *held = None;
+    let result = allocate();
+    drop(held);
+    tracing::info!(
+        recovered = result.is_ok(),
+        "xmem: released low address space and retried 32-bit allocation"
+    );
+    result
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -142,15 +279,10 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let (asked_kind, asked_protect) = (kind, protect);
-    let (lowest, highest) = address_range(flags);
-    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
-        LowestStartingAddress: lowest as *mut c_void,
-        HighestEndingAddress: highest as *mut c_void,
-        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
-            2 * MIB
-        } else {
-            0
-        },
+    let alignment = if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
+        2 * MIB
+    } else {
+        0
     };
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
@@ -180,9 +312,6 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
-    let mut parameter = MEM_EXTENDED_PARAMETER::default();
-    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
-    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
     if constrained {
@@ -194,55 +323,34 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
-    // SAFETY: the title's own arguments, cleaned of console bits; the
-    // parameter points at `requirements`, which outlives the call.
-    let mut at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            kind,
-            protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
-    };
-    if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
-        // SAFETY: same arguments, retrying into the freshly freed low-4GiB cushion.
-        at = unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                base,
+    let at = match allocate_with_cushion(&LOW4G_CUSHION, base, flags, || {
+        host_alloc(base, size, kind, protect, flags, alignment)
+    }) {
+        Ok(at) => at,
+        Err(error) => {
+            tracing::warn!(
                 size,
-                kind,
-                protect,
-                &mut parameter,
-                1,
-            )
-        };
-    }
-    if at.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            base = format_args!("{base:p}"),
-            size,
-            size_mb = size / MIB,
-            asked_kind = format_args!("{asked_kind:#x}"),
-            kind = format_args!("{kind:#x}"),
-            flags = format_args!("{flags:#x}"),
-            lowest = format_args!("{lowest:#x}"),
-            highest = format_args!("{highest:#x}"),
-            %error,
-            "XMemVirtualAlloc: failed"
-        );
-        if base.is_null() && flags & ADDRESS_32BIT != 0 {
-            log_low4g_map();
+                kind = format_args!("{kind:#x}"),
+                flags = format_args!("{flags:#x}"),
+                constrained,
+                error,
+                "XMemVirtualAlloc: failed"
+            );
+            if constrained
+                && flags & ADDRESS_32BIT != 0
+                && matches!(error, ERROR_NOT_ENOUGH_MEMORY | ERROR_OUTOFMEMORY)
+                && !LOW4G_REPORTED.swap(true, Ordering::Relaxed)
+            {
+                lowmap::LowMap::take().log();
+            }
+            // SAFETY: restore the allocation error for the title after logging.
+            unsafe { SetLastError(error) };
+            return std::ptr::null_mut();
         }
-    } else if base.is_null() {
+    };
+    if constrained && flags & ADDRESS_32BIT != 0 && kind & MEM_RESERVE_PLACEHOLDER != 0 {
+        tracing::info!(size, "XMemVirtualAlloc: reserved 32-bit title placeholder");
+    } else if constrained {
         tracing::debug!(
             size,
             kind = format_args!("{kind:#x}"),
@@ -251,64 +359,16 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc: placed by the host"
         );
     }
-    if !at.is_null() {
-        rockstche_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
-    }
-    if on_demand && !at.is_null() {
+    rockstche_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
+    if on_demand {
         rockstche_gpu::wcdemand::reserved(at as usize, size, protect);
     }
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
-    if kind & MEM_RESERVE_PLACEHOLDER != 0 && !at.is_null() {
-        physical().reservations.insert(at as usize, size);
+    if kind & MEM_RESERVE_PLACEHOLDER != 0 {
+        physical().insert_reservation(at as usize, size);
     }
     at
-}
-
-/// Logs the largest free gap and large occupied regions (>= 32 MiB) below 4 GiB
-/// when a 32-bit `XMemVirtualAlloc` fails.
-fn log_low4g_map() {
-    use windows_sys::Win32::System::Memory::MEM_FREE;
-    let mut addr: usize = 0;
-    let limit: usize = 1usize << 32;
-    let mut max_free: usize = 0;
-    let mut total_free: usize = 0;
-    let mut busy = Vec::new();
-    while addr < limit {
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: querying our own process.
-        let got = unsafe {
-            VirtualQueryEx(
-                GetCurrentProcess(),
-                addr as *const c_void,
-                &mut info,
-                size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if got == 0 || info.RegionSize == 0 {
-            break;
-        }
-        let end = addr.saturating_add(info.RegionSize).min(limit);
-        let span = end.saturating_sub(addr);
-        if info.State == MEM_FREE {
-            max_free = max_free.max(span);
-            total_free += span;
-        } else if span >= 32 * MIB {
-            busy.push(format!(
-                "{addr:#x}..{end:#x} ({} MiB, state={:#x}, type={:#x})",
-                span / MIB,
-                info.State,
-                info.Type
-            ));
-        }
-        addr = end;
-    }
-    tracing::warn!(
-        max_free_mb = max_free / MIB,
-        total_free_mb = total_free / MIB,
-        large_regions = ?busy,
-        "XMemVirtualAlloc: low 4 GiB address space map"
-    );
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the
@@ -432,6 +492,19 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             PAGE_READWRITE,
         );
     }
+    alloc_default(size, attributes, |user, layout| {
+        register_block(registry_for(user), user, layout, |registry| registry.try_reserve(1))
+    })
+}
+
+/// Allocates one non-32-bit block and records it through `register`
+/// (injected so a registration failure is testable without forcing a real
+/// one). When registration fails, the block is given back and null returned.
+fn alloc_default(
+    size: usize,
+    attributes: u64,
+    register: impl FnOnce(usize, Layout) -> bool,
+) -> *mut c_void {
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
@@ -446,13 +519,21 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     }
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
+    let user = unsafe { block.add(layout.align()) };
+    // SAFETY: the aligned prefix has room for both words. Initialize it
+    // before making the block visible to a concurrent free.
     unsafe {
-        let user = block.add(layout.align());
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
-        user.cast()
     }
+    if !register(user as usize, layout) {
+        // SAFETY: `block` came from `alloc(layout)` above and was never
+        // published.
+        unsafe { dealloc(block, layout) };
+        return std::ptr::null_mut();
+    }
+    user.cast()
 }
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
@@ -460,20 +541,24 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
         return;
     }
-    // SAFETY: the address came from `XMemAlloc` with these attributes: a
-    // whole reservation, or a header-prefixed block.
-    unsafe {
-        if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
-            return;
-        }
-        let user = address.cast::<u8>();
-        let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
-        dealloc(
-            user.sub(align),
-            Layout::from_size_align_unchecked(size, align),
-        );
+    if attributes & ALLOC_32BIT != 0 {
+        // Serialize release and removal with registration of a reused address.
+        physical().release_reservation(address as usize, || {
+            // SAFETY: the 32-bit path allocates a whole virtual reservation.
+            unsafe { VirtualFree(address, 0, MEM_RELEASE) != 0 }
+        });
+        return;
     }
+    // A plausible but altered header could select the wrong base. Only
+    // the exact pointer registered at allocation can claim the layout.
+    let user = address as usize;
+    let layout = registry_for(user).lock().unwrap_or_else(|e| e.into_inner()).remove(&user);
+    let Some(layout) = layout else {
+        tracing::warn!("xmem: ignoring free of unknown block {address:p}");
+        return;
+    };
+    // SAFETY: removing the live entry claims this allocation exactly once.
+    unsafe { dealloc(address.cast::<u8>().sub(layout.align()), layout) };
 }
 
 /// A retail console has no tools memory.
@@ -488,13 +573,17 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
-/// A section, and which of its pages are committed (a bit each, in order;
-/// `commit`; all of them from the start in a section committed whole): once
-/// committed through any view, a page is committed for all.
-/// Then its bytes, which of its places hold a page, and whether it is the
-/// alias pool's ([`alias_pool_pages`]): a view of such a section is not
-/// committed when it is mapped.
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
+struct Section {
+    handle: HANDLE,
+    /// One bit per page. Committing through any view commits it for all.
+    committed: Box<[std::sync::atomic::AtomicU64]>,
+    size: usize,
+    places: Mutex<Places>,
+    /// Alias pool pages are committed on access, not at mapping time.
+    pool: bool,
+    /// Only retained if both attempts to release the temporary view failed.
+    pending: Option<MEMORY_MAPPED_VIEW_ADDRESS>,
+}
 
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
@@ -595,8 +684,8 @@ impl Section {
     /// free, else the first free one. There is one for every page of the
     /// allocation, and none is given back.
     fn take(&self, wanted: Option<usize>) -> usize {
-        let n = self.2 / PAGE;
-        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
+        let n = self.size / PAGE;
+        let mut places = self.places.lock().unwrap_or_else(|e| e.into_inner());
         if places.taken.is_empty() {
             places.taken = vec![0; n.div_ceil(64)];
         }
@@ -615,15 +704,23 @@ impl Section {
     }
 }
 
-// SAFETY: a section handle may be used from any thread.
+// SAFETY: a section handle may be used from any thread. The temporary
+// view is never dereferenced and only Drop retries its release.
 unsafe impl Send for Section {}
 // SAFETY: as above.
 unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        // SAFETY: the section owns this still-mapped view exclusively.
+        if let Some(view) = self.pending.take()
+            && unsafe { UnmapViewOfFile(view) } == 0
+        {
+            let error = std::io::Error::last_os_error();
+            tracing::error!(%error, "physical pages: temporary view still mapped");
+        }
         // SAFETY: our handle; views keep the section alive on their own.
-        unsafe { CloseHandle(self.0) };
+        unsafe { CloseHandle(self.handle) };
     }
 }
 
@@ -636,7 +733,7 @@ struct Slice {
 }
 
 /// A page the title holds: its section, and its place in it once it has
-/// one ([`Physical::slice`]).
+/// one ([`Physical::place`]).
 struct Page {
     section: Arc<Section>,
     place: Option<usize>,
@@ -668,24 +765,39 @@ struct Physical {
 #[derive(Default)]
 struct Placeholders(BTreeMap<usize, usize>);
 
+/// Remove whole stale entries from a map of disjoint half-open ranges.
+fn forget_overlaps(ranges: &mut BTreeMap<usize, usize>, base: usize, len: usize) {
+    let end = base + len;
+    if let Some((&at, &size)) = ranges.range(..base).next_back()
+        && at + size > base
+    {
+        ranges.remove(&at);
+    }
+    let inside: Vec<usize> = ranges.range(base..end).map(|(&at, _)| at).collect();
+    for at in inside {
+        ranges.remove(&at);
+    }
+}
+
 impl Placeholders {
     /// Whether `[base, base + len)` is known to be exactly one placeholder.
     fn exact(&self, base: usize, len: usize) -> bool {
         self.0.get(&base) == Some(&len)
     }
 
+    /// Whether a placeholder is known to start at `at`.
+    fn starts(&self, at: usize) -> bool {
+        self.0.contains_key(&at)
+    }
+
+    /// Whether a placeholder is known to end at `at`.
+    fn ends(&self, at: usize) -> bool {
+        self.0.range(..at).next_back().is_some_and(|(&start, &len)| start + len == at)
+    }
+
     /// Forgets the placeholders known to meet `[base, base + len)`.
     fn forget(&mut self, base: usize, len: usize) {
-        let end = base + len;
-        if let Some((&at, &size)) = self.0.range(..base).next_back()
-            && at + size > base
-        {
-            self.0.remove(&at);
-        }
-        let inside: Vec<usize> = self.0.range(base..end).map(|(&at, _)| at).collect();
-        for at in inside {
-            self.0.remove(&at);
-        }
+        forget_overlaps(&mut self.0, base, len);
     }
 
     /// `[base, base + len)` is now exactly one placeholder: a view of it
@@ -717,6 +829,19 @@ impl Placeholders {
 }
 
 impl Physical {
+    // The title can release placeholders directly through VirtualFree. A new
+    // reservation is proof that any overlapping predecessor is stale.
+    fn insert_reservation(&mut self, base: usize, size: usize) {
+        forget_overlaps(&mut self.reservations, base, size);
+        self.reservations.insert(base, size);
+    }
+
+    fn release_reservation(&mut self, base: usize, release: impl FnOnce() -> bool) {
+        if release() {
+            self.reservations.remove(&base);
+        }
+    }
+
     /// Where `page` lives. A page gets its place in its section the first
     /// time it is asked for: `wanted` if that place is free, else the
     /// first free one. The title chooses which of an allocation's pages go
@@ -725,23 +850,19 @@ impl Physical {
     /// place taken from the address ([`Physical::wanted`]) the section
     /// follows the addresses, and memory that is consecutive for the
     /// title is consecutive in the section.
-    fn slice(&mut self, page: usize, wanted: Option<usize>) -> Option<Slice> {
-        let p = self.pages.get_mut(&page)?;
-        let index = match p.place {
-            Some(index) => index,
-            None => {
-                let index = p.section.take(wanted);
-                p.place = Some(index);
-                index
-            }
-        };
-        Some(Slice { section: p.section.clone(), index })
+    fn place(&mut self, page: usize, wanted: Option<usize>) {
+        if let Some(p) = self.pages.get_mut(&page)
+            && p.place.is_none()
+        {
+            p.place = Some(p.section.take(wanted));
+        }
     }
 
-    /// Where `page` lives, if it has a place yet.
-    fn placed(&self, page: usize) -> Option<Slice> {
+    /// Borrow while probing. Only a run handed to the mapper needs
+    /// another reference to its section.
+    fn placed(&self, page: usize) -> Option<(&Arc<Section>, usize)> {
         let p = self.pages.get(&page)?;
-        Some(Slice { section: p.section.clone(), index: p.place? })
+        Some((&p.section, p.place?))
     }
 
     /// The place that keeps a page mapped at `address` in the order of
@@ -765,6 +886,59 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn release_temporary_view(
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    unmap: impl FnOnce(MEMORY_MAPPED_VIEW_ADDRESS) -> BOOL,
+    fallback: impl FnOnce(MEMORY_MAPPED_VIEW_ADDRESS) -> BOOL,
+) -> Option<MEMORY_MAPPED_VIEW_ADDRESS> {
+    if unmap(view) != 0 || fallback(view) != 0 {
+        return None;
+    }
+    let error = std::io::Error::last_os_error();
+    tracing::warn!(%error, "physical pages: retrying temporary view cleanup on section release");
+    Some(view)
+}
+
+fn commit_reserved_section(
+    handle: HANDLE,
+    size: usize,
+    pending: &mut Option<MEMORY_MAPPED_VIEW_ADDRESS>,
+) -> std::io::Result<()> {
+    // SAFETY: the new section spans size bytes. Request a separate view
+    // in this process and keep it private until it is unmapped.
+    let process = unsafe { GetCurrentProcess() };
+    let view = unsafe {
+        MapViewOfFile3(
+            handle,
+            process,
+            std::ptr::null(),
+            0,
+            size,
+            0,
+            PAGE_READWRITE,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if view.Value.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the successful mapping covers this entire range.
+    let committed = unsafe { VirtualAlloc(view.Value, size, MEM_COMMIT, PAGE_READWRITE) };
+    let result = if committed.is_null() {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    // SAFETY: both calls use our view and the second only runs if the first failed.
+    *pending = release_temporary_view(
+        view,
+        |at| unsafe { UnmapViewOfFile2(process, at, 0) },
+        |at| unsafe { UnmapViewOfFile(at) },
+    );
+    result
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -779,12 +953,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
+    // On Wine a SEC_COMMIT remap can briefly expose zeroed placeholder
+    // pages. SEC_RESERVE keeps them inaccessible until the view replaces
+    // them, so the gap handler can wait. Commit through a private view.
+    // Windows normally charges the whole section at creation. If the host
+    // cannot commit it all, fall back to committing pages as they are mapped.
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -799,9 +972,25 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    static WINE_RESERVED: LazyLock<bool> = LazyLock::new(|| {
+        rockstche_gpu::runs_under_wine()
+            && rockstche_core::switch::word("ROCKSTCHE_WINE_RESERVED_PAGES", &["0", "1"]) != Some("0")
+    });
+    let reserved = pool || *WINE_RESERVED;
+    let mut handle = make(if reserved { SEC_RESERVE } else { SEC_COMMIT });
+    let mut pending = None;
+    let whole = if pool || handle.is_null() {
+        false
+    } else if reserved {
+        commit_reserved_section(handle, size, &mut pending)
+            .inspect_err(|error| {
+                tracing::warn!(n, %error, "physical pages: committing reserved section on demand");
+            })
+            .is_ok()
+    } else {
+        true
+    };
+    if handle.is_null() && !reserved {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -819,12 +1008,21 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     tracing::debug!(
         n,
+        whole,
+        reserved = reserved || !whole,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages: allocated"
     );
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    let section = Arc::new(Section {
+        handle,
+        committed,
+        size,
+        places: Mutex::default(),
+        pool,
+        pending,
+    });
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -855,6 +1053,24 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     1
 }
 
+// Views do not overlap, so only the last start below the exclusive end
+// can reach into a clear from the left. Keep uncertain ranges on the usual path.
+fn empty_clear(physical: &Physical, base: usize, n: usize) -> bool {
+    if n == 0 {
+        return true;
+    }
+    let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len)) else {
+        return false;
+    };
+    if base == 0 || !base.is_multiple_of(PAGE) {
+        return false;
+    }
+    physical.views.range(..end).next_back().is_none_or(|(&at, &(size, _))| {
+        size != 0 && at.is_multiple_of(PAGE) && size.is_multiple_of(PAGE)
+            && at.checked_add(size).is_some_and(|to| to <= base)
+    })
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -866,6 +1082,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
+    if pages.is_null() && empty_clear(&physical, base, n) {
+        return address;
+    }
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
     // and under Wine each of those holds the lock over the process's memory
@@ -900,7 +1119,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // spans' wait before the table, never the table and then the wait.
     let (from, to) = reach(&physical, base, n * PAGE);
     let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
-    let _changing = rockstche_gpu::title_memory_remapping(from, to - from);
+    let changing = rockstche_gpu::title_memory_remapping(from, to - from);
     unmap(&mut physical, base, n * PAGE);
     if pages.is_null() {
         return address;
@@ -908,14 +1127,14 @@ pub extern "system" fn XMemMapPhysicalPages(
     // SAFETY: the title passes `n` page numbers.
     let pages = unsafe { std::slice::from_raw_parts(pages, n) };
     // Pages mapped for the first time take their places by their
-    // addresses (`Physical::slice`).
+    // addresses (`Physical::place`).
     let wanted = physical.wanted(base);
     for (k, page) in pages.iter().enumerate() {
-        physical.slice(*page, wanted.map(|w| w + k));
+        physical.place(*page, wanted.map(|w| w + k));
     }
     let mut i = 0;
     while i < n {
-        let Some(first) = physical.placed(pages[i]) else {
+        let Some((section, index)) = physical.placed(pages[i]) else {
             tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
             return std::ptr::null_mut();
         };
@@ -924,20 +1143,23 @@ pub extern "system" fn XMemMapPhysicalPages(
             .iter()
             .zip(1..)
             .take_while(|&(page, k)| {
-                physical.placed(*page).is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
-                })
+                physical.placed(*page).is_some_and(|(other, at)| Arc::ptr_eq(other, section) && at == index + k)
             })
             .count();
-        if let Some(next) = pages.get(i + run).and_then(|page| physical.placed(*page)) {
-            let why = if Arc::ptr_eq(&next.section, &first.section) {
+        if let Some((next, _)) = pages.get(i + run).and_then(|page| physical.placed(*page)) {
+            let why = if Arc::ptr_eq(next, section) {
                 rockstche_gpu::ViewShort::Place
             } else {
                 rockstche_gpu::ViewShort::Section
             };
             rockstche_gpu::title_memory_view_short(why, 1);
         }
-        if !map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
+        let first = Slice { section: section.clone(), index };
+        if let Err(error) = map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
+            drop(changing);
+            drop(physical);
+            // SAFETY: report the original mapping failure after all recovery and cleanup.
+            unsafe { SetLastError(error) };
             return std::ptr::null_mut();
         }
         i += run;
@@ -976,7 +1198,7 @@ fn count_change(n: usize, map: bool) {
 /// For the alias pool's layout on the host and its diagnostics line
 /// (`rockstche_gpu::regions::pool_pages`, `log_pool`): each 64 KiB page of `[from, to)` a view shows now, as its address and
 /// the physical page it shows, named by its section and its place there
-/// ([`Physical::slice`]: one place for each page, kept while the page
+/// ([`Physical::place`]: one place for each page, kept while the page
 /// lives). The views are what is mapped, so nothing more is kept for it.
 /// `false`, with nothing listed, while a mapping call holds the table: the
 /// askers hold locks of `rockstche_gpu`'s and do not wait for one (a mapping
@@ -987,6 +1209,13 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return false,
     };
+    collect_mapped_pages(&physical, from, to, out);
+    true
+}
+
+/// Append only page starts inside the requested window. Each view gives
+/// an exact count without reserving space for the holes between views.
+fn collect_mapped_pages(physical: &Physical, from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) {
     let first = physical
         .views
         .range(..=from)
@@ -995,31 +1224,42 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
         .map_or(from, |(&base, _)| base);
     for (&base, (len, slice)) in physical.views.range(first..to) {
         let section = Arc::as_ptr(&slice.section) as usize;
-        let mut at = if base < from { base + (from - base).next_multiple_of(PAGE) } else { base };
-        while at < (base + len).min(to) {
-            out.push((at, [section, slice.index + (at - base) / PAGE]));
-            at += PAGE;
+        if *len == PAGE && base >= from {
+            out.push((base, [section, slice.index]));
+            continue;
         }
+        let start = from.saturating_sub(base).div_ceil(PAGE);
+        let end = (*len).min(to - base).div_ceil(PAGE);
+        // Keep the growth pattern of individual pushes. Starting with an
+        // odd-sized run can otherwise inflate every subsequent doubling.
+        let count = end.saturating_sub(start);
+        if count > out.capacity() - out.len() {
+            out.reserve((out.len() + count).next_power_of_two() - out.len());
+        }
+        out.extend((start..end).map(|i| (base + i * PAGE, [section, slice.index + i])));
     }
-    true
 }
 
 /// Whether every page of `pages` is shown at `base` on, page after page, by
 /// the views mapped now: mapping them there again changes nothing.
 fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
+    let mut view = None;
     pages.iter().enumerate().all(|(k, page)| {
         let at = base + k * PAGE;
-        let Some(want) = physical.placed(*page) else {
+        let Some((section, index)) = physical.placed(*page) else {
             return false;
         };
-        physical
-            .views
-            .range(..=at)
-            .next_back()
-            .filter(|(start, (size, _))| at < *start + size)
-            .is_some_and(|(start, (_, slice))| {
-                Arc::ptr_eq(&slice.section, &want.section) && slice.index + (at - start) / PAGE == want.index
-            })
+        // Addresses increase and views never overlap. Keep the covering
+        // view for the rest of its pages while the table is held.
+        if view.is_none_or(|(end, _, _)| at >= end) {
+            let Some((&start, (size, slice))) = physical.views.range(..=at).next_back() else {
+                return false;
+            };
+            view = Some((start + size, start, slice));
+        }
+        view.is_some_and(|(end, start, slice)| {
+            at < end && Arc::ptr_eq(&slice.section, section) && slice.index + (at - start) / PAGE == index
+        })
     })
 }
 
@@ -1128,7 +1368,12 @@ const VIEW_MOST: usize = 64 * PAGE;
 /// of a process's views: 0.3 to 0.4 ms a call with 50,000 of them,
 /// in two runs). The caller's change of mapping holds the neighbours
 /// too ([`joins`]).
-fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slice: Slice) -> bool {
+fn map_joined(
+    physical: &mut Physical,
+    mut base: usize,
+    mut len: usize,
+    mut slice: Slice,
+) -> Result<(), u32> {
     let fresh = (base, base + len);
     let mut joined = 0;
     if let Some((&at, (size, s))) = physical.views.range(..base).next_back()
@@ -1137,9 +1382,9 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
         && Arc::ptr_eq(&s.section, &slice.section)
         && s.index + size / PAGE == slice.index
     {
-        let (size, s) = (*size, s.clone());
+        // Same section. Keep our reference and move its start back.
+        (base, len, slice.index) = (at, len + size, s.index);
         lift(physical, at);
-        (base, len, slice) = (at, len + size, s);
         joined += 1;
     }
     if let Some((size, s)) = physical.views.get(&(base + len))
@@ -1152,12 +1397,62 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
         len += size;
         joined += 1;
     }
-    if joined > 0 {
-        rockstche_gpu::title_memory_view_short(rockstche_gpu::ViewShort::Joined, joined);
-        // One placeholder under the view to be: `map` then maps at once.
-        join(physical, base, len);
+    if joined == 0 {
+        return map(physical, base, len, slice, fresh);
     }
-    map(physical, base, len, slice, fresh)
+    rockstche_gpu::title_memory_view_short(rockstche_gpu::ViewShort::Joined, joined);
+    // One placeholder under the view to be: `map` then maps at once.
+    join(physical, base, len);
+    map_lifted(physical, base, len, slice, fresh, map)
+}
+
+/// Neighbour recovery adapted from pLexiiCoGrapher's #1393 (50352ad53a6b).
+/// A failed commit can leave the whole joined range empty. Page fallback
+/// can instead leave any prefix mapped, including part of a neighbour.
+/// Restore only holes outside `fresh`, still under the caller's table lock
+/// and expanded remapping guard. Both neighbours were contiguous with
+/// `slice` in the same section, so their offsets follow from the address.
+fn map_lifted(
+    physical: &mut Physical,
+    base: usize,
+    len: usize,
+    slice: Slice,
+    fresh: (usize, usize),
+    mut place: impl FnMut(&mut Physical, usize, usize, Slice, (usize, usize)) -> Result<(), u32>,
+) -> Result<(), u32> {
+    let Err(original) = place(physical, base, len, slice.clone(), fresh) else {
+        return Ok(());
+    };
+    for (mut at, end) in [(base, fresh.0), (fresh.1, base + len)] {
+        while at < end {
+            if let Some((&start, &(size, _))) = physical.views.range(..=at).next_back()
+                && start + size > at
+            {
+                at = start + size;
+                continue;
+            }
+            let next = physical
+                .views
+                .range(at..end)
+                .next()
+                .map_or(end, |(&start, _)| start);
+            let missing = Slice {
+                section: slice.section.clone(),
+                index: slice.index + (at - base) / PAGE,
+            };
+            if let Err(error) = place(physical, at, next - at, missing, (at, at)) {
+                tracing::error!(
+                    address = format_args!("{at:#x}"),
+                    len = next - at,
+                    error,
+                    original,
+                    "physical pages: could not fully restore lifted neighbour"
+                );
+            }
+            at = next;
+        }
+    }
+    Err(original)
 }
 
 /// The bytes a mapping of `[from, to)` changes with the neighbours
@@ -1203,11 +1498,29 @@ fn lift(physical: &mut Physical, at: usize) {
 /// placeholders that hold them, which makes the range's ends placeholder
 /// ends, and those between are joined. Whether it is one now. None of that
 /// asks the server anything under Wine.
+///
+/// An end of the range known to be a placeholder's end already is not split
+/// out first. A view lifted to be joined leaves a placeholder of exactly its
+/// range ([`lift`]), so a page that joins the view before it finds the
+/// range's start known: at one frame reset the title mapped 28,700 pages one
+/// by one, each joining the view before it, and each join split a first page
+/// out that the joining put back. If the join fails without a split the
+/// belief was wrong, and the range is joined with both, as it was before.
 fn join(physical: &mut Physical, base: usize, len: usize) -> bool {
     if physical.placeholders.exact(base, len) {
         return true;
     }
-    for edge in [base, base + len - PAGE] {
+    let known = [physical.placeholders.starts(base), physical.placeholders.ends(base + len)];
+    join_split(physical, base, len, known) || (known != [false; 2] && join_split(physical, base, len, [false; 2]))
+}
+
+/// [`join`] with the range's first and last page split out, but for the
+/// ends `spared` (the start, the end).
+fn join_split(physical: &mut Physical, base: usize, len: usize, spared: [bool; 2]) -> bool {
+    for (edge, spared) in [base, base + len - PAGE].into_iter().zip(spared) {
+        if spared {
+            continue;
+        }
         // SAFETY: splits a placeholder around one page (failing harmlessly
         // when the page is the whole placeholder); acts only on
         // placeholders.
@@ -1239,14 +1552,20 @@ fn join(physical: &mut Physical, base: usize, len: usize) -> bool {
 /// pages a moment ago in a view taken away for this one (what stays of a
 /// view cut, a neighbour joined), and the GPU side is told nothing of it
 /// but the view.
-fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (usize, usize)) -> bool {
+fn map(
+    physical: &mut Physical,
+    base: usize,
+    len: usize,
+    slice: Slice,
+    fresh: (usize, usize),
+) -> Result<(), u32> {
     // SAFETY: maps the section in place of the placeholder that is exactly
     // the range; changes nothing where there is none.
     // (Timed with rockstche_gpu's memory-map calls in diagnostics builds.)
     let replace = || {
         rockstche_gpu::mapping_call(false, || unsafe {
-            MapViewOfFile3(
-                slice.section.0,
+            let view = MapViewOfFile3(
+                slice.section.handle,
                 GetCurrentProcess(),
                 base as *const c_void,
                 (slice.index * PAGE) as u64,
@@ -1255,7 +1574,13 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
                 PAGE_READWRITE,
                 std::ptr::null_mut(),
                 0,
-            )
+            );
+            if view.Value as usize == base {
+                Ok(view)
+            } else {
+                // Capture the host error before diagnostics or recovery calls.
+                Err(GetLastError())
+            }
         })
     };
     // Where the range is known to be exactly one placeholder (a page mapped
@@ -1263,16 +1588,16 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // split would fail and change nothing: the view is mapped without one.
     // If that fails the belief was wrong; it is forgotten and the mapping
     // goes on as it would have: split, map.
-    let mut view = MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() };
+    let mut view = Err(0);
     if physical.placeholders.exact(base, len) {
         rockstche_gpu::mapping_note(4, 1);
         view = replace();
-        if view.Value as usize != base {
+        if view.is_err() {
             rockstche_gpu::mapping_note(5, 1);
             physical.placeholders.forget(base, len);
         }
     }
-    if view.Value as usize != base {
+    if view.is_err() {
         // SAFETY: splits the placeholder around the range (failing
         // harmlessly when the range is the whole placeholder or lies over
         // several); acts only on placeholders.
@@ -1289,70 +1614,81 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // A range of several pages may lie over several placeholders (pages
     // taken away one by one leave one each, and the split above only works
     // inside one): they are joined into one, which the view replaces.
-    if view.Value as usize != base && len > PAGE && join(physical, base, len) {
+    if view.is_err() && len > PAGE && join(physical, base, len) {
         view = replace();
     }
     // Still not: page by page, each inside the placeholder that holds it.
-    if view.Value as usize != base && len > PAGE {
+    if view.is_err() && len > PAGE {
         rockstche_gpu::title_memory_view_short(rockstche_gpu::ViewShort::Placeholders, len / PAGE);
-        return (0..len / PAGE).all(|k| {
+        let mut first_error = None;
+        for k in 0..len / PAGE {
             let slice = Slice { index: slice.index + k, section: slice.section.clone() };
-            map(physical, base + k * PAGE, PAGE, slice, fresh)
-        });
+            if let Err(error) = map(physical, base + k * PAGE, PAGE, slice, fresh) {
+                // Stop the request at its first failure. When putting old pages
+                // back, give every remaining page a chance even if one fails.
+                if fresh.0 < fresh.1 {
+                    return Err(error);
+                }
+                first_error.get_or_insert(error);
+            }
+        }
+        return first_error.map_or(Ok(()), Err);
     }
-    if view.Value as usize != base {
+    let view = view.inspect_err(|&error| {
         tracing::warn!(
             address = format_args!("{base:#x}"),
             len,
-            error = %std::io::Error::last_os_error(),
+            error = %std::io::Error::from_raw_os_error(error as i32),
             "physical pages: mapping failed"
         );
-        return false;
-    }
+    })?;
     // A view now: no placeholder there.
     physical.placeholders.forget(base, len);
-    if !commit(base, len, &slice) {
-        // SAFETY: the view just mapped, back to a placeholder.
-        if unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) } != 0 {
-            physical.placeholders.one(base, len);
-        }
-        return false;
-    }
-    // New contents, read-write: the GPU side's copies no longer guard it.
+    // Old pages keep their section commitment (or the pool's lazy policy).
     let (from, to) = (fresh.0.clamp(base, base + len), fresh.1.clamp(base, base + len));
     if from < to {
+        if let Err(error) = commit(base, len, &slice) {
+            // SAFETY: the view just mapped, back to a placeholder.
+            if unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) } != 0 {
+                physical.placeholders.one(base, len);
+            }
+            return Err(error);
+        }
+        // New contents, read-write: the GPU side's copies no longer guard it.
         rockstche_gpu::title_memory_remapped(from, to - from);
     }
     // What the range shows now: what the GPU side reads in place, and the
     // addresses that show the same bytes (`rockstche_gpu` `titleviews`).
-    rockstche_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
+    rockstche_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
     physical.views.insert(base, (len, slice));
     rockstche_gpu::title_memory_view_call(true, len / PAGE, physical.views.len());
-    true
+    Ok(())
 }
 
 /// Commits the section pages a view shows, `slice` and those after it (once
 /// per page, whichever view: a page committed through one view is committed
 /// in the section, for all).
-fn commit(base: usize, len: usize, slice: &Slice) -> bool {
+fn commit(base: usize, len: usize, slice: &Slice) -> Result<(), u32> {
     use std::sync::atomic::Ordering::{Acquire, Release};
     let pages = slice.index..slice.index + len.div_ceil(PAGE);
-    if slice.section.4 {
-        return true;
+    if slice.section.pool {
+        return Ok(());
     }
-    let committed = &slice.section.1;
+    let committed = &slice.section.committed;
     if pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
-        return true;
+        return Ok(());
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         for i in pages {
             committed[i / 64].fetch_or(1 << (i % 64), Release);
         }
-        return true;
+        return Ok(());
     }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
+    // SAFETY: VirtualAlloc just failed on this thread.
+    let code = unsafe { GetLastError() };
+    let error = std::io::Error::from_raw_os_error(code as i32);
+    if code == ERROR_COMMITMENT_LIMIT {
         let mut info = PERFORMANCE_INFORMATION {
             cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
             ..Default::default()
@@ -1363,7 +1699,7 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     } else {
         tracing::warn!(len, %error, "physical pages: committing failed");
     }
-    false
+    Err(code)
 }
 
 fn commit_limit_message(
@@ -1473,11 +1809,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             rockstche_gpu::title_memory_view_cut(again / PAGE);
         }
         if at < base {
-            map(physical, at, base - at, slice.clone(), (at, at));
+            let _ = map(physical, at, base - at, slice.clone(), (at, at));
         }
         if at + size > end {
             let index = slice.index + (end - at) / PAGE;
-            map(physical, end, at + size - end, Slice { index, ..slice }, (end, end));
+            let _ = map(physical, end, at + size - end, Slice { index, ..slice }, (end, end));
         }
     }
 }
@@ -1588,5 +1924,792 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+#[cfg(test)]
+mod low4g_tests {
+    use super::*;
+    use std::ptr::null_mut;
+
+    const LOW: u64 = GRAPHICS | ADDRESS_32BIT;
+
+    // One private 64 KiB reservation per test. Never touch the process-wide
+    // slot or fill the address space to force a failure.
+    fn reserve() -> *mut c_void {
+        let at = host_alloc(null_mut(), PAGE, MEM_RESERVE, PAGE_NOACCESS, LOW, 0).unwrap();
+        assert!((at as usize) + PAGE <= 1 << 32);
+        at
+    }
+
+    #[test]
+    fn a_failed_low_request_releases_once_and_retries_as_a_placeholder() {
+        let held = Mutex::new(Some(reserve() as usize));
+        let mut calls = 0;
+        let placed = allocate_with_cushion(&held, null_mut(), LOW, || {
+            calls += 1;
+            if calls == 1 {
+                return Err(ERROR_NOT_ENOUGH_MEMORY);
+            }
+            host_alloc(
+                null_mut(),
+                PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                LOW,
+                0,
+            )
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert!(held.lock().unwrap().is_none());
+        assert!((placed as usize) + PAGE <= 1 << 32);
+        // SAFETY: release the test's new placeholder at its original base.
+        assert_ne!(unsafe { VirtualFree(placed, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn fixed_high_successful_and_unrelated_failures_keep_the_reservation() {
+        let at = reserve();
+        let held = Mutex::new(Some(at as usize));
+        for (base, flags, answer) in [
+            (at, LOW, Err(ERROR_NOT_ENOUGH_MEMORY)),
+            (null_mut(), GRAPHICS, Err(ERROR_NOT_ENOUGH_MEMORY)),
+            (null_mut(), LOW, Err(ERROR_COMMITMENT_LIMIT)),
+            (null_mut(), LOW, Ok(at)),
+        ] {
+            let mut calls = 0;
+            let result = allocate_with_cushion(&held, base, flags, || {
+                calls += 1;
+                answer
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(result, answer);
+            assert_eq!(*held.lock().unwrap(), Some(at as usize));
+        }
+        // SAFETY: all four cases left our reservation intact.
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn retry_failure_surfaces_the_last_error_and_cannot_retry_again() {
+        let held = Mutex::new(Some(reserve() as usize));
+        let mut errors = [ERROR_OUTOFMEMORY, ERROR_COMMITMENT_LIMIT, ERROR_OUTOFMEMORY].into_iter();
+        for expected in [ERROR_COMMITMENT_LIMIT, ERROR_OUTOFMEMORY] {
+            let result =
+                allocate_with_cushion(&held, null_mut(), LOW, || Err(errors.next().unwrap()));
+            assert_eq!(result, Err(expected));
+            assert!(held.lock().unwrap().is_none());
+        }
+        assert_eq!(errors.next(), None);
+    }
+
+    #[test]
+    fn the_cushion_takes_the_biggest_that_fits_and_only_once() {
+        for (room, expected) in [(4096, 512), (512, 512), (511, 384), (383, 256), (255, 192), (192, 192)] {
+            let slot = Mutex::new(None);
+            let mut asked = Vec::new();
+            let mut allocate = |mb: usize| {
+                asked.push(mb);
+                if mb <= room { Ok((mb * MIB) as *mut c_void) } else { Err(ERROR_NOT_ENOUGH_MEMORY) }
+            };
+            assert!(matches!(reserve_cushion(&slot, &mut allocate), Cushion::Reserved(mb) if mb == expected));
+            assert_eq!(*slot.lock().unwrap(), Some(expected * MIB));
+            // The second try leaves the first one's alone.
+            let first = asked.len();
+            let mut allocate = |mb: usize| {
+                asked.push(mb);
+                Err(ERROR_NOT_ENOUGH_MEMORY)
+            };
+            assert!(matches!(reserve_cushion(&slot, &mut allocate), Cushion::Held));
+            assert_eq!(asked.len(), first);
+        }
+        // Less than the title's heap needs is not worth holding.
+        let slot = Mutex::new(None);
+        let full = reserve_cushion(&slot, |mb| if mb < 192 { Ok(null_mut()) } else { Err(ERROR_NOT_ENOUGH_MEMORY) });
+        assert!(matches!(full, Cushion::Failed(_)));
+        assert!(slot.lock().unwrap().is_none());
+        // A failed first try leaves the second one free to succeed.
+        assert!(matches!(reserve_cushion(&slot, |mb| Ok((mb * MIB) as *mut c_void)), Cushion::Reserved(512)));
+    }
+
+    /// Reserves everything below 4 GiB but for one gap of at most `leave` MiB.
+    fn fill(leave: usize) {
+        let gap = (leave > 0).then(|| host_alloc(null_mut(), leave * MIB, MEM_RESERVE, PAGE_NOACCESS, LOW, 0).unwrap());
+        let mut size = 1 << 30;
+        while size >= PAGE {
+            if host_alloc(null_mut(), size, MEM_RESERVE, PAGE_NOACCESS, LOW, 0).is_err() {
+                size /= 2;
+            }
+        }
+        if let Some(gap) = gap {
+            // SAFETY: releases the reservation made above.
+            assert_ne!(unsafe { VirtualFree(gap, 0, MEM_RELEASE) }, 0);
+        }
+    }
+
+    /// The title's own request, with the biggest alignment it can ask for.
+    fn title_heap() -> *mut c_void {
+        XMemVirtualAlloc(null_mut(), TITLE_LOW_HEAP, MEM_RESERVE | PAGES_2M, LOW, PAGE_READWRITE)
+    }
+
+    /// Runs only as a process of its own ([`in_a_process_of_its_own`]).
+    #[test]
+    fn low4g_child() {
+        match std::env::var("ROCKSTCHE_TEST_LOW4G").as_deref() {
+            Ok("early") => {
+                let first = reserve_low4g_cushion();
+                assert!(matches!(first.0, Cushion::Reserved(_)));
+                // Mods, images and drivers take all the rest.
+                fill(0);
+                assert!(matches!(reserve_low4g_cushion().0, Cushion::Held));
+                let heap = title_heap() as usize;
+                assert!(heap != 0 && heap % (2 * MIB) == 0 && heap + TITLE_LOW_HEAP <= 1 << 32);
+            }
+            Ok("smallest") => {
+                fill(192);
+                assert!(matches!(reserve_low4g_cushion().0, Cushion::Reserved(192)));
+                let heap = title_heap() as usize;
+                assert!(heap != 0 && heap % (2 * MIB) == 0 && heap + TITLE_LOW_HEAP <= 1 << 32);
+            }
+            Ok("late") => {
+                fill(150);
+                let Cushion::Failed(map) = reserve_low4g_cushion().0 else { panic!("there was room") };
+                let lines = map.lines();
+                assert!(lines[0].contains("biggest free gap 150.0 MB"), "{lines:?}");
+                assert!(lines[1].contains("Bottom-up ASLR "), "{lines:?}");
+                assert!(lines[2].contains(" MB private at 0x"), "{lines:?}");
+                assert!(title_heap().is_null());
+                // SAFETY: plain query; the title sees the reason, not the report's.
+                assert_eq!(unsafe { GetLastError() }, ERROR_NOT_ENOUGH_MEMORY);
+                println!("{}", lines.join("\n"));
+            }
+            _ => return,
+        }
+        println!("low4g child done");
+    }
+
+    #[test]
+    fn in_a_process_of_its_own() {
+        for case in ["early", "smallest", "late"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "modules::xmem::low4g_tests::low4g_child", "--nocapture"])
+                .env("ROCKSTCHE_TEST_LOW4G", case)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            let errors = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && text.contains("low4g child done"), "{case}: {text}{errors}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod joined_mapping_tests {
+    use super::*;
+
+    // Only section identity is used. The static retains the inert handle
+    // for the process lifetime, so even Drop makes no host calls.
+    static SECTION: LazyLock<Arc<Section>> = LazyLock::new(|| {
+        Arc::new(Section {
+            handle: std::ptr::null_mut(),
+            committed: Box::default(),
+            size: 32 * PAGE,
+            places: Mutex::default(),
+            pool: false,
+            pending: None,
+        })
+    });
+
+    #[test]
+    fn probing_pages_borrows_the_section_and_checks_each_place() {
+        let mut table = Physical::default();
+        for (page, place) in [(1, Some(6)), (2, Some(7)), (3, None)] {
+            table.pages.insert(page, Page { section: SECTION.clone(), place });
+        }
+        table.views.insert(PAGE, (2 * PAGE, Slice { section: SECTION.clone(), index: 6 }));
+        table.place(1, Some(9));
+        let (section, index) = table.placed(1).unwrap();
+        assert!(std::ptr::eq(section, &table.pages[&1].section));
+        assert_eq!(index, 6);
+        assert!(shown_already(&table, PAGE, &[1, 2]));
+        table.views.insert(PAGE, (PAGE, Slice { section: SECTION.clone(), index: 6 }));
+        assert!(!shown_already(&table, PAGE, &[1, 2]));
+        table.views.insert(2 * PAGE, (PAGE, Slice { section: SECTION.clone(), index: 7 }));
+        assert!(shown_already(&table, PAGE, &[1, 2]));
+        for other in [1, 3, 4] {
+            assert!(!shown_already(&table, PAGE, &[1, other]));
+        }
+    }
+
+    #[test]
+    fn empty_clears_exclude_adjacent_views_but_never_skip_an_intersection() {
+        let mut table = Physical::default();
+        let slice = || Slice { section: SECTION.clone(), index: 0 };
+        table.views.insert(3 * PAGE, (3 * PAGE, slice()));
+        table.views.insert(9 * PAGE, (PAGE, slice()));
+        for base in 1..=12 {
+            for count in 0..=10 {
+                let overlaps = (base..base + count).any(|p| (3..6).contains(&p) || p == 9);
+                assert_eq!(empty_clear(&table, base * PAGE, count), !overlaps, "{base} {count}");
+            }
+        }
+        assert!(empty_clear(&table, usize::MAX, 0));
+        assert!(!empty_clear(&table, PAGE, usize::MAX / PAGE + 1));
+        let last = usize::MAX - (PAGE - 1);
+        assert!(!empty_clear(&table, last, 1));
+        assert!(!empty_clear(&table, PAGE + 1, 1));
+        assert!(!empty_clear(&table, 0, 1));
+        for size in [0, PAGE - 1, last] {
+            table.views.insert(12 * PAGE, (size, slice()));
+            assert!(!empty_clear(&table, 14 * PAGE, 1));
+        }
+    }
+
+    #[test]
+    fn pool_page_runs_keep_the_push_capacity_for_repeated_views() {
+        let mut table = Physical::default();
+        let mut expected = Vec::new();
+        for i in 0..32 {
+            let base = (i * 25 + 1) * PAGE;
+            table.views.insert(base, (24 * PAGE, Slice { section: SECTION.clone(), index: 0 }));
+            for j in 0..24 {
+                expected.push((base + j * PAGE, [Arc::as_ptr(&SECTION) as usize, j]));
+            }
+        }
+        let mut pages = Vec::new();
+        collect_mapped_pages(&table, 0, 801 * PAGE, &mut pages);
+        assert_eq!(pages, expected);
+        assert!(pages.capacity() <= expected.capacity());
+    }
+
+    #[test]
+    fn pool_page_runs_clip_to_page_starts_and_append_across_holes() {
+        let mut table = Physical::default();
+        let section = Arc::as_ptr(&SECTION) as usize;
+        table.views.insert(PAGE, (5 * PAGE, Slice { section: SECTION.clone(), index: 12 }));
+        table.views.insert(9 * PAGE, (PAGE, Slice { section: SECTION.clone(), index: 1 }));
+        let mut out = vec![(0, [0, 0])];
+        collect_mapped_pages(&table, PAGE + 1, 4 * PAGE, &mut out);
+        collect_mapped_pages(&table, 4 * PAGE + 1, 5 * PAGE, &mut out);
+        collect_mapped_pages(&table, 5 * PAGE, 9 * PAGE + 1, &mut out);
+        assert_eq!(out, [
+            (0, [0, 0]),
+            (2 * PAGE, [section, 13]),
+            (3 * PAGE, [section, 14]),
+            (5 * PAGE, [section, 16]),
+            (9 * PAGE, [section, 1]),
+        ]);
+    }
+
+    #[test]
+    fn repeated_empty_clears_and_scattered_zero_pages_succeed() {
+        let at = |page: usize| (page * PAGE) as *mut c_void;
+        let addresses = [at(12), at(13), at(8), at(12), at(9)];
+        let zeros = [0usize; 5];
+        for pages in [std::ptr::null(), zeros.as_ptr()] {
+            assert_eq!(XMemMapPhysicalPages(at(12), 0, std::ptr::null()), at(12));
+            assert_eq!(XMemMapPhysicalPages(at(12), 2, std::ptr::null()), at(12));
+            assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), addresses.len(), pages), 1);
+        }
+    }
+
+    // Three old pages, two requested pages and three old pages. Simulate
+    // the views left by the first attempt, then record each repair in pages.
+    fn simulate(
+        original: Result<(), u32>,
+        existing: &[(usize, usize)],
+        fail_restore: Option<usize>,
+    ) -> Vec<(usize, usize)> {
+        const BASE: usize = 11 * PAGE;
+        const INDEX: usize = 17;
+        let fresh = (BASE + 3 * PAGE, BASE + 5 * PAGE);
+        let mut physical = Physical::default();
+        let mut attempts = Vec::new();
+        let mut first = true;
+        let result = map_lifted(
+            &mut physical,
+            BASE,
+            8 * PAGE,
+            Slice { section: Arc::clone(&SECTION), index: INDEX },
+            fresh,
+            |physical, at, len, slice, new| {
+                let page = (at - BASE) / PAGE;
+                assert!(Arc::ptr_eq(&slice.section, &SECTION));
+                assert_eq!(slice.index, INDEX + page);
+                if first {
+                    first = false;
+                    assert_eq!((at, len, new), (BASE, 8 * PAGE, fresh));
+                    for &(start, size) in existing {
+                        let shown = Slice { section: Arc::clone(&SECTION), index: INDEX + start };
+                        physical.views.insert(BASE + start * PAGE, (size * PAGE, shown));
+                    }
+                    return original;
+                }
+                assert_eq!(new, (at, at), "recovery must never request fresh contents");
+                assert!(len > 0 && len.is_multiple_of(PAGE));
+                assert!(at + len <= fresh.0 || at >= fresh.1);
+                assert!(physical.views.iter().all(|(&start, &(size, _))| {
+                    start + size <= at || start >= at + len
+                }));
+                attempts.push((page, len / PAGE));
+                if fail_restore == Some(page) {
+                    return Err(ERROR_OUTOFMEMORY);
+                }
+                physical.views.insert(at, (len, slice));
+                Ok(())
+            },
+        );
+        assert!(!first);
+        assert_eq!(result, original);
+        for &(start, size) in existing {
+            let (len, shown) = &physical.views[&(BASE + start * PAGE)];
+            assert_eq!((*len, shown.index), (size * PAGE, INDEX + start));
+        }
+        attempts
+    }
+
+    #[test]
+    fn middle_failure_after_left_fallback_restores_right() {
+        let left = [(0, 1), (1, 1), (2, 1)];
+        assert_eq!(simulate(Err(ERROR_NOT_ENOUGH_MEMORY), &left, None), [(5, 3)]);
+        let partial_request = [(0, 3), (3, 1)];
+        assert_eq!(
+            simulate(Err(ERROR_NOT_ENOUGH_MEMORY), &partial_request, None),
+            [(5, 3)]
+        );
+    }
+
+    #[test]
+    fn partial_neighbours_resume_at_the_missing_section_offset() {
+        let failed = Err(ERROR_NOT_ENOUGH_MEMORY);
+        assert_eq!(simulate(failed, &[(0, 1)], None), [(1, 2), (5, 3)]);
+        // A later failure leaves the requested pages mapped too.
+        assert_eq!(simulate(failed, &[(0, 3), (3, 2), (5, 1)], None), [(6, 2)]);
+    }
+
+    #[test]
+    fn recovery_preserves_views_inside_and_across_the_edges_of_a_gap() {
+        let existing = [(1, 1), (3, 3), (7, 1)];
+        assert_eq!(
+            simulate(Err(ERROR_NOT_ENOUGH_MEMORY), &existing, None),
+            [(0, 1), (2, 1), (6, 1)]
+        );
+    }
+
+    #[test]
+    fn failed_commit_restores_both_neighbours_and_leaves_the_request_empty() {
+        assert_eq!(simulate(Err(ERROR_COMMITMENT_LIMIT), &[], None), [(0, 3), (5, 3)]);
+    }
+
+    #[test]
+    fn a_failed_repair_keeps_the_original_error_and_still_attempts_the_other_side() {
+        assert_eq!(simulate(Err(ERROR_COMMITMENT_LIMIT), &[], Some(0)), [(0, 3), (5, 3)]);
+    }
+
+    #[test]
+    fn successful_join_needs_no_repair() {
+        assert!(simulate(Ok(()), &[(0, 8)], None).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod placeholder_tests {
+    use super::*;
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    mod wine_sentinel;
+
+    #[test]
+    fn temporary_view_retries_only_after_failed_unmaps() {
+        let mut byte = 0u8;
+        let view = MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: std::ptr::from_mut(&mut byte).cast(),
+        };
+        let pending = release_temporary_view(view, |_| 1, |_| panic!("already released"));
+        assert!(pending.is_none());
+        for released in [true, false] {
+            let mut tried = false;
+            let pending = release_temporary_view(
+                view,
+                |at| {
+                    assert_eq!(at.Value, view.Value);
+                    0
+                },
+                |at| {
+                    tried = true;
+                    assert_eq!(at.Value, view.Value);
+                    BOOL::from(released)
+                },
+            );
+            assert!(tried);
+            assert_eq!(
+                pending.map(|at| at.Value),
+                (!released).then_some(view.Value)
+            );
+        }
+    }
+
+    #[test]
+    fn reused_reservation_prunes_both_edges_and_preserves_neighbors() {
+        let mut phys = Physical::default();
+        for (base, pages) in [(1, 1), (2, 3), (5, 1), (6, 3), (9, 1)] {
+            phys.insert_reservation(base * PAGE, pages * PAGE);
+        }
+        phys.insert_reservation(3 * PAGE, 5 * PAGE);
+        assert_eq!(phys.reservations.len(), 3);
+        assert_eq!(phys.wanted(PAGE), Some(0));
+        assert_eq!(phys.wanted(2 * PAGE), None);
+        assert_eq!(phys.wanted(7 * PAGE), Some(4));
+        assert_eq!(phys.wanted(8 * PAGE), None);
+        assert_eq!(phys.wanted(9 * PAGE), Some(0));
+        phys.insert_reservation(3 * PAGE, PAGE);
+        assert_eq!(phys.wanted(4 * PAGE), None);
+    }
+
+    #[test]
+    fn only_successful_release_removes_the_exact_reservation() {
+        let mut phys = Physical::default();
+        phys.insert_reservation(PAGE, 2 * PAGE);
+        phys.insert_reservation(3 * PAGE, PAGE);
+        phys.release_reservation(PAGE, || false);
+        assert_eq!(phys.wanted(2 * PAGE), Some(1));
+        phys.release_reservation(PAGE, || true);
+        assert_eq!(phys.wanted(PAGE), None);
+        assert_eq!(phys.wanted(3 * PAGE), Some(0));
+        phys.insert_reservation(PAGE, PAGE);
+        assert_eq!(phys.wanted(PAGE), Some(0));
+        assert_eq!(phys.wanted(2 * PAGE), None);
+    }
+
+    /// A reservation of `PAGES` placeholder pages cut at `cuts` (pages from
+    /// its start), with the placeholders `known` (start and length in
+    /// pages) believed, and a view mapped in place of the placeholder that
+    /// starts at page `view`: its base and the beliefs.
+    fn placeholders_cut(cuts: &[usize], known: &[(usize, usize)], view: Option<usize>) -> (usize, Physical) {
+        // SAFETY: reserves a placeholder of our own.
+        let base = unsafe {
+            VirtualAlloc2(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                PAGES * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        let mut from = 0;
+        for &cut in cuts {
+            // SAFETY: splits `[from, cut)` out of the placeholder that is the reservation's rest.
+            let split = unsafe {
+                VirtualFree((base + from * PAGE) as *mut c_void, (cut - from) * PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+            };
+            assert_ne!(split, 0);
+            if view == Some(from) {
+                let len = (cut - from) * PAGE;
+                // SAFETY: a section of our own, mapped in place of the
+                // placeholder just split out; the view keeps the section.
+                let mapped = unsafe {
+                    let section =
+                        CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_RESERVE, 0, len as u32, std::ptr::null());
+                    assert!(!section.is_null());
+                    let mapped = MapViewOfFile3(
+                        section,
+                        GetCurrentProcess(),
+                        (base + from * PAGE) as *const c_void,
+                        0,
+                        len,
+                        MEM_REPLACE_PLACEHOLDER,
+                        PAGE_READWRITE,
+                        std::ptr::null_mut(),
+                        0,
+                    );
+                    CloseHandle(section);
+                    mapped
+                };
+                assert_eq!(mapped.Value as usize, base + from * PAGE);
+            }
+            from = cut;
+        }
+        let mut physical = Physical::default();
+        for &(at, len) in known {
+            physical.placeholders.0.insert(base + at * PAGE, len * PAGE);
+        }
+        (base, physical)
+    }
+    const PAGES: usize = 16;
+
+    /// The placeholders (and a view in place of one) the system has over the
+    /// reservation at `base` (start and length in pages), which are then
+    /// released.
+    fn placeholders_there(base: usize) -> Vec<(usize, usize)> {
+        let (mut there, mut at) = (Vec::new(), base);
+        while at < base + PAGES * PAGE {
+            // SAFETY: a plain query of our own reservation.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let got = unsafe { VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            assert_ne!(got, 0);
+            assert_eq!(info.AllocationBase as usize, at, "a placeholder starts where the one before ends");
+            there.push(((at - base) / PAGE, info.RegionSize / PAGE));
+            // SAFETY: releases a placeholder of our own, or takes our view away.
+            let released = unsafe {
+                if info.Type == windows_sys::Win32::System::Memory::MEM_MAPPED {
+                    UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, 0)
+                } else {
+                    VirtualFree(at as *mut c_void, 0, MEM_RELEASE)
+                }
+            };
+            assert_ne!(released, 0);
+            at += info.RegionSize;
+        }
+        there
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_join_restores_only_missing_neighbour_pages() {
+        use std::sync::atomic::AtomicU64;
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+
+        fn section(pages: usize) -> Arc<Section> {
+            let size = pages * PAGE;
+            // SAFETY: unnamed pagefile section, owned and closed by Section.
+            let handle = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE | SEC_COMMIT,
+                    0,
+                    size as u32,
+                    std::ptr::null(),
+                )
+            };
+            assert!(!handle.is_null());
+            let committed = Box::new([AtomicU64::new(u64::MAX)]);
+            Arc::new(Section {
+                handle,
+                committed,
+                size,
+                places: Mutex::default(),
+                pool: false,
+                pending: None,
+            })
+        }
+
+        struct Reservation(usize);
+        impl Drop for Reservation {
+            fn drop(&mut self) {
+                // Forget all views before another test can reuse any address,
+                // even on assertion failure. Release actual views and holes.
+                rockstche_gpu::title_memory_view_again(self.0, PAGES * PAGE);
+                let _ = placeholders_there(self.0);
+            }
+        }
+
+        // Two old pages, two requested pages, three old pages. A separate
+        // view blocks the first request page so fallback maps the left
+        // neighbour page by page and stops before reaching the right one.
+        let (base, mut physical) = placeholders_cut(&[2, 3, 4, 7], &[], None);
+        let _changing = rockstche_gpu::title_memory_remapping(base, PAGES * PAGE);
+        let _reservation = Reservation(base);
+        let old = section(10);
+        let blocker = section(1);
+        let at = |page: usize| base + page * PAGE;
+        let original = |page: usize| Slice { section: old.clone(), index: 3 + page };
+        for (start, end, slice) in [
+            (0, 2, original(0)),
+            (2, 3, Slice { section: blocker.clone(), index: 0 }),
+            (4, 7, original(4)),
+        ] {
+            map(&mut physical, at(start), at(end) - at(start), slice, (at(start), at(end))).unwrap();
+            for page in start..end {
+                // SAFETY: our newly mapped, committed, writable section.
+                unsafe { (at(page) as *mut u8).write(0xa0 + page as u8) };
+            }
+        }
+
+        assert_eq!(physical.views[&base].0, 2 * PAGE);
+        assert_eq!(physical.views[&at(4)].0, 3 * PAGE);
+        assert!(map_joined(&mut physical, at(2), 2 * PAGE, original(2)).is_err());
+        assert_eq!(physical.views[&base].0, PAGE, "fallback split the original left view");
+        for page in 0..7 {
+            let address = at(page);
+            let view = physical
+                .views
+                .range(..=address)
+                .next_back()
+                .filter(|(start, (len, _))| **start + len > address);
+            let mut byte = 0u8;
+            // SAFETY: Windows checks the source even if recovery left a hole.
+            let read = unsafe {
+                ReadProcessMemory(
+                    GetCurrentProcess(),
+                    address as *const _,
+                    (&raw mut byte).cast(),
+                    1,
+                    std::ptr::null_mut(),
+                )
+            };
+            if page == 3 {
+                assert!(view.is_none());
+                assert_eq!(read, 0, "the remaining requested page must stay empty");
+                continue;
+            }
+            let (&start, (_, shown)) = view.unwrap();
+            let (section, index) = if page == 2 { (&blocker, 0) } else { (&old, 3 + page) };
+            assert!(Arc::ptr_eq(&shown.section, section));
+            assert_eq!(shown.index + (address - start) / PAGE, index);
+            assert_ne!(read, 0, "page {page} is missing");
+            assert_eq!(byte, 0xa0 + page as u8, "page {page} changed");
+        }
+    }
+
+    /// `join` leaves what it left when it split both ends out every time
+    /// (`join_split` with nothing spared, which is the body it had): the same
+    /// answer, the same placeholders in the system and the same beliefs,
+    /// whether the ends are known, unknown or wrongly believed, and where
+    /// the range cannot be joined (it lies over a mapped view).
+    #[test]
+    fn a_join_that_spares_known_ends_leaves_what_both_splits_left() {
+        type Case = (&'static str, &'static [usize], &'static [(usize, usize)], (usize, usize), Option<usize>);
+        let cases: [Case; 10] = [
+            ("a page joins the view lifted before it", &[2, 6], &[(2, 4)], (2, 5), None),
+            ("a page joins the view lifted after it", &[7, 11], &[(7, 4)], (6, 5), None),
+            ("a page between two views lifted", &[2, 6, 7, 10], &[(2, 4), (7, 3)], (2, 8), None),
+            ("nothing known", &[], &[], (3, 5), None),
+            ("pages taken away one by one", &[4, 5, 6, 7, 8], &[(4, 1), (5, 1), (6, 1), (7, 1)], (4, 4), None),
+            ("a start wrongly believed", &[], &[(3, 2)], (3, 5), None),
+            ("an end wrongly believed", &[2], &[(2, 6)], (2, 5), None),
+            ("both ends wrongly believed", &[], &[(3, 2), (6, 2)], (3, 5), None),
+            ("a view after the view lifted", &[2, 6, 8], &[(2, 4)], (2, 5), Some(6)),
+            ("a view in a range with nothing known", &[4, 6], &[], (3, 5), Some(4)),
+        ];
+        for (what, cuts, known, (at, len), view) in cases {
+            let after = |spare: bool| {
+                let (base, mut physical) = placeholders_cut(cuts, known, view);
+                let joined = if spare {
+                    join(&mut physical, base + at * PAGE, len * PAGE)
+                } else {
+                    join_split(&mut physical, base + at * PAGE, len * PAGE, [false; 2])
+                };
+                let believed: Vec<(usize, usize)> =
+                    physical.placeholders.0.iter().map(|(&start, &len)| ((start - base) / PAGE, len / PAGE)).collect();
+                (joined, placeholders_there(base), believed)
+            };
+            let (spared, both) = (after(true), after(false));
+            assert_eq!(spared, both, "{what}");
+            assert_eq!(spared.0, view.is_none(), "{what}");
+            // Joined: one placeholder of exactly the range, and known to be.
+            assert_eq!(spared.1.contains(&(at, len)), spared.0, "{what}: the system's, {:?}", spared.1);
+            assert_eq!(spared.2.contains(&(at, len)), spared.0, "{what}: believed, {:?}", spared.2);
+        }
+    }
+
+    /// What `Placeholders::starts` and `ends` say of the placeholders known.
+    #[test]
+    fn placeholders_known_to_start_and_end() {
+        let mut known = Placeholders::default();
+        known.one(4 * PAGE, 2 * PAGE);
+        assert!(known.starts(4 * PAGE) && known.ends(6 * PAGE));
+        assert!(!known.starts(5 * PAGE) && !known.starts(6 * PAGE));
+        assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
+        known.one(6 * PAGE, PAGE);
+        assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+}
+
+#[cfg(test)]
+mod default_allocator_tests {
+    use super::*;
+
+    // After a free the heap may immediately reuse that address in another test.
+    static ALLOC_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_free_that_names_no_live_block_frees_nothing() {
+        let _guard = ALLOC_TEST.lock().unwrap();
+        let block = XMemAllocDefault(1000, 0);
+        assert!(!block.is_null());
+        assert!(registry_for(block as usize).lock().unwrap().contains_key(&(block as usize)));
+        // Interior and foreign pointers free nothing and keep the live entry.
+        XMemFreeDefault((block as *const u8).wrapping_add(8) as *mut _, 0);
+        XMemFreeDefault(0x1_0000usize as *mut _, 0);
+        assert!(registry_for(block as usize).lock().unwrap().contains_key(&(block as usize)));
+        // The real free removes it; a second free is a no-op.
+        XMemFreeDefault(block, 0);
+        assert!(!registry_for(block as usize).lock().unwrap().contains_key(&(block as usize)));
+        XMemFreeDefault(block, 0);
+    }
+
+    #[test]
+    fn a_forged_header_does_not_change_the_free() {
+        let _guard = ALLOC_TEST.lock().unwrap();
+        let block = XMemAllocDefault(1000, 0);
+        assert!(!block.is_null());
+        // SAFETY: this test owns the block and its two-word prefix.
+        unsafe {
+            (block as *mut u8)
+                .sub(HEADER)
+                .cast::<[usize; 2]>()
+                .write([2048, 32]);
+        }
+        XMemFreeDefault(block, 0);
+        assert!(!registry_for(block as usize).lock().unwrap().contains_key(&(block as usize)));
+    }
+
+    #[test]
+    fn registry_shards_mix_aligned_addresses_and_support_cross_thread_frees() {
+        let _guard = ALLOC_TEST.lock().unwrap();
+        for (i, shard) in REGISTRY.iter().enumerate() {
+            assert!(std::ptr::eq(registry_for(i << 6), &**shard));
+            assert!(std::ptr::eq(registry_for(i << 14), &**shard));
+        }
+        // Keep the blocks live until all producers finish, then free each
+        // group on a different thread. No address can be reused during checks.
+        let groups = std::thread::scope(|scope| {
+            let workers = [(); 4].map(|_| {
+                scope.spawn(|| {
+                    let mut group = Vec::new();
+                    for n in 1..=64 {
+                        let user = XMemAllocDefault(n * 64, 0) as usize;
+                        assert_ne!(user, 0);
+                        assert!(registry_for(user).lock().unwrap().contains_key(&user));
+                        group.push(user);
+                    }
+                    group
+                })
+            });
+            workers.map(|worker| worker.join().unwrap())
+        });
+        std::thread::scope(|scope| {
+            for group in groups {
+                scope.spawn(move || {
+                    for user in group {
+                        XMemFreeDefault(user as *mut _, 0);
+                        assert!(!registry_for(user).lock().unwrap().contains_key(&user));
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_failed_registry_reserve_records_nothing() {
+        let registry = Mutex::new(HashMap::new());
+        let layout = layout(1000, 0).expect("a plain block's layout");
+        let failed = register_block(&registry, 42, layout, |map| map.try_reserve(usize::MAX));
+        assert!(!failed, "an impossible reserve fails");
+        assert!(registry.lock().unwrap().is_empty(), "nothing is recorded on failure");
+        let recorded = register_block(&registry, 42, layout, |map| map.try_reserve(1));
+        assert!(recorded);
+        assert_eq!(registry.lock().unwrap().get(&42), Some(&layout));
+    }
+
+    #[test]
+    fn an_allocation_whose_registration_fails_is_null() {
+        let block = alloc_default(1000, 0, |_, _| false);
+        assert!(block.is_null());
     }
 }

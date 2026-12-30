@@ -1,6 +1,4 @@
-//! Screen effects left out on request (taken from another port of the same code,
-//! GPL-3.0). A program a code rule by hash applies to is left as it is, and the
-//! strips are put back when the translation unwinds.
+//! Adapted from another port of the same code, GPL-3 (see ORIGENS.md).
 //!
 //! The screen effects left out at the settings' request (each kept unless asked): the
 //! composite's vignette (the `F10` `vignette` row, `ROCKSTCHE_VIGNETTE=0`), the screen gradient
@@ -27,6 +25,15 @@ pub struct Strips {
     pub gradient: bool,
     pub dof: bool,
     pub heat_haze: bool,
+    // rr-raw:begin
+    // added:begin
+    pub film_grain: bool,
+    /// The sun's shadow traced at half a ray a pixel at least ([`shadow_rate`]).
+    pub sun_shadow_half: bool,
+    /// The same, at a whole ray a pixel everywhere.
+    pub sun_shadow_full: bool,
+    // added:end
+    // rr-raw:end
 }
 
 impl Strips {
@@ -43,6 +50,13 @@ thread_local! {
             gradient: false,
             dof: false,
             heat_haze: false,
+            // rr-raw:begin
+            // added:begin
+            film_grain: false,
+            sun_shadow_half: false,
+            sun_shadow_full: false,
+            // added:end
+            // rr-raw:end
         })
     };
 }
@@ -106,22 +120,17 @@ fn vignette_branch(native: &NativeProgram) -> Option<(usize, u32)> {
     })
 }
 
-/// The PostFX composite's screen gradient (the dark screen edges, `ROCKSTCHE_DARK_EDGES=0`,
-/// the timecycle's `postfx_grad_*`: at night its top is multiplied by 0.1
-/// and its bottom by 0.3, with a part the card works out from the picture;
-/// the "dark edges" VI-Patch takes away on the PS5). In
-/// `PS_Composite*_97148495` a colour from top to bottom (constants from
-/// 0x290, sixteen dwords; lerps on the pixel's height, `v_fmac_f32 g, x,
-/// v5`) and one from left to right (from 0x2d0; lerps on its width, `...,
-/// v4`) are made at the pixel's place, and before the first
-/// `s_cbranch_scc1` after the second load the scene's colour is multiplied
-/// by both, a channel at a time, in six one-word `v_mul_legacy_f32` (in a
-/// row in some variants, among other instructions in others): `a = gv * c`
-/// (`gv` last written by a lerp on v5, `c` not) and `a' = a * gh` (`a` last
-/// written by one of those, `gh` by a lerp on v4). Returns the six
-/// instructions' byte offsets and their replacements, the same multiplies
-/// by 1.0 (`a = 1.0 * c`, `a' = 1.0 * a`), so the colour goes on unchanged.
-/// Anything else (not three of each, a product taken twice) is left alone.
+/// Adapted from another port of the same code, GPL-3 (see ORIGENS.md). In
+/// `PS_Composite*_97148495` a colour from top to bottom (constants from 0x290, sixteen dwords;
+/// lerps on the pixel's height, `v_fmac_f32 g, x, v5`) and one from left to right (from 0x2d0;
+/// lerps on its width, `..., v4`) are made at the pixel's place, and before the first
+/// `s_cbranch_scc1` after the second load the scene's colour is multiplied by both, a channel
+/// at a time, in six one-word `v_mul_legacy_f32` (in a row in some variants, among other
+/// instructions in others): `a = gv * c` (`gv` last written by a lerp on v5, `c` not) and `a' =
+/// a * gh` (`a` last written by one of those, `gh` by a lerp on v4). Returns the six
+/// instructions' byte offsets and their replacements, the same multiplies by 1.0 (`a = 1.0 *
+/// c`, `a' = 1.0 * a`), so the colour goes on unchanged. Anything else (not three of each, a
+/// product taken twice) is left alone.
 fn find_postfx_gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]> {
     if native.stage != HwStage::Ps {
         return None;
@@ -471,6 +480,428 @@ fn heat_haze_patch(native: &NativeProgram) -> Option<(usize, u32)> {
     early_composite_heat_haze_branch(native).or_else(|| scattering_heat_haze_guard(native))
 }
 
+// rr-raw:begin
+// added:begin
+/// Film grain (`ROCKSTCHE_FILM_GRAIN=0`) in `PS_CompositeNoise*`: the final
+/// composite of a scene whose timecycle asks for grain samples a noise
+/// picture stretched over the screen (its coordinates times 1.6 and 0.9,
+/// moved every frame), takes 0.5 from it and adds that, times the light and
+/// the timecycle's strength, to the pixel's colour before the tonemap. The
+/// `v_add_f32 n, -0.5, n` behind the `image_sample n, dmask:0x8` becomes
+/// `v_mov_b32 n, 0`: the colour goes on as `PS_Composite*`, the same program
+/// without grain, has it.
+fn film_grain_offset(native: &NativeProgram) -> Option<(usize, u32)> {
+    const SCALE_X: u32 = 0x3fcc_cccd; // 1.6
+    const SCALE_Y: u32 = 0x3f66_6666; // 0.9
+    const MINUS_HALF: u32 = 0xf1; // the inline constant -0.5
+    const ZERO: u32 = 0x80; // the inline constant 0
+    const NEAR: usize = 32;
+    if native.stage != HwStage::Ps {
+        return None;
+    }
+    let insns = gfx10::decode(&native.code).ok()?;
+    let scaled = |from: &[gfx10::Instruction], by: u32| {
+        from.iter()
+            .any(|i| i.name() == Some("v_mul_legacy_f32") && i.words.get(1) == Some(&by))
+    };
+    let mut found = insns.iter().enumerate().filter_map(|(k, sample)| {
+        // image_sample, dmask 0x8, 2D: one channel (alpha) into v<n>.
+        let &[w0, w1] = sample.words.as_slice() else {
+            return None;
+        };
+        if sample.name() != Some("image_sample") || (w0 >> 8) & 0xf != 0x8 || (w0 >> 3) & 0x7 != 1 {
+            return None;
+        }
+        let n = (w1 >> 8) & 0xff;
+        let before = &insns[k.saturating_sub(NEAR)..k];
+        if !scaled(before, SCALE_X) || !scaled(before, SCALE_Y) {
+            return None;
+        }
+        // v_add_f32 v<n>, -0.5, v<n>, the first to write v<n>.
+        let next = insns[k + 1..].iter().take(4).find(|i| writes_vgpr(i, n))?;
+        let add = 0x0600_0000 | n << 17 | n << 9 | MINUS_HALF;
+        (next.words.as_slice() == [add]).then_some((next.offset, 0x7e00_0200 | n << 17 | ZERO))
+    });
+    let one = found.next()?;
+    found.next().is_none().then_some(one)
+}
+
+/// The rate of the sun's traced shadow. Each 16x16 tile of the picture carries a level in bits 4
+/// and 5: a ray for every pixel (0), every 2nd (1), 4th (2) or 8th (3), the others keeping what
+/// they had. `CS_ShadowTileClassify` picks it by how much of the sun is left through the air at
+/// the tile's distance, `CS_ShadowTileBalanceRTCost` raises it by what the sun is worth there. So
+/// the shadow under a car some way off is whole again only every 4 to 8 frames: it stands still,
+/// then jumps. The words are the levels each program gives, by offset, as stored; `half` keeps
+/// level 1 as the cheapest, `full` gives level 0 alone.
+const SHADOW_RATES: [(&[u8], usize, &[(usize, u32, u32, u32)]); 2] = [
+    (
+        b"CS_ShadowTileClassify",
+        0x2a8c,
+        &[
+            (0x2990, 0x0001_2080, 0x0001_2080, 0x0001_0080), // v_cndmask_b32 v3, 0, 16
+            (0x29a8, 0x0001_4080, 0x0001_2080, 0x0001_0080), // v_cndmask_b32 v8, 0, 32
+            (0x2a50, 0x0001_6080, 0x0001_2080, 0x0001_0080), // v_cndmask_b32 v3, 0, 48
+            (0x2a58, 0x01a9_2080, 0x01a9_2080, 0x01a9_0080), // v_cndmask_b32 v2, 0, 16
+        ],
+    ),
+    (
+        b"CS_ShadowTileBalanceRTCost",
+        0x2cd4,
+        &[
+            (0x2ca0, 0x3800_0690, 0x3800_0690, 0x3800_0680), // v_or_b32 v0, 16, v3
+            (0x2cb4, 0x3802_00a0, 0x3802_0090, 0x3802_0080), // v_or_b32 v1, 32, v0
+        ],
+    ),
+];
+
+/// The words of [`SHADOW_RATES`] for `native`, when it is one of the two to the last of them.
+fn shadow_rate(native: &NativeProgram, full: bool) -> Option<Vec<(usize, u32)>> {
+    if native.stage != HwStage::Cs {
+        return None;
+    }
+    let word = |at: usize| native.code.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    SHADOW_RATES.iter().find_map(|&(_, end, words)| {
+        (word(end - 4) == Some(0xbf81_0000) && words.iter().all(|&(at, was, ..)| word(at) == Some(was)))
+            .then(|| words.iter().map(|&(at, _, half, whole)| (at, if full { whole } else { half })).collect())
+    })
+}
+
+/// The dither over the finished picture, left out with the film grain. `PS_Composite*` adds
+/// `(2 n - 1) / 255` to the colour, n a blue-noise picture's pixel, another one every frame,
+/// into a 10-bit target; `PS_CopyDithering` then adds the same n the same way to make 8 bits of
+/// it: 2 levels up or down in all, on every pixel, where half a level is all that hides the
+/// steps. The `v_fma_f32 v, n, 2.0, -1.0` behind the load of the strength (byte 0x180 of the
+/// constants, 0x18c in the copy) becomes `n * 1.0 - 0.5` in the first and 0 in the second.
+fn dither_offset(native: &NativeProgram) -> Option<(usize, u32)> {
+    const AT_COMPOSITE: u32 = 0xfa00_0180;
+    const AT_COPY: u32 = 0xfa00_018c;
+    // The operand word of v_fma_f32 without the register of n: sources 1 and 2.
+    const WHOLE: u32 = 0xf3 << 18 | 0xf4 << 9; // 2.0, -1.0
+    const HALF: u32 = 0xf1 << 18 | 0xf2 << 9; // 1.0, -0.5
+    const NONE: u32 = 0x80 << 18 | 0x80 << 9; // 0, 0
+    const NEAR: usize = 24;
+    if native.stage != HwStage::Ps {
+        return None;
+    }
+    let insns = gfx10::decode(&native.code).ok()?;
+    let mut found = insns.iter().enumerate().filter_map(|(k, load)| {
+        let now = match (load.name(), load.words.get(1)) {
+            (Some("s_buffer_load_dwordx4"), Some(&AT_COMPOSITE)) => HALF,
+            (Some("s_buffer_load_dword"), Some(&AT_COPY)) => NONE,
+            _ => return None,
+        };
+        let noise = insns[k + 1..].iter().take(NEAR).find(|i| {
+            i.name() == Some("v_fma_f32") && i.words.get(1).is_some_and(|w| w & !0x1ff == WHOLE)
+        })?;
+        Some((noise.offset + 4, now | noise.words[1] & 0x1ff))
+    });
+    let one = found.next()?;
+    found.next().is_none().then_some(one)
+}
+
+/// `CS_DepthProcessingHBO`, the one program that moves the depth by the material's height.
+const HEIGHT_LEN: usize = 7_424;
+const HEIGHT_FNV: u64 = 0x7c6d_ae8c_1b0c_607b;
+
+/// The ordered dither of the material's height, left out with the film grain. The height is 8
+/// bits in the G-buffer, dithered by a level or two so its steps do not show; the program above
+/// moves the depth by it, and the contact shadows marched on that depth take the dither for
+/// relief: one lit pixel in ten or twenty of a smooth sign or a car's paint loses half its
+/// light, others the next frame. Where the program waits for its four samples of a 2x2 quad
+/// (0x118) it now goes by the free words after its end: each height gives up its difference
+/// from the quad's mean, 2.5 levels at most. Real relief, above that, stays.
+///
+/// v14, v20 and v21 are written before they are read from 0x11c on (0x11c, 0x12c, 0x124).
+fn height_words() -> Vec<(usize, u32)> {
+    const WAIT_AT: usize = 0x118;
+    const FREE_AT: usize = 0x1c3c;
+    const LEVELS: f32 = 2.5 / 255.0;
+    let v = |r: u32| 0x100 | r;
+    let vop2 = |op: u32, d: u32, a: u32, b: u32| op << 25 | d << 17 | b << 9 | a;
+    let (add, sub, mul) = (0x03, 0x04, 0x08);
+    let branch = |from: usize, to: usize| {
+        let words = (to as i64 - from as i64 - 4) / 4;
+        0xbf82_0000 | u32::from(words as i16 as u16)
+    };
+    let mut code = vec![
+        0xbf8c_3f70,                 // s_waitcnt vmcnt(0)
+        vop2(add, 14, v(36), 37),    // v14 = v36 + v37
+        vop2(add, 20, v(38), 39),    // v20 = v38 + v39
+        vop2(add, 14, v(14), 20),    // v14 = v14 + v20
+        vop2(mul, 14, 0xff, 14),     // v14 = 0.25 * v14, the quad's mean
+        0.25f32.to_bits(),
+        0x7e00_0200 | 21 << 17 | 0xff, // v21 = the most taken off
+        LEVELS.to_bits(),
+    ];
+    for h in 36..40 {
+        code.extend([
+            vop2(sub, 20, v(h), 14),                               // v20 = h - mean
+            0xd557_0000 | 20,                                      // v20 = med3(v20, -v21, v21)
+            1 << 30 | v(21) << 18 | v(21) << 9 | v(20),
+            vop2(sub, h, v(h), 20),                                // h = h - v20
+        ]);
+    }
+    code.push(branch(FREE_AT + 4 * code.len(), WAIT_AT + 4));
+    let mut out = vec![(WAIT_AT, branch(WAIT_AT, FREE_AT))];
+    out.extend(code.into_iter().enumerate().map(|(k, w)| (FREE_AT + 4 * k, w)));
+    out
+}
+
+/// [`height_words`] for that program, with the words of the code rules it has
+/// ([`super::by_hash`]): keyed by the code as stored, they do not apply to the changed one.
+fn height_dither(native: &NativeProgram) -> Option<Vec<(usize, u32)>> {
+    let code = &native.code;
+    if native.stage != HwStage::Cs
+        || code.len() != HEIGHT_LEN
+        || super::by_hash::code_key(code) != HEIGHT_FNV
+    {
+        return None;
+    }
+    let mut out = height_words();
+    for rule in super::by_hash::code_rules(code) {
+        out.extend((rule.from..rule.to).step_by(4).zip(rule.words.iter().copied()));
+    }
+    Some(out)
+}
+
+/// A tiled shadow program whose contact march is averaged with the lanes around it
+/// ([`contact_words`]): its code, and the places in it.
+struct Contact {
+    len: usize,
+    fnv: u64,
+    /// A `v_nop` every lane inside the target passes before the lanes part.
+    nop: usize,
+    /// The two places (one per path) with `s_load_dwordx4 s[0:3], s[4:5], 0x880`, before the first
+    /// step of the march and behind every other use of `start`, the pixel's start.
+    first: [usize; 2],
+    start: u32,
+    /// Where the march of each path begins: the registers of its v and of its depth.
+    from: [[u32; 2]; 2],
+    /// `s_load_dwordx4 s[0:3], ..., 0x80`: the target's size, its 1 / height at 0x50.
+    size: u32,
+    /// The two places (one per path) that multiply the shadow by the contact march's light, each
+    /// `v_mul_legacy_f32 shadow, light, shadow`.
+    mul: [usize; 2],
+    light: u32,
+    shadow: u32,
+    /// The `s_waitcnt` where the lanes meet again.
+    meet: usize,
+    /// Loads into s20 the least light a shadow leaves (dword 0x58 of the constants at +0x120).
+    least: &'static [u32],
+}
+
+const CONTACT: [Contact; 2] = [
+    // CS_ShadowRenderTiledMisc
+    Contact {
+        len: 21_952,
+        fnv: 0x0917_a771_dab2_234e,
+        nop: 0x1d8,
+        first: [0x1be0, 0x3df8],
+        start: 9,
+        from: [[5, 23], [5, 24]],
+        size: 0xf408_001e, // from s[60:61]
+        mul: [0x31d4, 0x53e8],
+        light: 5,
+        shadow: 3,
+        meet: 0x540c,
+        least: &[0xf420_0516, 0xfa00_0058], // s_buffer_load_dword s20, s[44:47], 0x58
+    },
+    // CS_ShadowRenderTiledMiscAlpha
+    Contact {
+        len: 33_152,
+        fnv: 0x63a5_6f99_2e2f_3a19,
+        nop: 0x200,
+        first: [0x31d4, 0x69ac],
+        start: 23,
+        from: [[6, 25], [6, 25]],
+        size: 0xf408_0028, // from s[80:81]
+        mul: [0x47d8, 0x7fb0],
+        light: 7,
+        shadow: 8,
+        meet: 0x7ff4,
+        least: &[
+            0xf408_0428, 0xfa00_0120, // s_load_dwordx4 s[16:19], s[80:81], 0x120
+            0xbf8c_c07f,              // s_waitcnt lgkmcnt(0)
+            0xf420_0508, 0xfa00_0058, // s_buffer_load_dword s20, s[16:19], 0x58
+        ],
+    },
+];
+
+/// The sun's contact shadows without their grain. The programs march the depth in 12 steps from a
+/// start that differs from pixel to pixel and from frame to frame, and each step behind something
+/// halves the light: on skin under hair one pixel meets no strand and the next four, which the
+/// upscaler cannot average on what moves.
+///
+/// The starts are dealt out: each of 4 x 2 pixels takes another eighth of the step, and the
+/// title's own noise only its place in that eighth. Each also marches from another row, 3 above to
+/// 3 below its own, where that is the same surface: the eight of them see eight rows, and two
+/// pairs of rows six in common. The eighths move on with every frame, so that the upscaler takes
+/// the mean of what is left. The light of the march is kept apart (v200, -1 where there was
+/// none) until the lanes meet, and there each takes the mean of the lanes around it on the same
+/// surface, every eighth with the same weight. A wave is 16 x 4 pixels:
+/// `v_permlane16_b32` reads the lane's own row, `v_permlanex16_b32` the other one of the pair, and
+/// past a row's end they read the pixel four the other way, which has the same eighth. The shadow
+/// map's own edges stay as they are.
+///
+/// v200 to v215 are not the program's; s8 to s23 are written again behind `meet`.
+#[rustfmt::skip]
+fn contact_words(at: &Contact) -> Vec<(usize, u32)> {
+    const LIGHT: u32 = 200;
+    const DEPTH: u32 = 201;
+    const NEAR: u32 = 202;
+    const SEEN: u32 = 203;
+    let v = |r: u32| 0x100 | r;
+    let vop2 = |op: u32, d: u32, a: u32, b: u32| op << 25 | d << 17 | b << 9 | a;
+    let mov = |d: u32, a: u32| 0x7e00_0200 | d << 17 | a;
+    let s_mov = |d: u32| 0xbe80_03ff | d << 16;
+    let shl_or = |d: u32, a: u32, c: u32| [0xd76f_0000 | d, v(c) << 18 | 0x82 << 9 | v(a)]; // d = a << 2 | c
+    let (pick, add, sub, mul_legacy, mul) = (0x01, 0x03, 0x04, 0x07, 0x08);
+    let (shl, and, xor, add_int, fmac) = (0x1a, 0x1b, 0x1d, 0x25, 0x2b);
+    let branch = |from: usize, to: usize| {
+        let words = (to as i64 - from as i64 - 4) / 4;
+        0xbf82_0000 | u32::from(words as i16 as u16)
+    };
+    let lit = |x: f32| x.to_bits();
+    // The lane (0-15) that each of a row reads for the pixel `by` to its right, as two selectors.
+    let lanes = |by: i32| {
+        let all = (0..16).fold(0u64, |all, x: i32| {
+            let to = x + by;
+            let to = if to < 0 { to + 4 } else if to > 15 { to - 4 } else { to };
+            all | (to as u64) << (4 * x)
+        });
+        [all as u32, (all >> 32) as u32]
+    };
+    let mut out = vec![
+        (at.nop, mov(LIGHT, 0xf3)), // v200 = -1.0
+        (at.mul[0], mov(LIGHT, v(at.light))),
+        (at.mul[1], mov(LIGHT, v(at.light))),
+        (at.meet, branch(at.meet, at.len)),
+    ];
+
+    let seen = 0x7c06_0080 | LIGHT << 9; // v_cmp_le_f32 vcc, 0, v200
+    let mut code = vec![0xf40c_0202, 0xfa00_0540]; // s_load_dwordx8 s[8:15], s[4:5], 0x540: the depth
+    code.extend(at.least);
+    code.extend([
+        0xbf8c_c07f,                                // s_waitcnt lgkmcnt(0)
+        0xf000_1108, 2 << 16 | DEPTH << 8,          // image_load v201, v[0:1], s[8:15]
+        0xbf8c_3f70,                                // s_waitcnt vmcnt(0)
+        vop2(and, DEPTH, 0xff, DEPTH), 0x7fff_ffff, // (its sign is a mark)
+        vop2(mul, NEAR, 0xff, DEPTH), lit(0.015),   // as far as the surface goes
+        seen,
+        vop2(pick, SEEN, 0x80, DEPTH),              // the depth, 0 without a march
+        mov(207, v(LIGHT)),                         // the sum, and its weight
+        mov(208, 0xf2),
+    ]);
+    // (s8 to s15 and s22, s23: a pair for each place in the row)
+    let places = [(-2, 8, 0.5f32), (-1, 10, 1.0), (0, 22, 1.0), (1, 12, 1.0), (2, 14, 0.5)];
+    for (by, s, _) in places {
+        let [low, high] = lanes(by);
+        code.extend([s_mov(s), low, s_mov(s + 1), high]);
+    }
+    for (op, own) in [(0xd777_0000u32, true), (0xd778_0000, false)] {
+        for (by, s, weight) in places {
+            if own && by == 0 {
+                continue;
+            }
+            let (to, word) = (s + 1 << 18 | s << 9, lit(weight));
+            code.extend([
+                op | 209, to | v(LIGHT),
+                op | 210, to | v(SEEN),
+                vop2(sub, 211, v(210), DEPTH),
+                0xd401_016a, NEAR + 0x100 << 9 | v(211), // v_cmp_lt_f32 vcc, abs(v211), v202
+                0xd501_0000 | 212, 0x01a9_e480,          // v_cndmask_b32 v212, 0, 1.0, vcc
+                vop2(fmac, 208, 0xff, 212), word,
+                vop2(mul_legacy, 213, v(212), 209),      // (0 whatever a lane outside holds)
+                vop2(fmac, 207, 0xff, 213), word,
+            ]);
+        }
+    }
+    let s = at.shadow;
+    code.extend([
+        0x7e00_5400 | 208 << 17 | v(208), // v_rcp_f32 v208, v208
+        vop2(mul, 207, v(207), 208),
+        seen,
+        vop2(pick, 207, 0xf2, 207),       // 1.0 without a march
+        vop2(sub, 208, 0xf2, 207),
+        vop2(mul, s, v(s), 207),          // the shadow holds s20 already: s20 + (shadow - s20) * light
+        vop2(fmac, s, 20, 208),
+        0xbf8c_c07f,                      // s_waitcnt lgkmcnt(0), the word the branch took
+    ]);
+    code.push(branch(at.len + 4 * code.len(), at.meet + 4));
+
+    for (first, [row, deep]) in at.first.into_iter().zip(at.from) {
+        out.push((first, branch(first, at.len + 4 * code.len())));
+        // (s0 to s3 and s8 to s15 are written again before they are read)
+        code.extend([
+            0xf40c_0202, 0xfa00_0540,                       // s_load_dwordx8 s[8:15], s[4:5], 0x540
+            at.size, 0xfa00_0080,
+            0xbf8c_c07f,                                    // s_waitcnt lgkmcnt(0)
+            0xf420_0000, 0xfa00_0050,                       // s_buffer_load_dword s0, s[0:3], 0x50
+            vop2(and, 212, 0x83, 0),                        // x & 3
+            vop2(shl, 212, 0x81, 212),
+            vop2(add_int, 212, 0xc3, 212),                  // -3, -1, 1, 3
+            0x7e00_0b00 | 215 << 17 | 212,                  // v_cvt_f32_i32 v215, v212
+            mov(211, v(0)),
+            vop2(add_int, 212, v(1), 212),
+            0xf000_1108, 2 << 16 | 213 << 8,                // image_load v213, v[0:1], s[8:15]
+            0xf000_1108, 2 << 16 | 214 << 8 | 211,          // image_load v214, v[211:212], s[8:15]
+            0xbf8c_0000,                                    // s_waitcnt, all
+            vop2(and, 213, 0xff, 213), 0x7fff_ffff,
+            vop2(and, 214, 0xff, 214), 0x7fff_ffff,
+            vop2(sub, 214, v(214), 213),
+            vop2(mul, 213, 0xff, 213), lit(0.015),
+            0xd401_0102, v(213) << 9 | v(214),              // v_cmp_lt_f32 s[2:3], abs(v214), v213
+            0xd501_0000 | 214, 2 << 18 | v(214) << 9 | 0x80, // the step in depth to that row, or none
+            0xd501_0000 | 215, 2 << 18 | v(215) << 9 | 0x80, // and the rows
+            vop2(add, deep, v(deep), 214),
+            vop2(fmac, row, 0, 215),                        // v += rows * s0
+        ]);
+        code.extend([
+            0xf408_0002, 0xfa00_0140,            // s_load_dwordx4 s[0:3], s[4:5], 0x140
+            0xbf8c_c07f,                         // s_waitcnt lgkmcnt(0)
+            0xf420_0000, 0xfa00_05f0,            // s_buffer_load_dword s0, s[0:3], 0x5f0: the frame
+            0xbf8c_c07f,
+            0xd746_0000 | 211, 0x81 << 9,        // v_lshl_add_u32 v211, s0, 1, s0: three times it
+            0xf408_0002, 0xfa00_0880,            // the load the branch took
+        ]);
+        code.extend([vop2(and, 209, 0x81, 0), vop2(and, 210, 0x82, 0)]); // x & 1, x & 2
+        code.extend(shl_or(209, 209, 210));      // 0, 4, 2, 6 along a row
+        code.push(vop2(and, 210, 0x81, 1));      // y & 1
+        code.extend(shl_or(210, 210, 210));
+        code.extend([
+            vop2(xor, 209, v(209), 210),         // and 5, 1, 7, 3 along the next
+            vop2(add_int, 209, v(209), 211),     // (each frame other ones)
+            vop2(and, 209, 0x87, 209),
+            0x7e00_0d00 | 209 << 17 | 209,       // v_cvt_f32_u32 v209, v209
+            vop2(add, at.start, v(at.start), 209),
+            vop2(mul, at.start, 0xff, at.start), lit(0.125),
+        ]);
+        code.push(branch(at.len + 4 * code.len(), first + 8));
+    }
+    out.extend(code.into_iter().enumerate().map(|(k, w)| (at.len + 4 * k, w)));
+    out
+}
+
+/// [`contact_words`] for the programs of [`CONTACT`], as [`height_dither`]. On AMD alone: the
+/// program runs there in waves of 64, as the console's.
+fn contact_grain(native: &NativeProgram) -> Option<Vec<(usize, u32)>> {
+    let code = &native.code;
+    let at = CONTACT.iter().find(|c| c.len == code.len())?;
+    if native.stage != HwStage::Cs
+        || !super::host_is_amd()
+        || super::by_hash::code_key(code) != at.fnv
+    {
+        return None;
+    }
+    let mut out = contact_words(at);
+    for rule in super::by_hash::code_rules(code) {
+        out.extend((rule.from..rule.to).step_by(4).zip(rule.words.iter().copied()));
+    }
+    Some(out)
+}
+
+// added:end
+// rr-raw:end
 /// Whether a code rule by hash applies to `native` on this host
 /// ([`super::by_hash`]): such a program is left as it is, as the rule is
 /// keyed by the code as stored, which a strip would change.
@@ -481,6 +912,15 @@ fn ruled(native: &NativeProgram) -> bool {
 /// Every word `strips` changes in `native`: byte offset and replacement.
 /// All are found in the program as it was.
 fn patches(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
+    // rr-raw:begin
+    // added:begin
+    if strips.film_grain
+        && let Some(words) = height_dither(native).or_else(|| contact_grain(native))
+    {
+        return words;
+    }
+    // added:end
+    // rr-raw:end
     let mut out = Vec::new();
     if !strips.any() || ruled(native) {
         return out;
@@ -497,12 +937,31 @@ fn patches(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
     if strips.heat_haze {
         out.extend(heat_haze_patch(native));
     }
+    // rr-raw:begin
+    // added:begin
+    if strips.film_grain {
+        out.extend(film_grain_offset(native));
+        out.extend(dither_offset(native));
+    }
+    if strips.sun_shadow_half || strips.sun_shadow_full {
+        out.extend(shadow_rate(native, strips.sun_shadow_full).into_iter().flatten());
+    }
+    // added:end
+    // rr-raw:end
     out
 }
 
 /// Patches `native` with what [`with_postfx_strips`] asks.
 pub(super) fn apply(native: &mut NativeProgram) {
     let found = patches(native, STRIPS.get());
+    // rr-raw:begin
+    // added:begin
+    // (words behind the program's end)
+    if let Some(end) = found.iter().map(|&(at, _)| at + 4).max().filter(|&end| end > native.code.len()) {
+        native.code.resize(end, 0);
+    }
+    // added:end
+    // rr-raw:end
     for &(at, word) in &found {
         native.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
     }
@@ -535,6 +994,30 @@ pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
     let heat_haze = asked.heat_haze
         && container.len() <= 16_384
         && container.windows(8).any(|w| w == b"HeatHaze");
+    // rr-raw:begin
+    // added:begin
+    // (the copy to 8 bits has nothing the other strips look for)
+    const COPY: &[u8] = b"CopyDithering";
+    let composite = composite
+        || asked.film_grain
+            && container.len() <= 4_096
+            && container.windows(COPY.len()).any(|w| w == COPY);
+    const HEIGHT: &[u8] = b"CS_DepthProcessingHBO";
+    const TILED: &[u8] = b"CS_ShadowRenderTiledMisc";
+    let height = asked.film_grain
+        && container.len() <= 16_384
+        && [HEIGHT, TILED].iter().any(|n| container.windows(n.len()).any(|w| w == *n));
+    let film_grain = asked.film_grain && composite;
+    // added:end
+    // rr-raw:end
+    // rr-raw:begin
+    // added:begin
+    let rates = (asked.sun_shadow_half || asked.sun_shadow_full)
+        && (8_192..=12_288).contains(&container.len())
+        && SHADOW_RATES.iter().any(|(n, ..)| container.windows(n.len()).any(|w| w == *n));
+    let heat_haze = heat_haze || height || rates;
+    // added:end
+    // rr-raw:end
     if !asked.any() || !composite && !grid && !dof && !heat_haze {
         return none;
     }
@@ -559,6 +1042,14 @@ pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
             }),
         dof: dof && has(&|p| !dof_clamps(p).is_empty()),
         heat_haze: heat_haze && has(&|p| heat_haze_patch(p).is_some()),
+        // rr-raw:begin
+        // added:begin
+        film_grain: film_grain && has(&|p| film_grain_offset(p).is_some() || dither_offset(p).is_some())
+            || height && programs.iter().any(|p| height_dither(p).is_some() || contact_grain(p).is_some()),
+        sun_shadow_half: asked.sun_shadow_half && rates && has(&|p| shadow_rate(p, false).is_some()),
+        sun_shadow_full: asked.sun_shadow_full && rates && has(&|p| shadow_rate(p, true).is_some()),
+        // added:end
+        // rr-raw:end
     }
 }
 
@@ -576,30 +1067,74 @@ mod tests {
         gradient: false,
         dof: false,
         heat_haze: false,
+        // rr-raw:begin
+        // added:begin
+        film_grain: false,
+        sun_shadow_half: false,
+        sun_shadow_full: false,
+        // added:end
+        // rr-raw:end
     };
     const GRADIENT: Strips = Strips {
         vignette: false,
         gradient: true,
         dof: false,
         heat_haze: false,
+        // rr-raw:begin
+        // added:begin
+        film_grain: false,
+        sun_shadow_half: false,
+        sun_shadow_full: false,
+        // added:end
+        // rr-raw:end
     };
     const DOF: Strips = Strips {
         vignette: false,
         gradient: false,
         dof: true,
         heat_haze: false,
+        // rr-raw:begin
+        // added:begin
+        film_grain: false,
+        sun_shadow_half: false,
+        sun_shadow_full: false,
+        // added:end
+        // rr-raw:end
     };
     const HEAT_HAZE: Strips = Strips {
         vignette: false,
         gradient: false,
         dof: false,
         heat_haze: true,
+        // rr-raw:begin
+        // added:begin
+        film_grain: false,
+        sun_shadow_half: false,
+        sun_shadow_full: false,
+    };
+    const FILM_GRAIN: Strips = Strips {
+        vignette: false,
+        gradient: false,
+        dof: false,
+        heat_haze: false,
+        film_grain: true,
+        sun_shadow_half: false,
+        sun_shadow_full: false,
+        // added:end
+        // rr-raw:end
     };
     const ALL: Strips = Strips {
         vignette: true,
         gradient: true,
         dof: true,
         heat_haze: true,
+        // rr-raw:begin
+        // added:begin
+        film_grain: true,
+        sun_shadow_half: false,
+        sun_shadow_full: false,
+        // added:end
+        // rr-raw:end
     };
 
     /// `s_mov_b32 s8, -23.0` ; `v_med3_f32 v1, v2, s8, 23.0` ;
@@ -721,7 +1256,7 @@ mod tests {
         let mut p = guarded(544, 83);
         let original = p.code.clone();
         apply(&mut p);
-        // (the whole-screen overlay strip is not ported)
+        // Adapted from another port of the same code, GPL-3 (see ORIGENS.md).
         with_postfx_strips(GRADIENT, || apply(&mut p));
         with_postfx_strips(DOF, || apply(&mut p));
         assert_eq!(p.code, original);
@@ -865,6 +1400,188 @@ mod tests {
     }
 
     #[test]
+    // rr-raw:begin
+    // added:begin
+    fn the_film_grain_becomes_zero_only_when_asked() {
+        // As in PS_CompositeNoise: the two scales, the sample's alpha into v0, the wait, the -0.5.
+        let grain = |sample: u32, add: u32| {
+            #[rustfmt::skip]
+            let words = [
+                0x0e00_08ff, 0x3fcc_cccd, // v_mul_legacy_f32 v0, 1.6, v4
+                0x0e02_0aff, 0x3f66_6666, // v_mul_legacy_f32 v1, 0.9, v5
+                sample, 0x006d_0000,      // image_sample v0, v[0:1], ..., dmask:0x8 2D
+                0x0e02_1cf0,              // v_mul_legacy_f32 v1, 0.5, v14 (some variants)
+                WAIT,
+                add,                      // v_add_f32 v0, -0.5, v0
+                0x0e2a_1b00,              // v_mul_legacy_f32 v21, v0, v13
+                ENDPGM,
+            ];
+            program(HwStage::Ps, &words)
+        };
+        let mut p = grain(0xf080_0808, 0x0600_00f1);
+        let original = p.code.clone();
+        with_postfx_strips(Strips { film_grain: false, ..ALL }, || apply(&mut p));
+        assert_eq!(p.code, original);
+        let found = patches(&p, FILM_GRAIN);
+        assert_eq!(found, [(32, 0x7e00_0280)]);
+        with_postfx_strips(FILM_GRAIN, || apply(&mut p));
+        assert_eq!(names(&p, &found), ["v_mov_b32"]);
+        assert_eq!(p.code[..32], original[..32]);
+        assert_eq!(p.code[36..], original[36..]);
+        // Another channel, another constant or another stage: left alone.
+        assert!(patches(&grain(0xf080_0108, 0x0600_00f1), FILM_GRAIN).is_empty());
+        assert!(patches(&grain(0xf080_0808, 0x0600_00f3), FILM_GRAIN).is_empty());
+        let mut cs = grain(0xf080_0808, 0x0600_00f1);
+        cs.stage = HwStage::Cs;
+        assert!(patches(&cs, FILM_GRAIN).is_empty());
+    }
+
+    #[test]
+    fn the_shadow_rate_changes_only_the_levels_and_only_when_asked() {
+        for (_, end, words) in SHADOW_RATES {
+            let mut code = vec![NOP; end / 4];
+            code[end / 4 - 1] = ENDPGM;
+            for &(at, was, ..) in words {
+                code[at / 4] = was;
+            }
+            let p = program(HwStage::Cs, &code);
+            assert!(patches(&p, Strips { film_grain: true, ..Strips::default() }).is_empty());
+            let half = patches(&p, Strips { sun_shadow_half: true, ..Strips::default() });
+            let full = patches(&p, Strips { sun_shadow_full: true, ..Strips::default() });
+            assert_eq!(half, words.iter().map(|w| (w.0, w.2)).collect::<Vec<_>>());
+            assert_eq!(full, words.iter().map(|w| (w.0, w.3)).collect::<Vec<_>>());
+            // One word off: another program, left alone.
+            code[words[0].0 / 4] ^= 1;
+            assert!(shadow_rate(&program(HwStage::Cs, &code), true).is_none());
+        }
+    }
+
+    #[test]
+    fn the_dither_is_half_a_level_and_added_once_with_the_film_grain_left_out() {
+        // As in PS_Composite and PS_CopyDithering: the strength, the noise's pixel, 2 n - 1.
+        let dither = |load: [u32; 2], fma: [u32; 2]| {
+            #[rustfmt::skip]
+            let words = [
+                0xd54b_000f, 0x03cd_e90f, // v_fma_f32 v15, v15, 2.0, -1.0 (the bloom's own)
+                load[0], load[1],
+                0xf000_1128, 0x0009_0201, // image_load v2, v[1:3], ..., 2D array
+                WAIT,
+                fma[0], fma[1],
+                ENDPGM,
+            ];
+            program(HwStage::Ps, &words)
+        };
+        // s_buffer_load_dwordx4 s[0:3], s[52:55], 0x180 ; v_fma_f32 v2, v2, 2.0, -1.0
+        let p = dither([0xf428_001a, 0xfa00_0180], [0xd54b_0002, 0x03cd_e902]);
+        assert!(patches(&p, Strips { film_grain: false, ..ALL }).is_empty());
+        assert_eq!(patches(&p, FILM_GRAIN), [(32, 0x03c5_e502)]); // v2, 1.0, -0.5
+        // s_buffer_load_dword s0, s[20:23], 0x18c ; v_fma_f32 v11, v0, 2.0, -1.0
+        let p = dither([0xf420_000a, 0xfa00_018c], [0xd54b_000b, 0x03cd_e900]);
+        assert_eq!(patches(&p, FILM_GRAIN), [(32, 0x0201_0100)]); // v0, 0, 0
+        // Another constant, or another sum: left alone.
+        for (load, fma) in [
+            ([0xf428_001a, 0xfa00_0190], [0xd54b_0002, 0x03cd_e902]),
+            ([0xf428_001a, 0xfa00_0180], [0xd54b_0002, 0x03c5_e502]),
+        ] {
+            assert!(patches(&dither(load, fma), FILM_GRAIN).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_heights_dither_goes_by_the_free_words_and_back() {
+        let words = height_words();
+        assert!(words.iter().all(|&(at, _)| at == 0x118 || (0x1c3c..HEIGHT_LEN).contains(&at)));
+        let mut code = vec![NOP; HEIGHT_LEN / 4];
+        code[0x1c38 / 4] = ENDPGM;
+        let mut p = program(HwStage::Cs, &code);
+        // (another code than the title's: left alone)
+        assert!(height_dither(&p).is_none() && patches(&p, FILM_GRAIN).is_empty());
+        for &(at, word) in &words {
+            p.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let insns = gfx10::decode(&p.code).expect("decodes");
+        let block: Vec<_> = insns.iter().filter(|i| i.offset > 0x1c38).collect();
+        let names: Vec<_> = block.iter().map(|i| i.name().unwrap_or("?")).collect();
+        let mut want = vec!["s_waitcnt", "v_add_f32", "v_add_f32", "v_add_f32", "v_mul_f32", "v_mov_b32"];
+        for _ in 0..4 {
+            want.extend(["v_sub_f32", "v_med3_f32", "v_sub_f32"]);
+        }
+        want.push("s_branch");
+        assert_eq!(names, want);
+        // Every other word is still reached, so the last branch comes back behind the first.
+        assert!(insns.iter().any(|i| i.offset == 0x11c) && insns.iter().any(|i| i.offset == 0x1c38));
+    }
+
+    #[test]
+    fn the_contact_marches_mean_goes_behind_the_program_and_back() {
+        for at in &CONTACT {
+            let words = contact_words(at);
+            let mut code = vec![NOP; at.len / 4];
+            code[at.len / 4 - 1] = ENDPGM;
+            let mut p = program(HwStage::Cs, &code);
+            // (another code than the title's: left alone)
+            assert!(contact_grain(&p).is_none() && patches(&p, FILM_GRAIN).is_empty());
+            p.code.resize(words.iter().map(|w| w.0 + 4).max().unwrap(), 0);
+            for &(at, word) in &words {
+                p.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            let insns = gfx10::decode(&p.code).expect("decodes");
+            let name = |at: usize| insns.iter().find(|i| i.offset == at).and_then(|i| i.name());
+            assert_eq!(at.first.map(name), [Some("s_branch"); 2]);
+            assert_eq!([at.nop, at.mul[0], at.mul[1]].map(name), [Some("v_mov_b32"); 3]);
+            assert_eq!(name(at.meet), Some("s_branch"));
+            assert!(name(at.meet + 4).is_some());
+            let block: Vec<_> = insns.iter().filter(|i| i.offset >= at.len).collect();
+            let count = |n: &str| block.iter().filter(|i| i.name() == Some(n)).count();
+            assert_eq!((count("v_permlane16_b32"), count("v_permlanex16_b32")), (8, 10));
+            assert_eq!((count("v_cmp_lt_f32"), count("image_load"), count("s_branch")), (11, 5, 3));
+            assert_eq!(block.last().and_then(|i| i.name()), Some("s_branch"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ROCKSTCHE_TEST_CONTACT_FILES, the title's CS_ShadowRenderTiledMisc and ...MiscAlpha as .cdxil, ';' between"]
+    fn the_contact_programs_validate_with_dxil() {
+        let files = std::env::var("ROCKSTCHE_TEST_CONTACT_FILES").expect("set ROCKSTCHE_TEST_CONTACT_FILES");
+        let path = super::super::validator::Validator::default_path().expect("dxil.dll");
+        let mut validator = super::super::validator::Validator::load(Some(&path)).expect("load dxil.dll");
+        super::super::set_host_amd(true);
+        for file in files.split(';') {
+            let bytes = std::fs::read(file).expect("read container");
+            assert_eq!(postfx_strips_for(&bytes, FILM_GRAIN), FILM_GRAIN);
+            assert_eq!(postfx_strips_for(&bytes, Strips { film_grain: false, ..ALL }), Strips::default());
+            let base = super::super::translate(&bytes).expect("translates");
+            let mut patched = with_postfx_strips(FILM_GRAIN, || super::super::translate(&bytes).expect("translates"));
+            assert_ne!(base.dxil, patched.dxil);
+            validator.validate(&mut patched.dxil).expect("valid");
+            eprintln!("VALIDATED {} -> {}", base.dxil.len(), patched.dxil.len());
+            // (for ROCKSTCHE_SHADER_REPLACE, to try a change without another build)
+            if let Ok(folder) = std::env::var("ROCKSTCHE_TEST_CONTACT_OUT") {
+                let name = std::path::Path::new(file).with_extension("dxil");
+                std::fs::write(std::path::Path::new(&folder).join(name.file_name().unwrap()), &patched.dxil).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ROCKSTCHE_TEST_HEIGHT_FILE, the title's CS_DepthProcessingHBO as a .cdxil"]
+    fn the_height_program_validates_with_dxil() {
+        let file = std::env::var("ROCKSTCHE_TEST_HEIGHT_FILE").expect("set ROCKSTCHE_TEST_HEIGHT_FILE");
+        let bytes = std::fs::read(file).expect("read container");
+        let path = super::super::validator::Validator::default_path().expect("dxil.dll");
+        let mut validator = super::super::validator::Validator::load(Some(&path)).expect("load dxil.dll");
+        assert_eq!(postfx_strips_for(&bytes, FILM_GRAIN), FILM_GRAIN);
+        assert_eq!(postfx_strips_for(&bytes, Strips { film_grain: false, ..ALL }), Strips::default());
+        let base = super::super::translate(&bytes).expect("translates");
+        let mut patched = with_postfx_strips(FILM_GRAIN, || super::super::translate(&bytes).expect("translates"));
+        assert_ne!(base.dxil, patched.dxil);
+        validator.validate(&mut patched.dxil).expect("valid");
+        eprintln!("VALIDATED {} -> {}", base.dxil.len(), patched.dxil.len());
+    }
+
+    #[test]
+    // added:end
+    // rr-raw:end
     fn heat_haze_guards_skip_only_when_asked() {
         let padded = |stage: HwStage, head: &[u32], skip: usize| {
             let mut words = head.to_vec();

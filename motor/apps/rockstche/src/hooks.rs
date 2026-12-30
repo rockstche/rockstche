@@ -2,7 +2,335 @@
 //! the build is `rockstche_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static FAST_HITS: AtomicU64 = AtomicU64::new(0);
+static SPIN_HITS: AtomicU64 = AtomicU64::new(0);
+static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+fn opt_fence_wait_enabled() -> bool {
+    match std::env::var("ROCKSTCHE_OPT_FENCE_WAIT").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+        _ => true,
+    }
+}
+
+/// Installs the native WaitOnAddress fence wait on the supported retail build
+/// unless disabled via `ROCKSTCHE_OPT_FENCE_WAIT=0` (`rockstchecity/rockstche#4477`).
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    // The title's recursive locks also wait when GPU fence detours are off.
+    watchdog_lock::install(blake3_hex, base);
+    watchdog_table::install(blake3_hex, base);
+    // Cache the switch before title threads run, even with the detour off.
+    #[cfg(feature = "diagnostics")]
+    rockstche_gpu::fence::waits::enabled();
+    if !opt_fence_wait_enabled() {
+        return;
+    }
+    let Some(hook) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+        tracing::debug!("hook: fence wait is unavailable for this build");
+        return;
+    };
+    DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    let f = hook.wait;
+    // SAFETY: this build's entry and signature are known, and the title
+    // has not started yet.
+    match unsafe {
+        rockstche_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            fence_wait_detour as *const () as usize,
+            &FENCE_WAIT_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!("hook: installed title fence wait (WaitOnAddress)"),
+        Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
+    }
+}
+
+const WATCHDOG_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+mod watchdog_table;
+mod stream_speed;
+
+/// #1889: the worker at +0x27efac enters the title's recursive lock. Its
+/// contended path at +0xa7c3ee loops immediately when +0x6180 cannot retain
+/// a semaphore slot. A failed compare normally updates the caller's snapshot
+/// and the loop makes progress. An unchanged, unavailable slot can burn a
+/// whole processor until the watchdog fires. Back off only in that case.
+/// This cannot repair a stale object or replace a missing unlock.
+mod watchdog_lock {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    const CALL: usize = 0xA7_C3EE;
+    const WAIT: usize = 0x6180;
+    const ORIGINAL: [u8; 5] = [0xE8, 0x8D, 0x9D, 0x58, 0xFF];
+    type Wait = unsafe extern "system" fn(usize, u32, *mut u64) -> u8;
+    static WAIT_FN: OnceLock<Wait> = OnceLock::new();
+
+    pub(super) fn install(hash: &str, base: usize) {
+        if !std::env::var("ROCKSTCHE_TITLE_WATCHDOG").is_ok_and(|s| s.trim() == "lock-retry") {
+            return;
+        }
+        if !super::WATCHDOG_BUILD.eq_ignore_ascii_case(hash) {
+            tracing::warn!("hook: lock retry unavailable for this build");
+            return;
+        }
+        // SAFETY: this exact image is mapped before title execution. The
+        // caller passes the semaphore, a count of one and a stack snapshot.
+        let original = unsafe { std::mem::transmute::<usize, Wait>(base + WAIT) };
+        if WAIT_FN.set(original).is_err() {
+            return;
+        }
+        // SAFETY: the loader verifies the direct call and its destination.
+        // No other call to the semaphore helper is redirected.
+        match unsafe { rockstche_loader::call_site(base + CALL, &ORIGINAL, wait as *const () as usize) } {
+            Ok(()) => tracing::info!("hook: recursive lock retry backoff enabled"),
+            Err(error) => tracing::warn!(%error, "hook: lock retry not installed"),
+        }
+    }
+
+    const LIMIT: u32 = 1024;
+
+    #[derive(Clone, Copy, Default)]
+    struct Retries {
+        semaphore: usize,
+        snapshot: u64,
+        repeats: u32,
+    }
+
+    impl Retries {
+        fn pause(&mut self, semaphore: usize, before: u64, after: u64, result: u8) -> bool {
+            // The low seven bits are the slot, 127 requests a new one.
+            if result != 0 || before != after || after & 127 == 127 {
+                self.repeats = 0;
+                return false;
+            }
+            if self.semaphore != semaphore || self.snapshot != after {
+                *self = Self { semaphore, snapshot: after, repeats: 0 };
+            }
+            self.repeats += 1;
+            if self.repeats < LIMIT {
+                return false;
+            }
+            self.repeats = 0;
+            true
+        }
+    }
+
+    unsafe extern "system" fn wait(semaphore: usize, count: u32, snapshot: *mut u64) -> u8 {
+        thread_local! { static RETRIES: Cell<Retries> = Cell::default(); }
+        let original = WAIT_FN.get().expect("published before the call site");
+        // SAFETY: the snapshot belongs to this caller's stack. Only the
+        // original function reads or modifies the shared semaphore.
+        let (before, result, after) = unsafe {
+            let before = snapshot.read();
+            let result = original(semaphore, count, snapshot);
+            (before, result, snapshot.read())
+        };
+        let mut retries = RETRIES.get();
+        let pause = retries.pause(semaphore, before, after, result);
+        RETRIES.set(retries);
+        if pause {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    slot = after & 127,
+                    balance = (after as i64) >> 32,
+                    "watchdog: recursive lock retried {LIMIT} times with unchanged semaphore"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        result
+    }
+
+    #[test]
+    fn wrapper_forwards_the_count_result_and_changed_snapshot() {
+        let rel = i32::from_le_bytes(ORIGINAL[1..].try_into().unwrap());
+        assert_eq!((CALL + 5).wrapping_add_signed(rel as isize), WAIT);
+        unsafe extern "system" fn mock(semaphore: usize, count: u32, word: *mut u64) -> u8 {
+            // SAFETY: the test gives us a writable stack word.
+            unsafe { word.write(semaphore as u64) };
+            count as u8
+        }
+        assert!(WAIT_FN.set(mock).is_ok());
+        let mut word = 7;
+        // SAFETY: the mock accepts these arguments and lives through the test.
+        assert_eq!(unsafe { wait(42, 1, &mut word) }, 1);
+        assert_eq!(word, 42);
+    }
+
+    #[test]
+    fn retries_only_back_off_on_the_same_failed_wait_without_progress() {
+        let mut retries = Retries::default();
+        for _ in 1..LIMIT {
+            assert!(!retries.pause(10, 3, 3, 0));
+        }
+        assert!(retries.pause(10, 3, 3, 0));
+        for (addr, before, after, result) in [
+            (20, 3, 3, 0), (10, 4, 4, 0), (10, 3, 5, 0), (10, 3, 3, 1), (10, 127, 127, 0),
+        ] {
+            retries = Retries::default();
+            for _ in 1..LIMIT {
+                assert!(!retries.pause(10, 3, 3, 0));
+            }
+            assert!(!retries.pause(addr, before, after, result));
+            assert!(!retries.pause(10, 3, 3, 0));
+        }
+    }
+}
+
+/// Detours the title's spatial audio endpoint initializer
+/// (`rockstche_game::hooks::SpatialAudioInit`) to diagnose COM failures on the
+/// default endpoint and fall back to a working spatial render endpoint.
+/// Call before the title runs. Ported from rockstchecity/rockstche v1.3.0 (#3179).
+pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
+    let Some(spec) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init.as_ref()) else {
+        tracing::debug!("hook: none for this build (spatial audio fallback)");
+        return;
+    };
+    // SAFETY: `spec` is looked up by this image's BLAKE3 hash and no title
+    // thread runs yet.
+    match unsafe { rockstche_hle::spatial_fallback::install(base, spec) } {
+        Ok(()) => tracing::info!(
+            "hook: spatial audio initializer at title+{:#x} hooked for COM diagnostics and endpoint fallback",
+            spec.init.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: spatial audio initializer at title+{:#x} not hooked: {e}",
+            spec.init.rva
+        ),
+    }
+}
+
+/// Release the stream manager's lock even when the mixer has no output.
+/// This leaves endpoint selection and the nonzero-output path unchanged.
+///
+/// # Safety
+/// `base` must map the image identified by `blake3_hex` before the title runs.
+pub unsafe fn audio_mix_unlock(blake3_hex: &str, base: usize) {
+    let Some(p) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock) else {
+        tracing::debug!("hook: none for this build (audio mix unlock)");
+        return;
+    };
+    // SAFETY: the caller supplies the idle image for this table. The loader
+    // checks the original branch bytes before changing its displacement.
+    match unsafe { rockstche_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!("hook: audio mix unlocks when it has no output (title+{:#x})", p.rva),
+        Err(e) => tracing::warn!("hook: audio mix unlock at title+{:#x} not patched: {e}", p.rva),
+    }
+}
+
+#[repr(C)]
+struct FenceDesc {
+    context: usize,
+    compare: usize,
+}
+
+/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour` (RockstcheCity #5602).
+/// `fence::set()` wakes waiters immediately via `WakeByAddressAll`, so 25 ms
+/// avoids 1 ms OS timer wakeups on every 16–35 ms GPU-bound frame.
+const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+
+fn fence_reached(observed: u64, expected: u64) -> bool {
+    observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
+    let fallback = || {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
+        // SAFETY: the installed detour saved the original with this ABI.
+        let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+        original(obj, expected, desc, mode);
+    };
+    if obj.is_null() || desc.is_null() {
+        return fallback();
+    }
+    // SAFETY: the title passes a live descriptor for this call.
+    let desc = unsafe { &*desc };
+    if desc.context != 0 || desc.compare != DEFAULT_COMPARE.load(Ordering::Relaxed) {
+        return fallback();
+    }
+    type Address = extern "system" fn(*const c_void) -> u64;
+    // SAFETY: the title's live fence object has an address method at slot 12.
+    let get_address: Address = unsafe {
+        let vtable = *obj.cast::<*const usize>();
+        std::mem::transmute(*vtable.add(0x60 / size_of::<usize>()))
+    };
+    let addr = get_address(obj);
+    if addr == 0 || addr & 7 != 0 {
+        return fallback();
+    }
+    // SAFETY: the fence owns this aligned qword throughout the call.
+    let value = unsafe { &*(addr as *const AtomicU64) };
+    let mut observed = value.load(Ordering::Acquire);
+    if observed == u64::MAX {
+        return fallback();
+    }
+    if fence_reached(observed, expected) {
+        FAST_HITS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    // One sample across wakes and retries, excluding spins and the original call.
+    #[cfg(feature = "diagnostics")]
+    let finish_wait = rockstche_gpu::fence::waits::start_title();
+    loop {
+        // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
+        let woken = unsafe {
+            rockstche_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
+        };
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            #[cfg(feature = "diagnostics")]
+            finish_wait();
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            #[cfg(feature = "diagnostics")]
+            finish_wait();
+            let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
+            let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
+            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
+                tracing::info!(
+                    fast_hits = FAST_HITS.load(Ordering::Relaxed),
+                    spin_hits = SPIN_HITS.load(Ordering::Relaxed),
+                    wake_hits = WAKE_HITS.load(Ordering::Relaxed),
+                    timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
+                    timeouts = TIMEOUTS.load(Ordering::Relaxed),
+                    fallbacks = FALLBACKS.load(Ordering::Relaxed),
+                    "hook: title fence wait counters"
+                );
+            }
+            return;
+        }
+        if !woken {
+            TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -37,157 +365,6 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
         "hook: {placed} of {} constant buffer uploads allocate on 256 bytes of the transient pool (bound in place)",
         hooks.constant_alignments.len()
     );
-}
-
-/// Whether the title is in its mode without an audio output, as the last
-/// [`audio_output_mode`] saw it.
-static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
-/// gives up on an audio output, and when it has one again after that.
-unsafe extern "C" fn audio_output_mode(regs: *mut rockstche_loader::callhook::Regs) {
-    // SAFETY: the thunk passes its saved registers.
-    let on = unsafe { (*regs).rdx } & 0xFF != 0;
-    let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
-    if on && !was {
-        tracing::warn!(
-            "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
-        );
-    } else if !on && was {
-        tracing::info!("audio: the title has an output again");
-    }
-}
-
-/// Points the early return of the title's audio mix, taken when it has no
-/// output stream, at the function's own exit that gives the stream
-/// manager's lock back, and says when the title runs without an output
-/// (`rockstche_game::hooks::AudioMixUnlock`), if it is a build we have them
-/// for. Without the first, once the title's setup of the playback device
-/// has failed the audio thread waits for the lock forever and the title
-/// breaks when an effect command buffer is full. Call before the title
-/// runs.
-pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
-    let Some(p) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock.as_ref()) else {
-        tracing::warn!(
-            "hook: none for this build (audio mix lock): without a playback device the title's audio stalls and it breaks"
-        );
-        return;
-    };
-    let f = &p.no_output;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet; `hook_entry` checks the prologue,
-    // which is whole instructions without a relative operand.
-    if let Err(e) = unsafe { rockstche_loader::callhook::hook_entry(base + f.rva, f.entry, audio_output_mode) } {
-        tracing::warn!("hook: audio output mode not watched: {e}");
-    }
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`; a read of its code.
-    let tail = unsafe { std::slice::from_raw_parts((base + p.tail) as *const u8, p.tail_bytes.len()) };
-    if tail != p.tail_bytes {
-        tracing::warn!(
-            "hook: audio mix lock not patched: the unlocking exit at title+{:#x} is {tail:02x?}, expected {:02x?}",
-            p.tail,
-            p.tail_bytes
-        );
-        return;
-    }
-    let Some(new) = p.patched() else {
-        tracing::warn!("hook: audio mix lock not patched: the unlocking exit is out of a jump's reach");
-        return;
-    };
-    // SAFETY: as above, and no title code runs yet; a `je rel32` becomes
-    // one of the same length to another exit of the same function.
-    match unsafe { rockstche_loader::patch(base + p.rva, &p.bytes, &new) } {
-        Ok(()) => tracing::debug!("hook: the audio mix gives the stream lock back when it has no output stream"),
-        Err(e) => tracing::warn!("hook: audio mix lock at title+{:#x} not patched: {e}", p.rva),
-    }
-}
-
-/// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
-/// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
-/// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
-/// remain unused in this pool (Issues #7 & #14).
-pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
-    let surface_64k = |sw: u32, sh: u32| -> u64 {
-        u64::from(sw.div_ceil(128)) * u64::from(sh.div_ceil(128)) * 65_536
-    };
-    let total = surface_64k(3840, 2160) * 2 + surface_64k(w, h) * 2;
-    total.next_multiple_of(2 << 20) as u32
-}
-
-/// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
-/// pool sizes in the retail build when a custom output resolution is requested,
-/// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
-pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
-    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-    const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
-    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
-    if blake3_hex != RETAIL_BUILD {
-        return;
-    }
-    // Non-16:9 ultrawide output (e.g. 3440x1440): apply Hor+ display mode,
-    // aspect ratio, pool-check, UI-root scaling, and pause-map cursor patches.
-    // Series X's 64 MiB pool holds two ultrawide targets as they are. Series S's
-    // 82 MiB holds its two 4K legacy surfaces and two 1080p targets, not two
-    // ultrawide ones (3440x1440: 2 x 21 MiB more, the title stops with int3 at
-    // System Init, issues 565 and 642): on S the pool grows below, as for any size.
-    if crate::ultrawide::is_non_16_9(w, h) {
-        crate::ultrawide::apply(base, series_s, (w, h));
-        if !series_s {
-            return;
-        }
-    }
-    // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
-    if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
-        return;
-    }
-    let pool = ui_pool_bytes_for(w, h);
-    let bytes = pool.to_le_bytes();
-    let (rva, expected, replacement) = if series_s {
-        (
-            UI_POOL_S,
-            [0xB8, 0x00, 0x00, 0x20, 0x05],
-            [0xB8, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
-    } else {
-        (
-            UI_POOL_X,
-            [0xB9, 0x00, 0x00, 0x00, 0x04],
-            [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
-    };
-    // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
-    match unsafe { rockstche_loader::patch(base + rva, &expected, &replacement) } {
-        Ok(()) => {
-            tracing::info!(
-                width = w,
-                height = h,
-                pool_mb = pool >> 20,
-                "hook: UI memory pool patched for custom resolution"
-            );
-            println!(
-                "resolution     UI memory pool adjusted to {} MiB for {w}x{h}",
-                pool >> 20
-            );
-        }
-        Err(e) => {
-            tracing::warn!("hook: UI pool at title+{rva:#x} not patched: {e}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod ui_pool_tests {
-    use super::ui_pool_bytes_for;
-
-    #[test]
-    fn ui_pool_matches_known_console_and_1440p_sizes() {
-        assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
-        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact an earlier fork 1440p)
-        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact an earlier fork 4K S)
-        assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
-        assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
-    }
 }
 
 /// The write-combined heap's size given to the title in place of the
@@ -240,61 +417,26 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
 /// of pages, so the table moves to memory of ours near the image and the
 /// four instructions that address it are aimed there; without that the
 /// pool keeps the console's size. Call before the title runs.
-/// `slot_ensure` as it was, and the title's lock functions and the range
-/// allocator's lock token, as addresses (`rockstche_game::hooks::RangeAllocator`).
-static SLOT_ENSURE: AtomicUsize = AtomicUsize::new(0);
-static RANGE_LOCK: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
-
-/// In place of `slot_ensure(owner, size, slot)`: the function, with the range
-/// allocator's lock held from its unlocked size check to its last allocation, so
-/// two workers cannot both allocate a slot's live node. The lock is the title's
-/// own and recursive: the frees and allocations inside take it again as they did.
-extern "system" fn slot_ensuring(owner: u64, size: u64, slot: u64) -> u64 {
-    let [lock_fn, unlock_fn, lock] = [0, 1, 2].map(|i| RANGE_LOCK[i].load(Ordering::Acquire));
-    // SAFETY: the title's function as it was and its lock functions, whose
-    // addresses were stored before the detour was placed; the registers reach
-    // the function as its caller set them.
-    unsafe {
-        let original: extern "system" fn(u64, u64, u64) -> u64 = std::mem::transmute(SLOT_ENSURE.load(Ordering::Acquire));
-        let enter: extern "system" fn(usize) = std::mem::transmute(lock_fn);
-        let leave: extern "system" fn(usize) = std::mem::transmute(unlock_fn);
-        enter(lock);
-        let result = original(owner, size, slot);
-        leave(lock);
-        result
-    }
-}
-
-/// Detours the title's `slot_ensure` in the image at `base` to run under its
-/// range allocator's lock, if it is a build we have the offsets for
-/// (`rockstche_game::hooks::RangeAllocator`). Without it two workers can link one
-/// node twice, and the title hangs minutes to hours into play at a busy place
-/// and ends at its watchdog. Call before the title runs.
-pub fn range_allocator(blake3_hex: &str, base: usize) {
-    let Some(r) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator) else {
-        tracing::warn!("hook: none for this build (range allocator): its race can hang the title");
-        return;
-    };
-    for (i, rva) in [r.lock_fn, r.unlock_fn, r.lock].into_iter().enumerate() {
-        RANGE_LOCK[i].store(base + rva, Ordering::Release);
-    }
-    let f = r.slot_ensure;
-    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
-    // `detour` compares the entry's bytes; no title code runs yet.
-    match unsafe {
-        rockstche_loader::detour(base + f.rva, f.entry, f.rip_relative, slot_ensuring as *const () as usize, &SLOT_ENSURE)
-    } {
-        Ok(()) => tracing::info!("hook: range allocator's slot_ensure at title+{:#x} runs under its lock", f.rva),
-        Err(e) => tracing::warn!("hook: range allocator's slot_ensure at title+{:#x} not placed: {e}; its race can hang the title", f.rva),
-    }
-}
-
 pub fn capacities(blake3_hex: &str, base: usize) {
     let Some(c) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
         return;
     };
     rockstche_hle::title_wc_heap(base + c.wc_heap_allocator);
+    install_wc_demand(c, base);
+    let target = crate::mods::ultrawide_target();
+    // Native and oversized ini runs can write these same capacity sites.
+    // Settle those before touching any site. A rejected patch falls back
+    // to the ordinary title path, a successful one owns all three pools.
+    if target.is_some_and(|t| !t.hosted) && rockstche_ultrawide::settle() {
+        tracing::info!("hook: VI-Ultrawide owns the render pools and back-buffer budget");
+        return;
+    }
+    let enlarged = enlarge_render_pools(c, base);
+    backbuffer_budget(c, base, enlarged, target.filter(|t| t.hosted));
+}
+
+fn install_wc_demand(c: &rockstche_game::hooks::Capacities, base: usize) {
     // The heap committed as it is used: both entries hooked, or the heap
     // stays the title's own commit (at the size patched below).
     let entries = [
@@ -326,6 +468,11 @@ pub fn capacities(blake3_hex: &str, base: usize) {
             }
         }
     }
+}
+
+/// Only a complete set of checked patches qualifies for Series S DLAA.
+/// Back buffers still need their own budget if any of these steps fail.
+fn enlarge_render_pools(c: &rockstche_game::hooks::Capacities, base: usize) -> bool {
     // SAFETY (every patch below): the table is for this exact image (its
     // hash), mapped at `base`; each patch replaces bytes it compares
     // first with as many, and no title code runs yet.
@@ -351,7 +498,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         Ok(table) => table,
         Err(e) => {
             tracing::warn!("hook: alias pool not enlarged: {e}");
-            return;
+            return false;
         }
     };
     // An instruction that addresses the table, aimed at `to`.
@@ -383,7 +530,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
                 let _ = unsafe { rockstche_loader::patch(base + rva, &new, &old) };
             }
         }
-        return;
+        return false;
     }
     let pages = c
         .alias_pages
@@ -411,6 +558,263 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         ALIAS_PAGES as usize >> 4,
         c.alias_pages.len()
     );
+    heap == c.wc_heap.len() && pages == c.alias_pages.len()
+}
+
+/// The budget of the block the title's back buffers are carved from, sized
+/// for this run's output. `tex_backbuffers_create_q`
+/// (title+0x247AD10; once, from the render thread's device init) hands a
+/// budget by console class to an allocation hook, which takes one block of
+/// that size and carves every back buffer from it; the title then breaks
+/// unless under 2 MiB of the block is left. So the budget is the use
+/// rounded up to 2 MiB, not a most: the stock Series X one (two 4K
+/// buffers) starts at no other output, and the stock Series S one (a
+/// 1080p set and the UI plane's 4K set) not at 4K, where the UI plane is
+/// off (issue: Series S with the 4K output a Series X run saved asserted
+/// at title+0x247AF2D).
+///
+/// Each set has two RGBA8 buffers in 128x128 tiles of 64 KiB. The title
+/// uses a 4K UI plane below 4K and none at 4K, unless asked
+/// (`rockstche_game::settings::plane_at_4k`). With VI-Ultrawide applied the UI can
+/// have its own scale, and the leftover check is disabled.
+fn backbuffer_budget(
+    c: &rockstche_game::hooks::Capacities,
+    base: usize,
+    enlarged: bool,
+    target: Option<crate::mods::UltrawideTarget>,
+) {
+    let sites = c.backbuffer_budget;
+    let early = budget_now(rockstche_hle::settings::output_size())
+        .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, None)));
+    // The first settings apply settles any pending resolution. Patch each
+    // site once and only certify the actual output for Series S DLAA.
+    rockstche_hle::settings::on_output(move |w, h| {
+        let valid_output = w != 0 && h != 0;
+        let ((w, h), ui) = backbuffer_target((w, h), target, rockstche_ultrawide::settle);
+        crate::evidence::startup_output(w, h);
+        let ready = match early {
+            Some((size, patched)) => patched && size == (w, h),
+            None => patch_backbuffer_budget(&sites, base, w, h, ui),
+        };
+        if enlarged && ready {
+            rockstche_hle::dlss::render_pools_ready(w, h);
+        }
+        approved_ui_plane(
+            ui,
+            valid_output && ready && enlarged && early.is_none(),
+            rockstche_gpu::console::current(),
+            rockstche_ultrawide::enable_ui_plane,
+        )
+    });
+}
+
+// Only a settled hosted target has a UI extent. The map stubs and the
+// title must agree on that extent before the title creates its buffers.
+fn approved_ui_plane(
+    ui: Option<(u32, u32)>,
+    budget_ready: bool,
+    console: rockstche_gpu::console::Console,
+    enable: impl FnOnce() -> bool,
+) -> Option<(u32, u32)> {
+    let size = ui?;
+    (budget_ready && console == rockstche_gpu::console::Console::SeriesX && enable()).then_some(size)
+}
+
+/// A listed environment size always takes precedence over the Ultrawide
+/// toggle. Auto has no environment size and waits for the actual output.
+fn budget_now(output: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    output.filter(|&(w, h)| rockstche_game::settings::title_lists(w, h))
+}
+
+fn backbuffer_target(
+    title: (u32, u32),
+    pending: Option<crate::mods::UltrawideTarget>,
+    settle: impl FnOnce() -> bool,
+) -> ((u32, u32), Option<(u32, u32)>) {
+    match pending {
+        Some(target) if settle() => (target.output, Some(target.ui)),
+        _ => (title, None),
+    }
+}
+
+fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>, plane_at_4k: bool) -> Option<u32> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
+    let ui_plane = if ui.is_none() && (w, h) == (3840, 2160) && !plane_at_4k {
+        0
+    } else {
+        let (ui_w, ui_h) = ui.unwrap_or_else(|| rockstche_game::settings::ui_plane(w, h));
+        2 * surface(ui_w, ui_h)
+    };
+    u32::try_from((ui_plane + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
+}
+
+/// The back-buffer block's budget patched for a `w` x `h` output, once a run.
+fn patch_backbuffer_budget(
+    sites: &[(usize, u8, u32); 2],
+    base: usize,
+    w: u32,
+    h: u32,
+    ui: Option<(u32, u32)>,
+) -> bool {
+    let Some(size) = backbuffer_budget_for(w, h, ui, rockstche_game::settings::plane_at_4k()) else { return false };
+    let mut patched = 0;
+    for &(rva, opcode, stock) in sites {
+        let code = |n: u32| {
+            let mut code = [opcode; 5];
+            code[1..].copy_from_slice(&n.to_le_bytes());
+            code
+        };
+        // SAFETY: the table is for this exact image, mapped at `base`; the
+        // stock bytes are compared before the write; the back buffers'
+        // creation, the only code that runs these, has not run yet.
+        match unsafe { rockstche_loader::patch(base + rva, &code(stock), &code(size)) } {
+            Ok(()) => patched += 1,
+            Err(e) => tracing::warn!("hook: back-buffer budget at title+{rva:#x} not patched: {e}"),
+        }
+    }
+    tracing::info!(ultrawide_ui = ?ui, "hook: back-buffer block of {size:#x} bytes for a {w}x{h} output, {patched} of 2 budgets patched");
+    patched == sites.len()
+}
+
+type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
+type RangeLockFn = unsafe extern "system" fn(usize);
+
+static SLOT_ENSURE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static RANGE_ALLOCATOR: std::sync::OnceLock<RangeAllocatorHook> = std::sync::OnceLock::new();
+
+struct RangeAllocatorHook {
+    object: usize,
+    lock: RangeLockFn,
+    unlock: RangeLockFn,
+    capacity: usize,
+    watermark: usize,
+    head_a: usize,
+    head_b: usize,
+    logged: AtomicBool,
+}
+
+impl RangeAllocatorHook {
+    /// The four free/alloc helpers take this same owner-counted lock. Holding
+    /// it across the original call also covers the initial size reads and the
+    /// tail call that consumes the slot. As in the helpers, the title must
+    /// return normally for the matching unlock to run.
+    unsafe fn ensure(&self, original: SlotEnsureFn, this: usize, size: u32, slot: usize) -> usize {
+        // SAFETY: the caller supplies the original arguments and the mapped
+        // allocator's functions, lock object and aligned globals. Snapshot
+        // under the lock, but leave all logging until after the unlock.
+        let (out, geometry) = unsafe {
+            (self.lock)(self.object);
+            let geometry = if self.logged.load(Ordering::Relaxed) {
+                None
+            } else {
+                self.logged.store(true, Ordering::Relaxed);
+                Some((
+                    (self.capacity as *const u32).read_volatile(),
+                    (self.watermark as *const u16).read_volatile(),
+                    (self.head_a as *const u16).read_volatile(),
+                    (self.head_b as *const u16).read_volatile(),
+                ))
+            };
+            let out = original(this, size, slot);
+            (self.unlock)(self.object);
+            (out, geometry)
+        };
+        if let Some((capacity, watermark, head_a, head_b)) = geometry {
+            if u32::from(head_a) + 2 == capacity && u32::from(head_b) + 1 == capacity {
+                tracing::info!(capacity, watermark, head_a, head_b, "hook: range allocator geometry");
+            } else {
+                tracing::warn!(capacity, watermark, head_a, head_b, "hook: unexpected range allocator list heads");
+            }
+        }
+        out
+    }
+}
+
+unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize) -> usize {
+    let hook = RANGE_ALLOCATOR.get().expect("set before placing the slot detour");
+    // SAFETY: the loader publishes the displaced entry before enabling the
+    // detour. The caller is the title's slot ensure caller on this build.
+    unsafe {
+        let original = std::mem::transmute::<usize, SlotEnsureFn>(
+            SLOT_ENSURE_ORIGINAL.load(Ordering::Acquire),
+        );
+        hook.ensure(original, this, size, slot)
+    }
+}
+
+/// Serialize slot changes and reject the -1 link in the free-node test (#344). Adapted from
+/// another port of the same code, GPL-3 (see ORIGENS.md). ROCKSTCHE ports by Kal0s-design and
+/// rinsrevenge.
+///
+/// # Safety
+/// `base` must map the image identified by `blake3_hex` for the lifetime
+/// of the title. Install before any thread can execute the patched code.
+pub unsafe fn range_allocator(blake3_hex: &str, base: usize) {
+    let Some(r) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator) else {
+        tracing::debug!("hook: range allocator unavailable for this build");
+        return;
+    };
+    let f = r.slot_ensure;
+    let p = r.is_free_node_head;
+    // Check both sites and the native lock functions before enabling either
+    // change. The loader also compares the displaced bytes at each write.
+    for (rva, expected) in [
+        (f.rva, f.entry),
+        (p.rva, p.old),
+        (r.lock.rva, r.lock.entry),
+        (r.unlock.rva, r.unlock.entry),
+    ] {
+        // SAFETY: mapped code for this exact hash, before the title runs.
+        let actual =
+            unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
+        if actual != expected {
+            tracing::warn!("hook: range allocator code mismatch at title+{rva:#x}, skipping both hooks");
+            return;
+        }
+    }
+    // SAFETY: verified entry points for the title's recursive lock operations.
+    let (lock, unlock) = unsafe {
+        (
+            std::mem::transmute::<usize, RangeLockFn>(base + r.lock.rva),
+            std::mem::transmute::<usize, RangeLockFn>(base + r.unlock.rva),
+        )
+    };
+    let hook = RangeAllocatorHook {
+        object: base + r.lock_object,
+        lock,
+        unlock,
+        capacity: base + r.capacity,
+        watermark: base + r.watermark,
+        head_a: base + r.head_a,
+        head_b: base + r.head_b,
+        logged: AtomicBool::new(false),
+    };
+    if RANGE_ALLOCATOR.set(hook).is_err() {
+        tracing::warn!("hook: range allocator already initialized");
+        return;
+    }
+    // SAFETY: whole instructions with no relative operands or branch targets.
+    // No title thread runs until after the detour and patch are installed.
+    if let Err(error) = unsafe {
+        rockstche_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            slot_ensure_locked as *const () as usize,
+            &SLOT_ENSURE_ORIGINAL,
+        )
+    } {
+        tracing::warn!(%error, "hook: range allocator slot detour failed, skipping both hooks");
+        return;
+    }
+    // SAFETY: same mapped image, same-length compare and conditional branch.
+    match unsafe { rockstche_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!("hook: range allocator slot lock and free-node guard installed"),
+        Err(error) => tracing::warn!(%error, "hook: range allocator slot lock installed, free-node guard failed"),
+    }
 }
 
 /// The title's functions as they were, for the detours below, and where
@@ -818,8 +1222,8 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
 /// image whose entries are not the code the table names, is an error that
 /// stops the run. Call before the title runs, and before
 /// [`streamed_final`], which follows it.
-/// `budget`: the pool budget the launch asked for in the title's place, in
-/// bytes (`rockstche_gpu::pager`, `lower_budget`).
+/// `budget`: the category-scaling target the launch asked for, in bytes
+/// (`rockstche_gpu::pager`). The native total pool is preserved for required loads.
 pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Result<(), String> {
     let Some(p) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_pager) else {
         return Err("no table of the streaming pager's entry points for this build (stream pager): the layer serves \
@@ -888,35 +1292,50 @@ static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
 static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
 static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
 
-/// In place of the title's call of a render phase: the same call, with the
-/// phase named to the layer for as long as it records
-/// (`rockstche_hle::cardzones::title_records`), and a zone on this thread.
+/// Both serial and parallel recording go through here. Raise priority only
+/// for the call itself when requested, leaving deferred replay workers alone.
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
+    let record = || rockstche_hle::modules::placement::with_recording_priority(|| original(phase));
+    if !rockstche_tracy::ON {
+        return record();
+    }
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = rockstche_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = rockstche_hle::cardzones::title_records(names.map(|n| n.0));
-    let result = original(phase);
+    let result = record();
     rockstche_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// Install the phase hook for profiling or opt-in recording priority.
+/// Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !rockstche_tracy::ON {
+    let priority = rockstche_hle::modules::placement::recording_priority_enabled();
+    if !rockstche_tracy::ON && !priority {
         return;
     }
-    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
     let Some(phases) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
-        tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
+        tracing::warn!(priority, "hook: no render phase hook for this build");
         return;
     };
+    if rockstche_tracy::ON {
+        name_phases(phases);
+    }
+    let f = phases.invoke;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { rockstche_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
+        Ok(()) => tracing::info!(priority, "hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
+        Err(e) => tracing::warn!(priority, "hook: frame_render_phase_invoke at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+/// Group profiler zones by the title's render phase.
+fn name_phases(phases: rockstche_game::hooks::RenderPhases) {
     PHASE_ID.store(phases.id, Ordering::Relaxed);
     let _ = PHASE_NAMES.set(
         (0..256u32)
@@ -930,13 +1349,6 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
             })
             .collect(),
     );
-    let f = phases.invoke;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet.
-    match unsafe { rockstche_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
-        Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
-    }
 }
 
 /// `frame_render_phases_create` as it was.
@@ -949,9 +1361,11 @@ static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
-    let result = original();
-    rockstche_hle::modules::d3d12x::wait_until_all_made();
-    result
+    rockstche_gpu::pipeline::with_render_phase_preloads(|| {
+        let result = original();
+        rockstche_hle::modules::d3d12x::wait_until_all_made();
+        result
+    })
 }
 
 /// Detours the routine that builds the title's render phases in the image
@@ -967,7 +1381,11 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { rockstche_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva),
+        Ok(()) => {
+            // Only a successfully installed loading barrier can replace the menu input hold.
+            rockstche_gpu::pipeline::render_phase_wait_installed();
+            tracing::info!("pipelines: menu input enabled during startup, waiting at render phases");
+        }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
 }
@@ -981,16 +1399,19 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 /// simulation's end (`rockstche_gpu::reflex`).
 ///
 /// Anti-Lag 2 goes first, as the SDK asks for its `Update` immediately
-/// before the input is read. The two are never on together on one card (a
-/// card has NVAPI's driver or AMD's, not both), but the order stays fixed
-/// for the day one does.
+/// before the input is read.
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
-    #[cfg(windows)]
+    #[cfg(feature = "diagnostics")]
+    rockstche_gpu::ticks::entered();
     rockstche_hle::antilag::tick_start();
     rockstche_hle::reflex::tick_begin();
+    #[cfg(feature = "diagnostics")]
+    rockstche_gpu::ticks::calling();
     let result = original(state);
+    #[cfg(feature = "diagnostics")]
+    rockstche_gpu::ticks::returned();
     rockstche_hle::reflex::tick_end();
     result
 }
@@ -1008,6 +1429,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     rockstche_hle::reflex::frame_posted(token);
     rockstche_hle::dlss::render_frame_begins();
+    stream_speed::frame();
     original(token)
 }
 
@@ -1036,6 +1458,10 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         match unsafe { rockstche_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
             Ok(()) => {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
+                #[cfg(feature = "diagnostics")]
+                if std::ptr::eq(original, &INGAME_TICK) {
+                    rockstche_gpu::ticks::configure();
+                }
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     rockstche_hle::dlss::render_thread_hooked();
                 }
@@ -1045,73 +1471,202 @@ pub fn reflex(blake3_hex: &str, base: usize) {
     }
 }
 
-/// The two functions that bind a global block's shared table, as they
-/// were; where the title's byte per block is and how many blocks there are;
-/// the lock one thread holds while a block's table is rewritten; first
-/// binds that took the lock, and those of them that found another thread
-/// holding it.
+/// Graphics and compute share one written byte per block, cleared by the
+/// title between frames when recording is quiescent (GlobalTables).
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+#[repr(align(64))]
+struct BlockGate(std::sync::RwLock<()>);
+
+pub(crate) struct GlobalTableGate {
+    // A setter can bind other blocks and acquire several thin-list table
+    // locks in arbitrary order. Only one outer rewrite may do that at once.
+    writer: std::sync::Mutex<()>,
+    blocks: [BlockGate; 64],
 }
 
-/// In place of `desc_global_table_bind_gfx_q(context, block)` and
-/// `desc_global_table_bind_compute_q(context, block)`: the function, with
-/// one thread at a time in it while the block's byte says its table is not
-/// written this frame. The first thread rewrites the table and sets the
-/// byte; the others wait, find the byte set and bind the address alone, so
-/// no thread rewrites a table that another already records draws from
-/// (`rockstche_game::hooks::GlobalTables`). A bind that finds the byte set
-/// takes no lock: the byte is set after the last entry is written.
-///
-/// The title takes no lock here: two threads that find the byte clear both
-/// rewrite the table, and a rewrite first writes the entry of the render
-/// slot's state as the null view and then puts a view of a fresh copy
-/// there. The console's card reads the entries when the lists run, after
-/// every rewrite; the layer reads them as each draw is recorded
-/// (`rockstche_gpu` `table_lists`), where a draw on one thread met another
-/// thread's rewrite and read that entry as null for one frame.
+static GLOBAL_TABLE_GATE: GlobalTableGate = GlobalTableGate::new();
+thread_local! {
+    /// Stripes this setter already holds exclusively, including its parents.
+    static GLOBAL_TABLE_INSIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The block [`global_table_sets`] watches here, and its writes so far.
+    static GLOBAL_TABLE_SETS: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((usize::MAX, 0)) };
+}
+
+impl GlobalTableGate {
+    pub(crate) const fn new() -> Self {
+        Self {
+            writer: std::sync::Mutex::new(()),
+            blocks: [const { BlockGate(std::sync::RwLock::new(())) }; 64],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bind<D, R>(
+        &self,
+        index: usize,
+        written: impl Fn() -> bool,
+        drain: impl FnOnce() -> D,
+        bind: impl FnOnce() -> R,
+    ) -> R {
+        let stripe = index % self.blocks.len();
+        let gate = &self.blocks[stripe].0;
+        let bit = 1u64 << stripe;
+        let inside = GLOBAL_TABLE_INSIDE.get();
+        if inside & bit != 0 {
+            return bind();
+        }
+        // A setter can set the byte before returning. Its write unlock
+        // publishes the table to this read lock. Never cache a
+        // positive result across calls: the same byte is reused every frame.
+        // Once set it stays set until the title drains recording, so the
+        // address-only bind itself needs neither lock.
+        let probe = gate.read().unwrap_or_else(|e| e.into_inner());
+        let ready = written();
+        drop(probe);
+        if ready {
+            return bind();
+        }
+
+        // Never wait for the writer while holding a stripe: the current
+        // setter may need that stripe recursively. Recheck under the writer
+        // before draining, and release it before a losing caller binds.
+        let writer = (inside == 0).then(|| self.writer.lock().unwrap_or_else(|e| e.into_inner()));
+        if written() {
+            drop(writer);
+            return bind();
+        }
+        let exclusive = gate.write().unwrap_or_else(|e| e.into_inner());
+        let drained = writer.as_ref().map(|_| drain());
+        let (watched, sets) = GLOBAL_TABLE_SETS.get();
+        if watched == index {
+            GLOBAL_TABLE_SETS.set((watched, sets + 1));
+        }
+        GLOBAL_TABLE_INSIDE.set(inside | bit);
+        let result = bind();
+        GLOBAL_TABLE_INSIDE.set(inside);
+        drop(drained);
+        drop(exclusive);
+        drop(writer);
+        result
+    }
+}
+
+/// Runs `run` and counts how often this thread wrote global block `index`'s
+/// table in it. For profiling. With only one bind function hooked, every
+/// bind counts.
+pub(crate) fn global_table_sets<R>(index: usize, run: impl FnOnce() -> R) -> (R, u32) {
+    let outer = GLOBAL_TABLE_SETS.replace((index, 0));
+    let result = run();
+    (result, GLOBAL_TABLE_SETS.replace(outer).1)
+}
+
+/// First bind rewrites the shared table. A concurrent rewrite can briefly
+/// expose a null view to a draw being translated on another thread.
 fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     // SAFETY: the function as it was, two integer arguments.
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
-        return original(context, block);
-    }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-            if waited.is_power_of_two() {
-                tracing::debug!(
-                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                     first binds",
-                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+    GLOBAL_TABLE_GATE.bind(
+        index,
+        || {
+            index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Acquire)
+                // SAFETY: this build's byte per block, protected against
+                // both bind functions by the stripe or the writer lock.
+                // The title clears the byte between frames, so read it anew on each check.
+                && unsafe {
+                    let address = GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index;
+                    (address as *const u8).read_volatile()
+                } & 1 != 0
+        },
+        rockstche_hle::thin_drain,
+        || original(context, block),
+    )
+}
+
+#[cfg(test)]
+mod global_table_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn six_binders_publish_once_per_reset_even_when_the_byte_repeats() {
+        let gate = GlobalTableGate::new();
+        let barrier = Barrier::new(6);
+        let written = AtomicBool::new(false);
+        let payload = AtomicUsize::new(0);
+        let drains = AtomicUsize::new(0);
+        let failures = AtomicUsize::new(0);
+        let run = |worker| {
+            for frame in 1..=128 {
+                barrier.wait();
+                if worker == 0 {
+                    written.store(false, Ordering::Relaxed);
+                    payload.store(0, Ordering::Relaxed);
+                }
+                barrier.wait();
+                let seen = gate.bind(
+                    61,
+                    || written.load(Ordering::Relaxed),
+                    || drains.fetch_add(1, Ordering::Relaxed),
+                    || {
+                        if !written.load(Ordering::Relaxed) {
+                            written.store(true, Ordering::Relaxed);
+                            std::thread::yield_now();
+                            payload.store(frame, Ordering::Relaxed);
+                        }
+                        payload.load(Ordering::Relaxed)
+                    },
                 );
+                if seen != frame {
+                    failures.fetch_add(1, Ordering::Relaxed);
+                }
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-        }
-    };
-    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    // With list calls written down (`ROCKSTCHE_DEFER_LISTS`), what was handed
-    // over before the rewrite is translated first.
-    let drained = rockstche_hle::thin_drain();
-    GLOBAL_TABLE_INSIDE.set(true);
-    let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
-    drop(drained);
-    drop(held);
-    result
+        };
+        std::thread::scope(|scope| {
+            for worker in 0..6 {
+                scope.spawn(move || run(worker));
+            }
+        });
+        assert_eq!(failures.load(Ordering::Relaxed), 0);
+        assert_eq!(drains.load(Ordering::Relaxed), 128);
+    }
+
+    #[test]
+    fn nested_rewrite_covers_both_stripes_and_leaves_other_blocks_available() {
+        let gate = GlobalTableGate::new();
+        let never_drain = || panic!("unexpected second drain");
+        gate.bind(1, || false, || (), || {
+            gate.bind(2, || false, never_drain, || {
+                assert!(gate.blocks[1].0.try_read().is_err());
+                assert!(gate.blocks[2].0.try_read().is_err());
+                gate.bind(1, || panic!("already held"), never_drain, || ());
+                std::thread::scope(|scope| {
+                    scope.spawn(|| gate.bind(3, || true, never_drain, || {
+                        assert!(gate.writer.try_lock().is_err());
+                        assert!(gate.blocks[3].0.try_write().is_ok());
+                    }));
+                });
+            });
+        });
+        assert_eq!(GLOBAL_TABLE_INSIDE.get(), 0);
+        assert!(gate.writer.try_lock().is_ok());
+    }
+
+    #[test]
+    fn losing_binder_rechecks_and_runs_address_only_bind_outside_writer() {
+        let gate = GlobalTableGate::new();
+        let probes = AtomicUsize::new(0);
+        gate.bind(
+            5,
+            || probes.fetch_add(1, Ordering::Relaxed) != 0,
+            || panic!("completed block drained twice"),
+            || assert!(gate.writer.try_lock().is_ok()),
+        );
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+    }
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
@@ -1133,7 +1688,7 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
         return;
     };
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
-    GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
+    let mut complete = true;
     let binds = [
         ("desc_global_table_bind_gfx_q", global_table_bound_gfx as *const () as usize),
         ("desc_global_table_bind_compute_q", global_table_bound_compute as *const () as usize),
@@ -1143,9 +1698,16 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
         // `base`, and no title code runs yet.
         match unsafe { rockstche_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (global tables)", f.rva),
-            Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT} (global tables)", f.rva),
+            Err(e) => {
+                complete = false;
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT} (global tables)", f.rva);
+            }
         }
     }
+    // An unhooked setter does not participate in the stripe protocol.
+    // On partial installation keep the hooked path conservative and
+    // never sample a byte that the other function could write unsynchronized.
+    GLOBAL_TABLE_WRITTEN[1].store(if complete { tables.blocks } else { 0 }, Ordering::Release);
 }
 
 /// The two fill functions as they were (graphics, async compute).
@@ -1535,6 +2097,9 @@ static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 /// its Series S branch (0x40), read after the call (it fills them on first
 /// use), while the settings have DLSS or FSR as the title last took them
 /// (`rockstche_gpu::dlss` `answers`). FidelityFX is then answered by that.
+/// Conversely, when the title picks 7 (Series S's `FFX_FSR4`) while neither
+/// DLSS nor FSR is answering, fall back to 6 (native TAAU) so unsupported
+/// Xbox FSR4 ACO shaders do not fail or stall pipeline compilation.
 extern "system" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
@@ -1542,7 +2107,13 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if picked == 6 && caps & 0x40 != 0 && rockstche_hle::dlss::answers() { 7 } else { picked };
+    let answered = if picked == 6 && caps & 0x40 != 0 && rockstche_hle::dlss::answers() {
+        7
+    } else if picked == 7 && !rockstche_hle::dlss::answers() {
+        6
+    } else {
+        picked
+    };
     rockstche_hle::dlss::mode_picked(picked, answered);
     answered
 }
@@ -1636,18 +2207,21 @@ extern "system" fn reset_sizes() {
 /// In place of `frame_upscaler_fsr_render_size`: the function itself, then
 /// a render size of ours over its results. On a device that is not a
 /// Series S the function gives the output size, which no state of the
-/// title renders at (its own upscaler renders at 0.6667 of the output on
-/// both consoles, its Series S branch here too) and whose render targets
-/// the title's write-combined heap has no room for.
-/// The render size on the path DLSS or FSR answers is the part of the output size
-/// the settings ask for, on the title's grid (`rockstche_gpu::dlss`
-/// `render_size`); the title's own on its consoles is 0.6667, DLSS Quality.
+/// title's own renders at (its own upscaler renders at 0.6667 of the output
+/// on both consoles, its Series S branch here too).
+/// Host sizes follow `rockstche_gpu::dlss::render_size`. Leave both results and
+/// the return value alone when the title handles upscaling.
+/// Series S DLAA is gated on the confirmed render pools and output above.
+/// A break at +0x2219650 can also happen at lower scales (issue #485).
 extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
     type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was.
     let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
-    original(fsr, width, height, out_width, out_height);
+    let result = original(fsr, width, height, out_width, out_height);
+    if !rockstche_hle::dlss::answers() {
+        return result;
+    }
     let (w, h) = rockstche_hle::dlss::render_size(out_width, out_height);
     // SAFETY: the two results the title's function has just written.
     unsafe {
@@ -1655,6 +2229,27 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
         height.write(h);
     }
     h
+}
+
+#[test]
+fn taau_keeps_the_original_render_size_and_return_value() {
+    extern "system" fn original(_: usize, width: *mut i32, height: *mut i32, _: i32, _: i32) -> i32 {
+        // SAFETY: the test passes two live, distinct integers.
+        unsafe {
+            width.write(1280);
+            height.write(720);
+        }
+        42
+    }
+    let previous = FSR_RENDER_SIZE.swap(original as *const () as usize, Ordering::AcqRel);
+    rockstche_hle::dlss::ask_upscaler(Some(rockstche_hle::dlss::OWN));
+    rockstche_hle::dlss::ask_scale(Some(0.5));
+    let (mut w, mut h) = (0, 0);
+    let result = fsr_render_size(0, &mut w, &mut h, 1920, 1080);
+    FSR_RENDER_SIZE.store(previous, Ordering::Release);
+    rockstche_hle::dlss::ask_scale(None);
+    rockstche_hle::dlss::ask_upscaler(None);
+    assert_eq!((result, w, h), (42, 1280, 720));
 }
 
 /// Detours the title's upscaler pick in the image at `base` so that the
@@ -1716,6 +2311,27 @@ pub fn upscaler_mode(base: usize, mode: &rockstche_game::hooks::UpscalerMode) ->
             rockstche_hle::dlss::not_used("a hook of the title's upscaler was not placed");
             false
         }
+    }
+}
+
+/// Detours `frame_upscaler_pick_mode` alone when neither DLSS nor FSR is
+/// active, so Series S (`FFX_FSR4`) falls back cleanly to the title's native
+/// TAAU (6).
+pub fn upscaler_fallback(base: usize, mode: &rockstche_game::hooks::UpscalerMode) {
+    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
+    let f = &mode.pick;
+    let entry = upscaler_mode_picked as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { rockstche_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+        Ok(()) => tracing::debug!(
+            "hook: frame_upscaler_pick_mode at title+{:#x} (Series S TAAU fallback)",
+            f.rva
+        ),
+        Err(e) => tracing::warn!(
+            "upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}",
+            f.rva
+        ),
     }
 }
 
@@ -1831,10 +2447,147 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The setup of the title's reflections as it was.
+static REFLECTION_SETUP: AtomicUsize = AtomicUsize::new(0);
+/// The addresses of the reflections' tile list slots, first list and second.
+static REFLECTION_TILES: std::sync::OnceLock<[(usize, usize); 2]> = std::sync::OnceLock::new();
+/// The second list's own objects while its slots hold the first list's.
+static OWN_TILES: [TileSlots; 2] = [const { [const { AtomicUsize::new(0) }; rockstche_game::hooks::ReflectionTiles::KINDS] }; 2];
+
+type TileSlots = [AtomicUsize; rockstche_game::hooks::ReflectionTiles::KINDS];
+
+/// Runs `setup` with the slots of `second` that hold the object of the same
+/// slot of `first` given back what they held before that, or nothing. An
+/// object of its own that `setup` leaves for the first list's goes to `own`.
+/// How many slots were shared.
+fn with_own_tiles(lists: &[(&TileSlots, &TileSlots, &TileSlots)], setup: impl FnOnce()) -> usize {
+    let each = || lists.iter().flat_map(|&(first, second, own)| first.iter().zip(second).zip(own));
+    let shares = |a: &AtomicUsize, b: &AtomicUsize| {
+        let object = b.load(Ordering::Relaxed);
+        object != 0 && object == a.load(Ordering::Relaxed)
+    };
+    let mut shared = 0;
+    for ((a, b), own) in each() {
+        if shares(a, b) {
+            b.store(own.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+            shared += 1;
+        }
+    }
+    let before: Vec<usize> = each().map(|((_, b), _)| b.load(Ordering::Relaxed)).collect();
+    setup();
+    for (((a, b), own), before) in each().zip(before) {
+        if before != 0 && shares(a, b) {
+            own.store(before, Ordering::Relaxed);
+        }
+    }
+    shared
+}
+
+/// The title makes each tile list from the object its slot holds. A second
+/// list that shared the first one's at the last level would be made from it
+/// too: one buffer for both, or the first list's released under it. At a
+/// level that needs both the passes then read tiles of the other list. So the
+/// second list gets its own object back first. Called by the frame reset and
+/// once by the title's start.
+extern "system" fn reflection_setup(reset: *const c_void) {
+    // SAFETY: the function as it was, with its argument.
+    let original: extern "system" fn(*const c_void) = unsafe { std::mem::transmute(REFLECTION_SETUP.load(Ordering::Acquire)) };
+    let Some(slots) = REFLECTION_TILES.get() else { return original(reset) };
+    // SAFETY: aligned pointer slots in the title's data, `KINDS` of each (the table is for this
+    // image). Nothing draws while the setup, which writes them itself, runs.
+    let at = |address: usize| unsafe { &*(address as *const TileSlots) };
+    let lists = [0, 1].map(|i| (at(slots[i].0), at(slots[i].1), &OWN_TILES[i]));
+    let shared = with_own_tiles(&lists, || original(reset));
+    if shared != 0 {
+        tracing::info!("reflections: {shared} shared tile list slots separated");
+    }
+}
+
+/// Detours the setup of the reflections in the image at `base`, if it is a
+/// build we have it for. Call before the title runs.
+pub fn reflection_tiles(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "reflections can break into squares after global illumination leaves ultra";
+    let Some(tiles) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.reflection_tiles) else {
+        tracing::warn!("hook: none for this build (the reflections' tile lists): {WITHOUT}");
+        return;
+    };
+    let _ = REFLECTION_TILES.set(tiles.slots.map(|(first, second)| (base + first, base + second)));
+    let f = tiles.setup;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet.
+    match unsafe { rockstche_loader::detour(base + f.rva, f.entry, f.rip_relative, reflection_setup as *const () as usize, &REFLECTION_SETUP) } {
+        Ok(()) => tracing::debug!("hook: the reflections' setup at title+{:#x} (tile lists)", f.rva),
+        Err(e) => tracing::warn!("hook: the reflections' setup at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
+    }
+}
+
+#[cfg(test)]
+mod reflection_tile_tests {
+    use super::*;
+
+    /// The title's setup: each list from the object in its slot, or from a
+    /// new one; at the screen's size the second slots get the first's.
+    fn title(first: &TileSlots, second: &TileSlots, full: bool, next: &AtomicUsize) {
+        for (a, b) in first.iter().zip(second) {
+            for slot in [a, b] {
+                if slot.load(Ordering::Relaxed) == 0 && !(full && std::ptr::eq(slot, b)) {
+                    slot.store(next.fetch_add(0x10, Ordering::Relaxed), Ordering::Relaxed);
+                }
+            }
+            if full {
+                b.store(a.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn the_second_list_keeps_its_own_objects_over_a_level_that_shares() {
+        let slots = || [const { AtomicUsize::new(0) }; 3];
+        let (first, second, own, next) = (slots(), slots(), slots(), AtomicUsize::new(0x100));
+        let values = |s: &TileSlots| s.each_ref().map(|v| v.load(Ordering::Relaxed));
+        let run = |full| with_own_tiles(&[(&first, &second, &own)], || title(&first, &second, full, &next));
+        assert_eq!(run(false), 0);
+        let (a, b) = (values(&first), values(&second));
+        assert!(a.iter().all(|v| !b.contains(v)));
+        for _ in 0..3 {
+            assert_eq!(run(true), 0);
+            assert_eq!((values(&second), values(&own)), (a, b));
+            // Another reset at the same level.
+            assert_eq!(run(true), 3);
+            assert_eq!((values(&second), values(&own)), (a, b));
+            assert_eq!(run(false), 3);
+            assert_eq!((values(&first), values(&second), values(&own)), (a, b, [0; 3]));
+        }
+        // No object was made or lost on the way.
+        assert_eq!(next.load(Ordering::Relaxed), 0x100 + 6 * 0x10);
+    }
+
+    #[test]
+    fn a_start_at_the_level_that_shares_gets_a_second_list_after_it() {
+        let slots = || [const { AtomicUsize::new(0) }; 3];
+        let (first, second, own, next) = (slots(), slots(), slots(), AtomicUsize::new(0x100));
+        let run = |full| with_own_tiles(&[(&first, &second, &own)], || title(&first, &second, full, &next));
+        assert_eq!(run(true), 0);
+        assert_eq!(run(false), 3);
+        assert!(first.iter().zip(&second).all(|(a, b)| a.load(Ordering::Relaxed) != b.load(Ordering::Relaxed)));
+    }
+
+    #[test]
+    fn the_slots_are_four_sets_apart() {
+        let t = rockstche_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.reflection_tiles)
+            .expect("the build's entry");
+        let mut sets = t.slots.map(|(a, b)| [a, b]).concat();
+        sets.sort_unstable();
+        assert!(sets.iter().all(|at| at % 8 == 0));
+        assert!(sets.windows(2).all(|w| w[1] - w[0] >= rockstche_game::hooks::ReflectionTiles::KINDS * 8));
+    }
+}
+
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`rockstche_game::hooks` `Hooks::stream_band` has its
-/// rule), less the levels the texture detail asks for
-/// (`rockstche_hle::cardmem::texture_drop`), at least 0.
+/// rule), less the levels the texture detail or the streaming pressure asks
+/// for (`rockstche_hle::cardmem::band_drop`), at least 0.
 ///
 /// The title asks for a texture's levels by band, one mip level a band, 3
 /// the finest, from its distance against thresholds four times apart (two
@@ -1859,13 +2612,21 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(rockstche_hle::cardmem::texture_drop())
+    // The player's texture detail, or the streaming pressure's thinning by
+    // distance where that asks for more (`rockstche_hle::cardmem::band_drop`).
+    let chosen = band.saturating_sub(rockstche_hle::cardmem::band_drop(band));
+    if chosen < band && rockstche_hle::modules::dstorage::score::enabled() {
+        let manual = band.saturating_sub(rockstche_hle::cardmem::texture_drop());
+        rockstche_hle::modules::dstorage::score::dropped(manual.saturating_sub(chosen));
+    }
+    chosen
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
 /// `base` ([`stream_band`]), if it is a build we have it for: the texture
 /// detail of the menu then takes effect. Call before the title runs.
 pub fn stream_band_choice(blake3_hex: &str, base: usize) {
+    stream_speed::install(blake3_hex, base);
     const WITHOUT: &str = "the texture detail option does nothing";
     let Some(f) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band) else {
         tracing::warn!("hook: none for this build (tex_stream_band_from_thresholds): {WITHOUT}");
@@ -1888,6 +2649,20 @@ static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
 static SETTINGS_UPDATE: AtomicUsize = AtomicUsize::new(0);
 /// `frame_settings_mgr_needs_update` as it was.
 static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
+
+static LOD_INIT: AtomicUsize = AtomicUsize::new(0);
+static WORLD_LOD: AtomicUsize = AtomicUsize::new(0);
+
+// Let the initializer finish its vector stores. Only the first lane is
+// owned by the object distance setting. The caller ignores the return.
+extern "system" fn lod_init() {
+    // SAFETY: the checked initializer takes no arguments.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(LOD_INIT.load(Ordering::Acquire)) };
+    original();
+    // SAFETY: the build table names the aligned float just initialized
+    // on this thread, before control returns to the world startup code.
+    unsafe { rockstche_hle::settings::lod_initialized(WORLD_LOD.load(Ordering::Acquire) as *mut f32) };
+}
 
 /// In place of `frame_settings_mgr_apply(manager, settings, flag)`: the
 /// layer's settings go into the block (`rockstche_hle::settings`), then the
@@ -1923,10 +2698,284 @@ extern "system" fn settings_updated(manager: usize) -> u64 {
 extern "system" fn settings_asked(manager: usize) -> u64 {
     // SAFETY: the title's settings manager, at the entry of its update's
     // condition.
-    unsafe { rockstche_hle::settings::asking(manager) };
+    unsafe { rockstche_hle::settings::asking(manager, WORLD_LOD.load(Ordering::Acquire) as *const f32) };
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
     original(manager)
+}
+
+// @0-afk620 #2700, adapted from @sanleesam #3217. Opt-in only. The
+// reserve assumes this is the sole grower and resets do not race appends.
+// Skipping also omits the flag at +0x33 and processing at +0x4f2ab60.
+// Both known callers ignore the return. This cannot repair prior damage.
+pub fn install_instance_list_guard(hash: &str, base: usize, size_of_image: usize) {
+    if std::env::var_os("ROCKSTCHE_INSTANCE_LIST_GUARD").is_some_and(|v| v == "1") {
+        instance_list::install(hash, base, size_of_image);
+    }
+}
+
+mod instance_list {
+    use super::{AtomicU64, AtomicUsize, Ordering};
+    use rockstche_game::hooks::InstanceList;
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    const STRIDE: usize = 32;
+    const PERMITS: usize = 256;
+    const CAPACITY: usize = 47_500;
+
+    #[derive(Clone, Copy)]
+    struct Layout {
+        add: usize,
+        first: usize,
+        end_at: usize,
+        last: usize,
+    }
+
+    impl Layout {
+        fn checked(base: usize, size: usize, list: InstanceList) -> Option<Self> {
+            let image_end = base.checked_add(size)?;
+            let add = base.checked_add(list.add.rva)?;
+            let first = base.checked_add(list.first)?;
+            let end_at = base.checked_add(list.end_at)?;
+            let span = end_at.checked_sub(first)?;
+            let capacity = span / STRIDE;
+            if base == 0 || add.checked_add(list.add.entry.len())? > image_end
+                || end_at.checked_add(size_of::<usize>())? > image_end
+                || !first.is_multiple_of(align_of::<usize>())
+                || !end_at.is_multiple_of(align_of::<AtomicUsize>())
+                || !span.is_multiple_of(STRIDE) || capacity != CAPACITY || capacity <= PERMITS
+            {
+                return None;
+            }
+            let last = end_at.checked_sub(PERMITS.checked_mul(STRIDE)?)?;
+            Some(Self { add, first, end_at, last })
+        }
+
+        fn check_cursor(self, end: usize) -> Result<(), Refusal> {
+            let Self { first, last, end_at, .. } = self;
+            if !(first..last).contains(&end) || (end - first) % 32 != 0 {
+                return Err(if (last..=end_at).contains(&end) && (end - last).is_multiple_of(STRIDE) {
+                    Refusal::Capacity
+                } else {
+                    Refusal::Cursor
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Refusal {
+        Capacity,
+        Cursor,
+        Permit,
+    }
+
+    struct Permit<'a>(&'a AtomicUsize);
+
+    impl<'a> Permit<'a> {
+        fn take(active: &'a AtomicUsize) -> Result<Self, Refusal> {
+            active.fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+                n.checked_add(1).filter(|&next| next <= PERMITS)
+            }).map_err(|_| Refusal::Permit)?;
+            Ok(Self(active))
+        }
+    }
+
+    impl Drop for Permit<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    fn forward(
+        layout: Layout, active: &AtomicUsize, cursor: impl FnOnce() -> usize,
+        original: impl FnOnce(usize) -> usize, instance: usize,
+    ) -> Result<usize, Refusal> {
+        let _permit = Permit::take(active)?;
+        layout.check_cursor(cursor())?;
+        Ok(original(instance))
+    }
+
+    static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+    static LAYOUT: OnceLock<Layout> = OnceLock::new();
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static CAPACITY_DROPS: AtomicU64 = AtomicU64::new(0);
+    static CURSOR_DROPS: AtomicU64 = AtomicU64::new(0);
+    static PERMIT_DROPS: AtomicU64 = AtomicU64::new(0);
+
+    fn log_due(next: &AtomicU64, now_ms: u64) -> bool {
+        next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |deadline| {
+            (now_ms >= deadline).then(|| now_ms.saturating_add(1000))
+        }).is_ok()
+    }
+
+    fn refused(reason: Refusal) -> usize {
+        let count = match reason {
+            Refusal::Capacity => &CAPACITY_DROPS,
+            Refusal::Cursor => &CURSOR_DROPS,
+            Refusal::Permit => &PERMIT_DROPS,
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        static START: OnceLock<Instant> = OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if log_due(&NEXT, START.get_or_init(Instant::now).elapsed().as_millis() as u64) {
+            tracing::warn!(
+                ?reason, capacity = CAPACITY_DROPS.load(Ordering::Relaxed),
+                invalid_cursor = CURSOR_DROPS.load(Ordering::Relaxed),
+                permits = PERMIT_DROPS.load(Ordering::Relaxed),
+                "instance list: skipped an append"
+            );
+        }
+        0
+    }
+
+    extern "system" fn add(instance: usize) -> usize {
+        let trampoline = ORIGINAL.load(Ordering::Acquire);
+        if trampoline == 0 {
+            return 0;
+        }
+        let Some(&layout) = LAYOUT.get() else { return 0 };
+        // SAFETY: the loader published the displaced entry with this ABI.
+        let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(trampoline) };
+        forward(layout, &ACTIVE, || {
+            // SAFETY: exact image, checked bounds and alignment. The cursor
+            // is a pointer-sized atomic, sampled only while holding a permit.
+            unsafe { AtomicUsize::from_ptr(layout.end_at as *mut usize) }.load(Ordering::Acquire)
+        }, |arg| original(arg), instance).unwrap_or_else(refused)
+    }
+
+    pub(super) fn install(hash: &str, base: usize, size: usize) {
+        let Some(list) = rockstche_game::hooks::hooks(hash).and_then(|h| h.instance_list) else {
+            tracing::warn!("instance list: no guard for this build");
+            return;
+        };
+        let Some(layout) = Layout::checked(base, size, list) else {
+            tracing::warn!("instance list: invalid image layout");
+            return;
+        };
+        // SAFETY: the full hash names this entry and its entire range is in the mapped image.
+        let bytes = unsafe { std::slice::from_raw_parts(layout.add as *const u8, list.add.entry.len()) };
+        if bytes != list.add.entry || LAYOUT.set(layout).is_err() {
+            tracing::warn!("instance list: unexpected entry or already installed");
+            return;
+        }
+        // SAFETY: before title threads start, with the layout published before
+        // the loader's release store. The loader compares the bytes again.
+        match unsafe {
+            rockstche_loader::detour(layout.add, list.add.entry, list.add.rip_relative, add as *const () as usize, &ORIGINAL)
+        } {
+            Ok(()) => tracing::info!("instance list: enabled guard with {PERMITS} reserved records"),
+            Err(e) => tracing::warn!("instance list: guard unavailable ({e})"),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+        const BASE: usize = 0x7ffd1ea40000;
+        const SIZE: usize = 0x957_f178;
+
+        fn list() -> InstanceList {
+            rockstche_game::hooks::hooks(HASH).unwrap().instance_list.unwrap()
+        }
+
+        #[test]
+        fn only_the_checked_span_and_full_entry_are_accepted() {
+            let l = list();
+            let layout = Layout::checked(BASE, SIZE, l).unwrap();
+            assert_eq!(layout.first, 0x7ffd27e4bff0);
+            assert_eq!(layout.last, 0x7ffd27fbd170);
+            assert_eq!(layout.end_at, 0x7ffd27fbf170);
+            assert_eq!((layout.last - layout.first) / STRIDE, 47_244);
+            for (base, size) in [(0, SIZE), (BASE + 1, SIZE), (BASE, SIZE - 1), (usize::MAX - 7, SIZE)] {
+                assert!(Layout::checked(base, size, l).is_none());
+            }
+            for first in [0, l.end_at + 32, l.end_at - 32, l.first + 8, l.first - 32, usize::MAX] {
+                assert!(Layout::checked(BASE, SIZE, InstanceList { first, ..l }).is_none());
+            }
+            for rva in [SIZE - 7, usize::MAX] {
+                let mut bad = l;
+                bad.add.rva = rva;
+                assert!(Layout::checked(BASE, SIZE, bad).is_none());
+            }
+            let mut bad = l;
+            bad.end_at = usize::MAX;
+            assert!(Layout::checked(BASE, SIZE, bad).is_none());
+        }
+
+        #[test]
+        fn mismatched_code_is_left_alone() {
+            let entry = [0_u64; 1];
+            let base = entry.as_ptr() as usize - list().add.rva;
+            install(HASH, base, SIZE);
+            assert!(LAYOUT.get().is_none());
+            assert_eq!(ORIGINAL.load(Ordering::Relaxed), 0);
+            assert_eq!(entry, [0]);
+        }
+
+        #[test]
+        fn corrupt_or_full_cursor_does_not_touch_instance_or_list() {
+            let layout = Layout::checked(BASE, SIZE, list()).unwrap();
+            let Layout { first, last, end_at, .. } = layout;
+            let active = AtomicUsize::new(0);
+            for end in [0, 0x2_6728_2200, first - 32, first - 1, first + 1, last - 1,
+                last + 1, end_at + 32, usize::MAX, last, last + 32, end_at] {
+                let cursor = AtomicUsize::new(end);
+                let mut instance = 42;
+                let mut record = 7;
+                let result = forward(layout, &active, || cursor.load(Ordering::Relaxed), |_| {
+                    cursor.store(0, Ordering::Relaxed);
+                    instance = 0;
+                    record = 0;
+                    1
+                }, 123);
+                let expected = if [last, last + 32, end_at].contains(&end) { Refusal::Capacity } else { Refusal::Cursor };
+                assert_eq!(result, Err(expected));
+                assert_eq!(result.unwrap_or_else(refused), 0);
+                assert_eq!((cursor.load(Ordering::Relaxed), instance, record), (end, 42, 7));
+                assert_eq!(active.load(Ordering::Relaxed), 0);
+            }
+            for end in [first, first + 32, last - 32, first] {
+                assert_eq!(forward(layout, &active, || end, |arg| arg + 1, 41), Ok(42));
+            }
+        }
+
+        #[test]
+        fn permits_precede_cursor_load_and_span_recursive_calls() {
+            let layout = Layout::checked(BASE, SIZE, list()).unwrap();
+            let active = AtomicUsize::new(0);
+            let held: Vec<_> = (0..PERMITS).map(|_| Permit::take(&active).unwrap()).collect();
+            for _ in 0..2 {
+                assert_eq!(forward(layout, &active, || panic!(), |_| panic!(), 0), Err(Refusal::Permit));
+            }
+            drop(held);
+            let result = forward(layout, &active, || layout.first, |arg| {
+                assert_eq!(active.load(Ordering::Relaxed), 1);
+                forward(layout, &active, || layout.first, |inner| {
+                    assert_eq!(active.load(Ordering::Relaxed), 2);
+                    inner
+                }, arg).unwrap()
+            }, usize::MAX);
+            assert_eq!(result, Ok(usize::MAX));
+            assert_eq!(active.load(Ordering::Relaxed), 0);
+            active.store(usize::MAX, Ordering::Relaxed);
+            assert!(Permit::take(&active).is_err());
+        }
+
+        #[test]
+        fn log_first_drop_then_at_most_once_per_second() {
+            let next = AtomicU64::new(0);
+            assert!(log_due(&next, 0));
+            assert!(!log_due(&next, 0));
+            assert!(!log_due(&next, 999));
+            assert!(log_due(&next, 1000));
+            assert!(!log_due(&next, 1999));
+        }
+    }
 }
 
 /// `pass_rain_collision_render_prepare_q` as it was.
@@ -2019,6 +3068,14 @@ pub fn settings(blake3_hex: &str, base: usize) {
             return;
         }
     }
+    WORLD_LOD.store(base + m.world_lod, Ordering::Release);
+    let f = &m.lod_init;
+    // SAFETY: same hash-checked image, before any title code runs.
+    if let Err(e) = unsafe {
+        rockstche_loader::detour(base + f.rva, f.entry, f.rip_relative, lod_init as *const () as usize, &LOD_INIT)
+    } {
+        tracing::warn!("settings: world LOD initialization hook unavailable: {e}");
+    }
     let f = &m.needs_update;
     // SAFETY: as above.
     let live = match unsafe {
@@ -2045,6 +3102,105 @@ pub fn settings(blake3_hex: &str, base: usize) {
         }
     }
     rockstche_hle::settings::hooked(m, live);
+}
+
+/// Leaves out the darker vignette when aiming or moving fast in the image at `base` when the
+/// `aim_vignette` option asks (`rockstche_game::hooks::AimVignette`), if it is a build we have it
+/// for: the `jne rel8` ahead of each of the exposure spot meter's two blocks becomes a
+/// `jmp rel8`. Both guards are compared before either is written. Call before the title runs.
+///
+/// Adapted from another port of the same code, GPL-3 (see ORIGENS.md).
+pub fn aim_vignette(blake3_hex: &str, base: usize) {
+    use rockstche_game::settings::ScreenEffect;
+    if rockstche_hle::settings::screen_effect_kept(ScreenEffect::AimVignette) {
+        return;
+    }
+    let Some(p) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.aim_vignette.as_ref()) else {
+        tracing::warn!("hook: none for this build (aim and speed vignette): the aim_vignette option does nothing");
+        return;
+    };
+    for (rva, bytes) in p.guards {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`; a read of
+        // its code.
+        let found = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) };
+        if found != bytes {
+            tracing::warn!(
+                "hook: aim and speed vignette not left out: title+{rva:#x} is {found:02x?}, expected {bytes:02x?}"
+            );
+            return;
+        }
+    }
+    let [aim, fast] = p.jumps();
+    let [(_, a), (_, f)] = p.guards;
+    let jne = |g: &[u8]| [g[g.len() - 2], g[g.len() - 1]];
+    let jmp = |g: &[u8]| [0xEB, g[g.len() - 1]];
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, both guards
+    // compared above, and no title code runs yet; each write is a whole `jne rel8` made a
+    // `jmp rel8` with the same displacement, and the second's failure puts the first back.
+    let done = unsafe {
+        rockstche_loader::patch(base + aim, &jne(a), &jmp(a)).and_then(|()| {
+            rockstche_loader::patch(base + fast, &jne(f), &jmp(f)).inspect_err(|_| {
+                let _ = rockstche_loader::patch(base + aim, &jmp(a), &jne(a));
+            })
+        })
+    };
+    match done {
+        Ok(()) => tracing::info!(
+            "hook: aim and speed vignette left out (aim_vignette): jne -> jmp at title+{aim:#x} and title+{fast:#x}"
+        ),
+        Err(e) => tracing::warn!("hook: aim and speed vignette not left out: {e}"),
+    }
+}
+
+const LETTERBOX_SITE: usize = 0x191_4942;
+/// The bytes before, at and after the letterbox height instruction on game build 1.0.2.1.
+const LETTERBOX_GUARDS: [(usize, &[u8]); 3] = [
+    (0x191_4932, &[0xC5, 0xFB, 0x10, 0x15, 0x92, 0xCD, 0xFA, 0x07]),
+    (LETTERBOX_SITE, &[0xC5, 0xE8, 0x59, 0xC0]),
+    (0x191_4946, &[0xC5, 0xF8, 0x13, 0x05, 0x8A, 0xCD, 0xFA, 0x07]),
+];
+
+/// The first guard whose bytes differ: its rva, the bytes found and the bytes expected.
+fn letterbox_mismatch<'a>(read: impl Fn(usize, usize) -> &'a [u8]) -> Option<(usize, &'a [u8], &'static [u8])> {
+    LETTERBOX_GUARDS.iter().find_map(|&(rva, bytes)| {
+        let found = read(rva, bytes.len());
+        (found != bytes).then_some((rva, found, bytes))
+    })
+}
+
+fn letterbox_supported(hash: &str, image_size: usize) -> bool {
+    rockstche_game::identify(hash).is_some()
+        && LETTERBOX_GUARDS.iter().all(|(rva, bytes)| rva + bytes.len() <= image_size)
+}
+
+/// Removes cinematic bars at startup only. The instruction that makes the letterbox height,
+/// `vmulps xmm0, xmm2, xmm0` (`c5 e8 59 c0`) at title+0x1914942, becomes
+/// `vxorps xmm0, xmm2, xmm2` (`c5 e8 57 c2`), so the height is 0. The bytes before and after it
+/// are compared first, so another build (or another mod's patch there) is left alone. Call before
+/// the title runs.
+///
+/// Found by DriveLab (codefloe.com/eswrg1243124srg/DriveLab, MIT,
+/// `src/helpers/test_letterbox_code.py`), for game build 1.0.2.1.
+pub fn letterbox(hash: &str, base: usize, image_size: usize) {
+    if !std::env::var("ROCKSTCHE_NO_LETTERBOX").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    if !letterbox_supported(hash, image_size) {
+        tracing::warn!("hook: letterbox height left unchanged for an unrecognized or truncated image");
+        return;
+    }
+    // SAFETY: reads of the image's code, mapped at `base`, before the title runs.
+    let read = |rva: usize, len: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) };
+    if let Some((rva, found, bytes)) = letterbox_mismatch(read) {
+        tracing::warn!("hook: letterbox height not patched: title+{rva:#x} is {found:02x?}, expected {bytes:02x?} (another build?)");
+        return;
+    }
+    // SAFETY: the bytes around and at the site compared above, no title code runs yet; the
+    // write keeps the instruction's length (4 bytes, the last two changed).
+    match unsafe { rockstche_loader::patch(base + LETTERBOX_SITE + 2, &[0x59, 0xC0], &[0x57, 0xC2]) } {
+        Ok(()) => tracing::info!("hook: letterbox height made 0 at title+{LETTERBOX_SITE:#x} (vmulps -> vxorps; found by DriveLab)"),
+        Err(e) => tracing::warn!("hook: letterbox height not patched: {e}"),
+    }
 }
 
 /// The title's camera selector as it was, the accessor of the object that
@@ -2128,21 +3284,47 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     match unsafe {
         rockstche_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
     } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
+        Ok(()) => {
+            tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
+            // SAFETY: same idle, hash-identified image as the selector above.
+            unsafe { crate::first_person_fov::install(blake3_hex, base) };
+        }
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
     }
 }
 
-/// Mip streaming's decisions as they were, for the diagnostics counts
-/// (`rockstche_gpu::texevents::mips`): add entry, eligible, lower caps,
+/// From SAS CNF ROCKSTCHE LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via rockstchecity/rockstche #3362):
+/// removes the title's limit on the camera's turn between two frames, which
+/// made the motion vectors of fast turns far too short (`ROCKSTCHE_TURN_LIMIT=1`
+/// leaves the clamp in place). Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    if rockstche_core::switch::on("ROCKSTCHE_TURN_LIMIT") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (ROCKSTCHE_TURN_LIMIT)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { rockstche_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!(
+            "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+            l.rva
+        ),
+    }
+}
+
+/// Mip streaming's decisions as they were. Eligibility is shared with the
+/// adaptive limits hook. Diagnostics also follow add entry, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
 /// count is taken by its replacement, `crate::mips`).
-#[cfg(feature = "diagnostics")]
 static MIP_COUNTS: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
 
 /// # Safety
 /// Slot `i` of [`MIP_COUNTS`] holds the function as it was, of type `F`.
-#[cfg(feature = "diagnostics")]
 unsafe fn mip_original<F: Copy>(i: usize) -> F {
     let at = MIP_COUNTS[i].load(Ordering::Acquire);
     // SAFETY: by the contract, a function pointer of type `F`.
@@ -2156,7 +3338,7 @@ unsafe fn mip_original<F: Copy>(i: usize) -> F {
 extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64) -> u64 {
     use rockstche_hle::texevents::mips;
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(0) };
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
     let queued = mips::queued(texinfo as usize);
     let outcome = original(job, texinfo, target, prio);
     mips::asked(texinfo as usize, target as u8, queued, outcome as u32);
@@ -2166,20 +3348,62 @@ extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64)
 /// In place of `tex_mip_request_eligible_q(class, slot, job, target,
 /// force)`: the fifth argument is on the stack and is passed on there;
 /// the result is al.
-#[cfg(feature = "diagnostics")]
-extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, force: u64) -> u64 {
+extern "system" fn mip_eligible(class: u32, slot: u16, job: *const u32, target: u8, force: u8) -> u8 {
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
+    let original: extern "system" fn(u32, u16, *const u32, u8, u8) -> u8 = unsafe { mip_original(0) };
+    let local;
+    let job = if force == 0 && let Some(scale) = rockstche_gpu::frame::mip_limits::scale() {
+        // SAFETY: 0x20CF700 takes one job off the free list and zeros
+        // these counters. Its owner fills it synchronously (0x1B2C36..
+        // 0x1B2C7B) before submission at 0x1B2C83. The only eligibility
+        // call (0x4F9A4C8) precedes the add-entry call (0x4F9A598) that
+        // updates the counters. The verified leaf reads just these
+        // three words and never stores the pointer (MipCounts::eligible).
+        // Only this invocation's stack copy changes. The original code
+        // still reads its own limits, and add-entry gets the real job.
+        local = unsafe { eligibility_job(job, |n| scale.count(n)) };
+        local.as_ptr()
+    } else {
+        job
+    };
     let result = original(class, slot, job, target, force);
-    rockstche_hle::texevents::mips::eligible(
-        class as u32,
-        slot as u16,
-        job as usize,
-        target as u8,
-        force as u8 != 0,
-        result as u8 != 0,
-    );
+    #[cfg(feature = "diagnostics")]
+    rockstche_hle::texevents::mips::eligible(class, slot, job as usize, target, force != 0, result != 0);
     result
+}
+
+/// # Safety
+/// The three counters of the job being filled are initialized and readable
+/// by the calling thread. No other job bytes need to be initialized.
+unsafe fn eligibility_job(job: *const u32, count: impl Fn(u32) -> u32) -> [u32; 0x94 / 4] {
+    const ENTRIES: usize = 0x70 / 4;
+    const PAGES: usize = 0x74 / 4;
+    const FRESH: usize = 0x90 / 4;
+    let mut local = [0; 0x94 / 4];
+    // SAFETY: only the fields named in the contract, never job padding.
+    unsafe {
+        local[FRESH] = count(job.add(FRESH).read_unaligned());
+        local[ENTRIES] = count(job.add(ENTRIES).read_unaligned());
+        local[PAGES] = job.add(PAGES).read_unaligned();
+    }
+    local
+}
+
+#[test]
+fn eligibility_job_only_transforms_the_two_request_counts() {
+    let mut job = [0xdead_beef; 0x94 / 4];
+    job[0x70 / 4] = 1536;
+    job[0x74 / 4] = 1025;
+    job[0x90 / 4] = 381;
+    let before = job;
+    // SAFETY: the fixture owns all three counters for the duration of the call.
+    let local = unsafe { eligibility_job(job.as_ptr(), |n| n / 3) };
+    assert_eq!(job, before);
+    let mut expected = [0; 0x94 / 4];
+    expected[0x70 / 4] = 512;
+    expected[0x74 / 4] = 1025;
+    expected[0x90 / 4] = 127;
+    assert_eq!(local, expected);
 }
 
 /// In place of `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi)`.
@@ -2247,16 +3471,18 @@ extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
     original(owner, band)
 }
 
-/// Diagnostics builds: detours mip streaming's decisions and the stream
-/// records' life in the image at `base`, if it is a build we have them
-/// for, for the counts that follow each mip slot and the stream memory's
-/// state (`rockstche_gpu::texevents::mips`). Call before the title runs.
-#[cfg(feature = "diagnostics")]
+/// Install one eligibility detour for adaptive limits and/or diagnostics.
+/// Only diagnostics follow the other decisions. Call before the title runs.
 pub fn mip_counts(blake3_hex: &str, base: usize) {
+    let adaptive = std::env::var("ROCKSTCHE_ADAPTIVE_MIP_LIMITS").as_deref() == Ok("1");
+    if !adaptive && !cfg!(feature = "diagnostics") {
+        return;
+    }
     let Some(m) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
-        tracing::debug!("hook: none for this build (mip counts): mip slots are not followed");
+        tracing::warn!("hook: no mip eligibility hook for this build, keeping native limits");
         return;
     };
+    #[cfg(feature = "diagnostics")]
     rockstche_hle::texevents::mips::hooked(rockstche_hle::texevents::mips::Globals {
         slots: base + m.slots,
         classes: base + m.classes,
@@ -2272,9 +3498,13 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
         mip_bias: base + m.mip_bias,
         motion: base + m.motion,
     });
-    let detours: [(&str, &rockstche_game::hooks::Function, usize); 7] = [
+    let eligible = ("tex_mip_request_eligible_q", &m.eligible, mip_eligible as *const () as usize);
+    #[cfg(not(feature = "diagnostics"))]
+    let detours = [eligible];
+    #[cfg(feature = "diagnostics")]
+    let detours = [
+        eligible,
         ("tex_mip_job_add_entry_q", &m.add_entry, mip_add_entry as *const () as usize),
-        ("tex_mip_request_eligible_q", &m.eligible, mip_eligible as *const () as usize),
         ("tex_stream_budget_lower_caps", &m.lower_caps, mip_lower_caps as *const () as usize),
         ("tex_stream_records_expire_q", &m.expire, mip_expire as *const () as usize),
         ("tex_stream_handle_release", &m.release, mip_release as *const () as usize),
@@ -2285,6 +3515,13 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { rockstche_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_COUNTS[i]) } {
+            Ok(()) if i == 0 && adaptive => {
+                rockstche_gpu::frame::mip_limits::enable();
+                tracing::info!("hook: adaptive mip limits enabled at title+{:#x}", f.rva);
+            }
+            Err(e) if i == 0 && adaptive => {
+                tracing::warn!("hook: adaptive mip limits unavailable, keeping native limits: {e}");
+            }
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (mip counts)", f.rva),
             Err(e) => tracing::debug!("hook: {name} at title+{:#x} not placed: {e} (mip counts)", f.rva),
         }
@@ -2518,19 +3755,15 @@ pub fn speech(blake3_hex: &str, base: usize) {
     }
 }
 
-// Crowd and traffic density (taken from another port of the same code,
-// GPL-3): the title's density getters return an `f32` in `xmm0`, multiplied
-// here on return. `ROCKSTCHE_CROWD` and `ROCKSTCHE_TRAFFIC` in percent
-// (0 to 150); unset or 100 places no hook at all.
 static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
 
-static HOOK_CROWD_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
-static HOOK_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
-static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+static HOOK_CROWD_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
 
 macro_rules! pop_density_hook {
     ($name:ident, $orig:ident, $scale:ident) => {
@@ -2557,19 +3790,31 @@ pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CRO
 pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
 pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
 
-/// Places the density hooks the F10 crowd and traffic density options
-/// scale live. Call before the title runs.
+fn install_population_group(
+    specs: &[(&str, &rockstche_game::hooks::Function, usize, &AtomicUsize)],
+    mut place: impl FnMut(&str, &rockstche_game::hooks::Function, usize, &AtomicUsize) -> bool,
+) -> usize {
+    specs
+        .iter()
+        .take_while(|&&(name, f, hook, slot)| place(name, f, hook, slot))
+        .count()
+}
+
+/// Detours the title's population density getters in the image at `base` so
+/// the crowd and traffic density sliders adjust ambient spawns live (rockstchecity #2563).
 pub fn population(blake3_hex: &str, base: usize) {
     let Some(p) = rockstche_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
-        tracing::warn!("hook: none for this build (population): crowd and traffic stay as they are");
+        tracing::warn!("hook: none for this build (population): crowd/traffic sliders do nothing");
         rockstche_hle::population::mark_hooked(false, false);
         return;
     };
-    let place = |name: &str, f: &rockstche_game::hooks::Function, hook: usize, slot: &AtomicUsize| -> bool {
-        // SAFETY: exact verified prologues in the image mapped at `base`,
-        // before the title runs.
+    let mut place = |name: &str, f: &rockstche_game::hooks::Function, hook: usize, slot: &AtomicUsize| -> bool {
+        // SAFETY: exact verified prologues in mapped image `base` before title execution starts.
         match unsafe { rockstche_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, slot) } {
-            Ok(()) => true,
+            Ok(()) => {
+                tracing::debug!("hook: {name} at title+{:#x}", f.rva);
+                true
+            }
             Err(e) => {
                 tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
                 false
@@ -2585,10 +3830,226 @@ pub fn population(blake3_hex: &str, base: usize) {
         ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
         ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
     ];
-    let crowd_placed = crowd_specs.iter().take_while(|&&(n, f, h, s)| place(n, f, h, s)).count();
-    let traffic_placed = traffic_specs.iter().take_while(|&&(n, f, h, s)| place(n, f, h, s)).count();
+    let crowd_placed = install_population_group(&crowd_specs, &mut place);
+    let traffic_placed = install_population_group(&traffic_specs, &mut place);
     let (crowd_ok, traffic_ok) = (crowd_placed == crowd_specs.len(), traffic_placed == traffic_specs.len());
-    tracing::info!("population: crowd hooks {crowd_placed} of 3, traffic hooks {traffic_placed} of 2 (F10 crowd/traffic density)");
+    if !crowd_ok {
+        tracing::warn!(
+            "hook: crowd population hooks incomplete ({crowd_placed} of {} placed); crowd_density stays at 1.0",
+            crowd_specs.len()
+        );
+    }
+    if !traffic_ok {
+        tracing::warn!(
+            "hook: traffic population hooks incomplete ({traffic_placed} of {} placed); traffic_density stays at 1.0",
+            traffic_specs.len()
+        );
+    }
     rockstche_hle::population::mark_hooked(crowd_ok, traffic_ok);
     rockstche_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+}
+
+#[cfg(test)]
+mod range_allocator_tests {
+    use super::*;
+
+    #[test]
+    fn slot_lock_spans_the_original_call_and_preserves_its_arguments_and_result() {
+        #[derive(Debug, PartialEq)]
+        enum Event {
+            Lock(usize),
+            Ensure(usize, u32, usize),
+            Unlock(usize),
+        }
+        static EVENTS: std::sync::Mutex<Vec<Event>> = std::sync::Mutex::new(Vec::new());
+        extern "system" fn lock(object: usize) {
+            EVENTS.lock().unwrap().push(Event::Lock(object));
+        }
+        extern "system" fn original(this: usize, size: u32, slot: usize) -> usize {
+            EVENTS.lock().unwrap().push(Event::Ensure(this, size, slot));
+            usize::MAX - 1
+        }
+        extern "system" fn unlock(object: usize) {
+            EVENTS.lock().unwrap().push(Event::Unlock(object));
+        }
+
+        let capacity = 5603_u32;
+        let (watermark, head_a, head_b) = (2800_u16, 5601_u16, 5602_u16);
+        let hook = RangeAllocatorHook {
+            object: 0x42,
+            lock,
+            unlock,
+            capacity: std::ptr::addr_of!(capacity) as usize,
+            watermark: std::ptr::addr_of!(watermark) as usize,
+            head_a: std::ptr::addr_of!(head_a) as usize,
+            head_b: std::ptr::addr_of!(head_b) as usize,
+            logged: AtomicBool::new(false),
+        };
+        for size in [u32::MAX, 0] {
+            // SAFETY: the mock functions accept these arguments, and the four
+            // globals above remain live and aligned throughout both calls.
+            let result = unsafe { hook.ensure(original, 11, size, 22) };
+            assert_eq!(result, usize::MAX - 1);
+            assert!(hook.logged.load(Ordering::Relaxed));
+            let events = std::mem::take(&mut *EVENTS.lock().unwrap());
+            assert_eq!(events, [Event::Lock(0x42), Event::Ensure(11, size, 22), Event::Unlock(0x42)]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod backbuffer_budget_tests {
+    use super::{backbuffer_budget_for, backbuffer_target, budget_now};
+    use crate::mods::UltrawideTarget;
+
+    #[test]
+    fn a_scaled_ui_plane_requires_both_budgets_and_installed_map_hooks() {
+        use super::approved_ui_plane;
+        use rockstche_gpu::console::Console::{SeriesS, SeriesX};
+
+        let ui = Some((5160, 2160));
+        assert_eq!(approved_ui_plane(ui, true, SeriesX, || true), ui);
+        assert_eq!(approved_ui_plane(ui, true, SeriesX, || false), None);
+        assert_eq!(approved_ui_plane(ui, false, SeriesX, || panic!()), None);
+        assert_eq!(approved_ui_plane(None, true, SeriesX, || panic!()), None);
+        assert_eq!(approved_ui_plane(ui, true, SeriesS, || panic!()), None);
+    }
+
+    #[test]
+    fn only_listed_sizes_are_budgeted_before_the_title_runs() {
+        for size in rockstche_game::settings::TITLE_SIZES {
+            assert_eq!(budget_now(Some(size)), Some(size));
+        }
+        assert_eq!(budget_now(Some((2560, 1600))), None);
+        assert_eq!(budget_now(Some((3840, 2400))), None);
+        assert_eq!(budget_now(None), None);
+    }
+
+    #[test]
+    fn budgets_match_the_title_at_every_listed_output() {
+        // Series X stock (two 4K buffers) and Series S stock (1080p + the UI plane's 4K set).
+        assert_eq!(backbuffer_budget_for(3840, 2160, None, false), Some(0x0400_0000));
+        // ROCKSTCHE_4K_UI_PLANE=1 adds the interface's own 4K set.
+        assert_eq!(backbuffer_budget_for(3840, 2160, None, true), Some(0x0800_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080, None, true), Some(0x0520_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080, None, false), Some(0x0520_0000));
+        assert_eq!(backbuffer_budget_for(2560, 1440, None, false), Some(0x05E0_0000));
+        assert_eq!(backbuffer_budget_for(1664, 936, None, false), Some(0x04E0_0000));
+        assert_eq!(backbuffer_budget_for(1280, 720, None, false), Some(0x0480_0000));
+        assert_eq!(backbuffer_budget_for(0, 0, None, false), None);
+    }
+
+    #[test]
+    fn budgets_at_16_10_hold_the_larger_ui_plane() {
+        // The output's two buffers and the UI plane's two at 3840x2400, or
+        // 3878x2424 (31x19 tiles) with the native-scale pause map adjustment.
+        assert_eq!(backbuffer_budget_for(2560, 1600, None, false), Some(0x0680_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1200, None, false), Some(0x05A0_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2400, None, false), Some(0x0920_0000));
+    }
+
+    #[test]
+    fn only_applied_patches_override_the_title_and_its_dlaa_size() {
+        let title = (2560, 1440);
+        let pending = Some(UltrawideTarget { output: (3440, 1440), ui: (6450, 2700), hosted: true });
+        assert_eq!(backbuffer_target(title, pending, || true), ((3440, 1440), Some((6450, 2700))));
+        assert_eq!(backbuffer_target(title, pending, || false), (title, None));
+        assert_eq!(backbuffer_target(title, None, || panic!("no patcher")), (title, None));
+    }
+
+    #[test]
+    fn budgets_include_the_actual_ultrawide_ui_and_tile_padding() {
+        for (w, h, expected) in [
+            (5120, 2160, 0x0B20_0000), // 5171x2182 UI after the pause map adjustment
+            (3840, 1600, 0x0880_0000),
+            (1600, 900, 0x04E0_0000),
+            (1440, 1080, 0x0640_0000),
+            (2160, 1440, 0x0660_0000),
+            (5160, 2160, 0x0B40_0000),
+            (3440, 1440, 0x0800_0000),
+            (5120, 1440, 0x0BC0_0000),
+            (2560, 1080, 0x06C0_0000),
+            (2560, 1600, 0x0680_0000),
+        ] {
+            let ui = rockstche_ultrawide::ui_size((w, h));
+            assert_eq!(ui, rockstche_game::settings::ui_plane(w, h));
+            assert_eq!(backbuffer_budget_for(w, h, Some(ui), false), Some(expected), "{w}x{h}");
+        }
+        assert_eq!(backbuffer_budget_for(3440, 1440, Some((6450, 2700)), false), Some(0x0B60_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2160, Some((3840, 2160)), false), Some(0x0800_0000));
+    }
+
+    #[test]
+    fn the_ui_plane_is_the_size_rockstche_ultrawide_lays_the_ui_out_at() {
+        let def = rockstche_game::settings::SETTINGS
+            .iter()
+            .find(|s| s.key == "resolution")
+            .unwrap();
+        for c in def.choices {
+            let (w, h) = rockstche_game::settings::size_of(c.value);
+            if !rockstche_game::settings::title_lists(w, h) {
+                assert!(rockstche_ultrawide::host_covers_size((w, h)), "{}", c.text);
+                assert_eq!(
+                    rockstche_game::settings::ui_plane(w, h),
+                    rockstche_ultrawide::ui_size((w, h)),
+                    "{}",
+                    c.text
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod letterbox_tests {
+    use super::{letterbox_mismatch, LETTERBOX_GUARDS, LETTERBOX_SITE};
+
+    /// A stand-in image covering the guarded range, filled with the expected bytes.
+    fn image() -> (usize, Vec<u8>) {
+        let start = LETTERBOX_GUARDS.iter().map(|g| g.0).min().unwrap();
+        let end = LETTERBOX_GUARDS.iter().map(|(rva, b)| rva + b.len()).max().unwrap();
+        let mut code = vec![0xCC; end - start];
+        for (rva, bytes) in LETTERBOX_GUARDS {
+            code[rva - start..rva - start + bytes.len()].copy_from_slice(bytes);
+        }
+        (start, code)
+    }
+
+    #[test]
+    fn unknown_and_truncated_images_are_rejected_before_reading_code() {
+        let hash = rockstche_game::KNOWN_BUILDS[0].blake3;
+        let (start, code) = image();
+        let end = start + code.len();
+        assert!(super::letterbox_supported(hash, end));
+        assert!(!super::letterbox_supported(hash, end - 1));
+        assert!(!super::letterbox_supported(&hash[..63], end));
+    }
+
+    #[test]
+    fn the_shipping_bytes_match() {
+        let (start, code) = image();
+        assert!(letterbox_mismatch(|rva, len| &code[rva - start..rva - start + len]).is_none());
+    }
+
+    #[test]
+    fn any_changed_guard_byte_leaves_the_title_alone() {
+        let (start, clean) = image();
+        for (rva, bytes) in LETTERBOX_GUARDS {
+            for i in 0..bytes.len() {
+                let mut code = clean.clone();
+                code[rva - start + i] ^= 0xFF;
+                let found = letterbox_mismatch(|r, len| &code[r - start..r - start + len]);
+                assert_eq!(found.map(|f| f.0), Some(rva), "title+{:#x} changed", rva + i);
+            }
+        }
+    }
+
+    #[test]
+    fn an_already_patched_site_is_not_patched_twice() {
+        let (start, mut code) = image();
+        let at = LETTERBOX_SITE - start;
+        code[at + 2..at + 4].copy_from_slice(&[0x57, 0xC2]);
+        let found = letterbox_mismatch(|r, len| &code[r - start..r - start + len]);
+        assert_eq!(found.map(|f| f.0), Some(LETTERBOX_SITE));
+    }
 }

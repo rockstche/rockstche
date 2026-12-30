@@ -172,9 +172,10 @@ fn run_writes(
         })
         .collect();
     let runs: Vec<_> = lists.iter().collect();
-    let behind = copyback::behind(host, &runs, number, &mut Vec::new()).expect("readback commands");
+    let mut tail = None;
+    copyback::behind(host, &runs, number, &mut Vec::new(), &mut tail);
     let mut commands: Vec<_> = lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
-    commands.push(Some(behind));
+    tail.expect("readback commands").close(number, &mut commands);
     gpu_finished(host, queue, &commands);
     after_gpu();
     lists.last().unwrap().land_readbacks_for_test();
@@ -243,13 +244,12 @@ fn compare_full_object(
     locked(rb, true);
     let list = host.new_list().unwrap();
     list.close();
-    let behind = copyback::behind(host, &[&list], number, &mut Vec::new())
-        .expect("full-object diagnostic compare");
-    gpu_finished(
-        host,
-        queue,
-        &[Some(list.list.cast().unwrap()), Some(behind)],
-    );
+    let mut tail = None;
+    copyback::behind(host, &[&list], number, &mut Vec::new(), &mut tail);
+    let mut commands = vec![Some(list.list.cast().unwrap())];
+    tail.expect("full-object diagnostic compare")
+        .close(number, &mut commands);
+    gpu_finished(host, queue, &commands);
     list.land_readbacks_for_test();
     // SAFETY: as above, now after delivery, through the same guest pointer.
     assert_eq!(unsafe { std::slice::from_raw_parts(ptr, SIZE) }, before);
@@ -385,99 +385,69 @@ fn readback_write_ranges_on_hardware() {
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
-/// Title compute lists through the whole submission path on the card's
-/// compute queue, the debug layer watching: the list's barriers with
-/// graphics stages in them, a copy of constants, its prelude, its list
-/// behind, and host lists used again.
+/// Stores one word after `rounds` dependent steps, so that a copy recorded
+/// right behind the dispatch would run ahead of a store it does not wait for.
+const SLOW_STORE: &str = r#"
+RWByteAddressBuffer result : register(u0);
+cbuffer Rounds : register(b0) { uint rounds; };
+[RootSignature("UAV(u0), RootConstants(num32BitConstants=1, b0)")]
+[numthreads(1, 1, 1)]
+void main() {
+    uint value = 1;
+    [loop] for (uint i = 0; i < rounds; ++i) value = value * 1664525u + 1013904223u;
+    result.Store(0, value);
+}
+"#;
+
 #[test]
-#[ignore = "requires hardware D3D12 with the debug layer, ROCKSTCHE_ASYNC_COMPUTE=1 and ROCKSTCHE_D3D12_DEBUG=1; run alone"]
-fn compute_lists_run_on_the_compute_queue() {
-    assert!(!crate::queues::async_compute(), "no card yet");
-    let host = crate::host::host().expect("D3D12 host");
-    assert!(crate::queues::async_compute(), "run with ROCKSTCHE_ASYNC_COMPUTE=1 on cards it is off for");
-    adapter_and_queue(host);
-    let guest = Guest::new();
-    let shadow = guest.create();
-    let (start, _) = shadow.span();
-    let texture = {
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 64,
-            Height: 64,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
-            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+#[ignore = "requires a hardware D3D12 adapter with enhanced barriers"]
+fn a_shader_write_right_before_the_copy_lands_on_hardware() {
+    const ROUNDS: u32 = 2_000_000;
+    let host = crate::host::host().expect("ROCKSTCHE D3D12 host");
+    let queue = adapter_and_queue(host);
+    let code = crate::host::compile(SLOW_STORE, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+    // SAFETY: the shader's container holds its root signature and outlives both calls.
+    let (root, pipeline): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+        let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
             ..Default::default()
         };
-        let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: plain object creation, in the common state.
-        unsafe {
-            host.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
-        }
-        .unwrap();
-        made.unwrap()
+        let pipeline = host.device.CreateComputePipelineState(&desc).unwrap();
+        drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+        (root, pipeline)
     };
-    let chunk = host.uav_buffer(Pool::Bind, 4096).unwrap();
-    assert_eq!(host.landed_for_test(), None, "before the lists");
-    for round in 0..4 {
-        for kind in [2, 0] {
-            let title = crate::list::list_for_test(kind);
-            let list = crate::list::host_list(title).expect("host side");
-            // SAFETY: a live list.
-            let made = unsafe { list.list.GetType() };
-            let want = if kind == 2 { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
-            assert_eq!(made, want, "round {round}, kind {kind}");
-            if kind == 2 {
-                // PIXEL_SHADING / COMPUTE_SHADING; SHADER_RESOURCE and
-                // DEPTH_STENCIL_READ / UNORDERED_ACCESS.
-                let to_write = barriers::Texture::for_test(&texture, [0x10, 0x80], [0x80 | 0x40, 0x10], [0, 3]);
-                let back = barriers::Texture::for_test(&texture, [0x80, 0x10 | 0x80], [0x10, 0x80], [3, 0]);
-                barriers::record_textures(&list.list, &[to_write]);
-                barriers::record_textures(&list.list, &[back]);
-                list.fill_for_test(&chunk, &shadow, 256);
-                for _ in 0..2 {
-                    list.card_constants_at(&shadow, start, 256).expect("constants on the card");
-                }
-            }
-            barriers::wait(list, barriers::Wait::CopyAfter);
-            list.record_behind(|behind| {
-                // SAFETY: an open list and live buffers.
-                unsafe { behind.CopyBufferRegion(&shadow.buffer, 1024, &chunk, 0, 256) };
-            })
-            .expect("a list behind");
-            list.close();
-            let (taken, order) = crate::list::detach(&[title]);
-            host.execute_late(taken, order, crate::queues::for_kind(kind), [0; 2]);
-            assert_eq!(host.landed_for_test(), None, "round {round}, kind {kind}");
+    let guest = Guest::new();
+    let shadow = guest.create();
+    // Each round ends elsewhere: a copy that ran too early finds the last one's word.
+    let mut late = Vec::new();
+    for turn in 0..64u32 {
+        let rounds = ROUNDS + turn;
+        let list = host.new_list().unwrap();
+        // SAFETY: an open list; the pipeline and the buffer outlive the wait below.
+        unsafe {
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pipeline);
+            list.list.SetComputeRootUnorderedAccessView(0, shadow.buffer.GetGPUVirtualAddress());
+            list.list.SetComputeRoot32BitConstant(1, rounds, 0);
+            list.list.Dispatch(1, 1, 1);
+        }
+        shadow.gpu_writes(&list, guest.address() as u64, 4);
+        list.close();
+        let mut tail = None;
+        copyback::behind(host, &[&list], u64::from(turn) + 1, &mut Vec::new(), &mut tail);
+        let mut commands = vec![Some(list.list.cast().unwrap())];
+        tail.expect("readback commands").close(u64::from(turn) + 1, &mut commands);
+        gpu_finished(host, &queue, &commands);
+        list.land_readbacks_for_test();
+        let want = (0..rounds).fold(1u32, |v, _| v.wrapping_mul(1_664_525).wrapping_add(1_013_904_223));
+        // SAFETY: delivery has ended on this thread; the guest owns SIZE bytes.
+        let got = unsafe { guest.pointer().cast::<u32>().read_unaligned() };
+        eprintln!("turn {turn}: landed {got:#010x}, the shader stored {want:#010x}");
+        if got != want {
+            late.push(turn);
         }
     }
-}
-
-/// What the title set goes onto the next part of a list that is cut
-/// (`crate::draw::State::replay`): a compute list closes after it, and a
-/// direct one still takes all of it.
-#[test]
-#[ignore = "requires hardware D3D12 with the debug layer, ROCKSTCHE_ASYNC_COMPUTE=1 and ROCKSTCHE_D3D12_DEBUG=1; run alone"]
-fn the_state_of_draws_is_not_set_on_a_compute_list() {
-    let host = crate::host::host().expect("D3D12 host");
-    assert!(crate::queues::async_compute(), "run with ROCKSTCHE_ASYNC_COMPUTE=1 on cards it is off for");
-    let mut wrong = Vec::new();
-    for kind in [2, 0] {
-        for (what, mut state) in
-            [("nothing set", crate::draw::State::default()), ("all set", crate::draw::State::drawn_for_test())]
-        {
-            let list = crate::list::host_list(crate::list::list_for_test(kind)).expect("host side");
-            state.replay(list);
-            // SAFETY: an open list of ours, submitted nowhere.
-            let closed = unsafe { list.list.Close() };
-            if let (Err(e), said) = (closed, host.log_messages()) {
-                wrong.push(format!("kind {kind}, {what}: {e}; {said:?}"));
-            }
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(late.is_empty(), "copied ahead of the shader's write in turns {late:?}");
 }

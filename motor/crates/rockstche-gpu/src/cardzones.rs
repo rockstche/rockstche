@@ -104,9 +104,27 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 
 /// Whether the card's time is summed by what ran (`ROCKSTCHE_CARD_TIMES`
 /// set and not 0).
+#[inline(always)]
 pub(crate) fn times() -> bool {
+    static CARDZONES_STATE: AtomicU8 = AtomicU8::new(0);
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ROCKSTCHE_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    match CARDZONES_STATE.load(Ordering::Relaxed) {
+        0 => times_init(&CARDZONES_STATE, &ON),
+        state => state == 2,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn times_init(state: &AtomicU8, on: &OnceLock<bool>) -> bool {
+    *on.get_or_init(|| {
+        let enabled = std::env::var("ROCKSTCHE_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0");
+        // No dependent data: this byte is the entire answer.
+        if crate::pipeline::hot_flags_cache() {
+            state.store(1 + u8::from(enabled), Ordering::Relaxed);
+        }
+        enabled
+    })
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -123,8 +141,8 @@ pub(crate) fn draws_by_pipeline() -> bool {
 
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
-fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+fn limit(timed: bool) -> usize {
+    if timed { 4095 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -219,12 +237,6 @@ impl OnList {
     }
 }
 
-/// Discards any recorded marks on a list that is skipped without submission,
-/// so `landed` does not read stale or unpopulated GPU timestamps for it.
-pub(crate) fn discard(list: &HostList) {
-    list.zones.reset();
-}
-
 /// A heap of `count` timestamps for a list and its read-back buffer: one
 /// for each mark the list may take, the close's, and the one a close that
 /// measures its read-back takes.
@@ -266,13 +278,15 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() {
+    let timed = times();
+    if !rockstche_tracy::ON && !timed {
         return;
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+        list.flush_pending_barriers();
+        marked(&list.list, &list.zones, key, scope, name(), timed);
     }
 }
 
@@ -289,20 +303,22 @@ fn marked(
     key: u64,
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    timed: bool,
 ) {
+    let limit = limit(timed);
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || rockstche_tracy::connected();
+        m.on = timed || rockstche_tracy::connected();
         if m.on && m.stamps.is_none() {
-            m.stamps = stamps(limit() as u32 + 2);
+            m.stamps = stamps(limit as u32 + 2);
             m.on = m.stamps.is_some();
         }
     }
     if !m.on {
         return;
     }
-    if m.marks.len() == limit() {
+    if m.marks.len() == limit {
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -372,6 +388,9 @@ pub(crate) struct Layer {
     /// Sent to the graphics queue at once, ahead of its submission's
     /// lists; else among them, on the submission's queue.
     ahead: bool,
+    /// Coalesced onto the front of the submission's `ExecuteCommandLists`
+    /// batch (before title list 0's own sync/prelude lists).
+    prepended: bool,
     /// Among them: before the submission's title list of this place in
     /// the order they run (their number: behind all of them). Set by
     /// [`layers_before`].
@@ -398,7 +417,8 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || rockstche_tracy::connected()) {
+    let timed = times();
+    if !timed && !(rockstche_tracy::ON && rockstche_tracy::connected()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -411,13 +431,14 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
             };
             let zones = OnList::default();
             zones.marks().stamps = Some(stamps);
-            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
+            Layer { list: 0, zones, queue: 0, ahead: false, prepended: false, at: None, sent: Sending::default() }
         }
     };
     layer.zones.reset();
-    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
+    (layer.list, layer.queue, layer.ahead, layer.prepended, layer.at) =
+        (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, false, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
+    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name), timed);
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
@@ -445,17 +466,8 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
 /// A wait a host queue was told to make before it runs what is sent to it
 /// from then on ([`behind`]): for the copy queue's fence.
 pub(crate) const WAIT_COPY: u8 = 1;
-/// For the other host queue's fence, by what asked it (a `WHY_` place of
-/// `crate::queues`): the title's value waits,
-const WAIT_TITLE: u8 = 2;
-/// a texture or a range both queues touch,
-const WAIT_SHARED: u8 = 8;
-/// a send of the layer's,
-const WAIT_SEND: u8 = 16;
-/// what the layer could not tell,
-const WAIT_UNTOLD: u8 = 32;
-/// a title list's wait for earlier work.
-const WAIT_SETUP: u8 = 64;
+/// For the other host queue's fence.
+pub(crate) const WAIT_OTHER: u8 = 2;
 /// The compute queue's, for the relay's fetch of card copies.
 pub(crate) const WAIT_FETCH: u8 = 4;
 
@@ -471,89 +483,16 @@ pub(crate) fn behind(queue: usize, what: u8) {
     }
 }
 
-/// Host queue `queue` was told to wait for the other one, asked by `why` (a
-/// `WHY_` place of `crate::queues`): [`behind`], and counted.
-pub(crate) fn behind_other(queue: usize, why: usize) {
-    if times() {
-        let (bit, asked) = match why {
-            crate::queues::WHY_TITLE => (WAIT_TITLE, ASKED_TITLE),
-            crate::queues::WHY_SHARED => (WAIT_SHARED, ASKED_SHARED),
-            crate::queues::WHY_SEND => (WAIT_SEND, ASKED_SEND),
-            crate::queues::WHY_UNTOLD => (WAIT_UNTOLD, ASKED_UNTOLD),
-            _ => (WAIT_SETUP, ASKED_SETUP),
-        };
-        behind(queue, bit);
-        asked_for(queue, asked, 1);
-    }
-}
-
-/// The places of [`ASKED`]: the waits for the other queue by what asked
-/// them; then what was found for those: a flight that writes a texture the
-/// submission touches or the other way round, one of the two taking it to a
-/// copy layout, a range of a host copy, a copy the card writes or compares,
-/// both with copies the card compares; textures the layer could not tell
-/// about, of the submission and of the flights; and the layer's sends of
-/// which it could not, by kind (the `SEND_` places of `crate::queues`).
-const ASKED_TITLE: usize = 0;
-const ASKED_SHARED: usize = 1;
-const ASKED_SEND: usize = 2;
-const ASKED_UNTOLD: usize = 3;
-const ASKED_SETUP: usize = 4;
-pub(crate) const FOUND_TEXTURE: usize = 5;
-pub(crate) const FOUND_BRACKET: usize = 6;
-pub(crate) const FOUND_RANGE: usize = 7;
-pub(crate) const FOUND_CARD: usize = 8;
-pub(crate) const FOUND_COMPARED: usize = 9;
-pub(crate) const FOUND_UNTOLD: usize = 10;
-pub(crate) const FOUND_BRACKETED: usize = 11;
-pub(crate) const FOUND_SENDS: usize = 12;
-const ASKED_NAMES: [&str; 18] = [
-    "asked by the title's value waits",
-    "by what both touch",
-    "by a send of the layer's",
-    "by what the layer could not tell",
-    "by a title list's wait for earlier work",
-    "found: a texture one writes",
-    "a texture taken to a copy layout",
-    "a range one writes",
-    "a copy the card writes or compares",
-    "copies the card compares on both",
-    "textures not told, of the submission",
-    "textures not told, of the flights",
-    "sends not told: readback bytes",
-    "event textures",
-    "mip handles",
-    "uploads into texture objects",
-    "card copies",
-    "tile mappings taken out",
-];
-
-/// Per host queue, since the last report: the waits for the other queue by
-/// what asked them, and what was found ([`ASKED_NAMES`]).
-static ASKED: [[AtomicU64; 18]; 2] = [const { [const { AtomicU64::new(0) }; 18] }; 2];
-
-/// `n` more of [`ASKED`]'s `what` for host queue `queue`. With the sums on
-/// only.
-pub(crate) fn asked_for(queue: usize, what: usize, n: u64) {
-    if n > 0 && times() {
-        ASKED[queue][what].fetch_add(n, Ordering::Relaxed);
-    }
-}
-
 /// What a submission stood behind, for the report: the waits `behind`
 /// (`WAIT_` bits) put on its queue ahead of it.
-fn behind_name(behind: u8) -> String {
-    let names = [
-        (WAIT_COPY, "the copy queue"),
-        (WAIT_TITLE, "the other queue by the title's own waits"),
-        (WAIT_SHARED, "the other queue by what both touch"),
-        (WAIT_SEND, "the other queue by a send of the layer's"),
-        (WAIT_UNTOLD, "the other queue by what the layer could not tell"),
-        (WAIT_SETUP, "the other queue by a title list's wait for earlier work"),
-        (WAIT_FETCH, "the relay's fetch"),
-    ];
-    let on: Vec<&str> = names.into_iter().filter(|&(bit, _)| behind & bit != 0).map(|(_, name)| name).collect();
-    if on.is_empty() { "no wait put on the queue".to_owned() } else { format!("behind a wait for {}", on.join(" and ")) }
+fn behind_name(behind: u8) -> &'static str {
+    match behind {
+        0 => "no wait put on the queue",
+        WAIT_COPY => "behind a wait for the copy queue",
+        WAIT_OTHER => "behind a wait for the other queue",
+        WAIT_FETCH => "behind a wait for the relay's fetch",
+        _ => "behind waits of several kinds",
+    }
 }
 
 /// How lists came to their queue: the submission they were sent as, by a
@@ -621,6 +560,34 @@ pub(crate) fn layers_before(run: usize, queue: usize) {
     });
 }
 
+/// Places `list` (recorded with `ahead = false`) onto the front of the
+/// submission's batch, ahead of title list 0 and its sync/prelude lists.
+pub(crate) fn layer_prepend(list: &ID3D12GraphicsCommandList, queue: usize) {
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && !x.ahead) {
+            (layer.at, layer.queue, layer.prepended) = (Some(0), queue, true);
+        }
+    });
+}
+
+/// Upgrades any currently prepended layers to an immediate ahead-of-submission
+/// batch (used when coalesced sends must flush ahead of `card_before`).
+pub(crate) fn layers_flush_prepended(host: &crate::host::Host, queue: usize) {
+    if !on() {
+        return;
+    }
+    let sent = if times() { Sending::now(host, queue) } else { Sending::default() };
+    LAYERS.with(|layers| {
+        for layer in layers.borrow_mut().iter_mut().filter(|x| x.prepended) {
+            (layer.ahead, layer.prepended, layer.at, layer.queue, layer.sent) = (true, false, None, queue, sent);
+        }
+    });
+}
+
 /// At the end of a submission's preparing on host queue `queue`, with
 /// `runs` title lists: the lists of the layer's own it recorded, those not
 /// placed yet behind every title list, in the order the queues run them
@@ -632,7 +599,7 @@ pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
     }
     layers_before(runs, queue);
     let mut layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
-    layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead));
+    layers.sort_by_key(|l| (l.at.unwrap_or(0), if l.ahead { 0u8 } else if l.prepended { 1 } else { 2 }));
     layers
 }
 
@@ -826,14 +793,14 @@ struct Gaps {
     /// Before a submission's first list, from when it was sent; and by the
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
-    sent_behind: std::collections::BTreeMap<u8, Sum>,
+    sent_behind: [Sum; 8],
     /// Of `sent_behind`, the stretches before a submission sent less than
     /// [`SENT_LATE_MS`] before the list ahead of it ended, or after: what
     /// the queue was told to wait for may still have been running.
-    sent_late: std::collections::BTreeMap<u8, Sum>,
+    sent_late: [Sum; 8],
     /// By the same waits: how long a submission had been sent when the
     /// list ahead of it ended, of those sent before that.
-    sent_lead: std::collections::BTreeMap<u8, Sum>,
+    sent_lead: [Sum; 8],
     /// Before a submission's first list, when it was sent not read.
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
@@ -881,12 +848,12 @@ fn between(queue: usize, late: u64) -> Gaps {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
                 gaps.sent.add(s.start - cut);
-                let behind = s.sent.behind;
-                gaps.sent_behind.entry(behind).or_default().add(s.start - cut);
+                let behind = usize::from(s.sent.behind & 7);
+                gaps.sent_behind[behind].add(s.start - cut);
                 let lead = spans.reach.saturating_sub(s.sent.clock);
-                gaps.sent_lead.entry(behind).or_default().add(lead);
+                gaps.sent_lead[behind].add(lead);
                 if lead < late {
-                    gaps.sent_late.entry(behind).or_default().add(s.start - cut);
+                    gaps.sent_late[behind].add(s.start - cut);
                 }
                 s.start - cut
             };
@@ -914,7 +881,7 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// graphics queue the three heaviest kinds of work that the time a list
 /// was the queue's and not begun followed); then the draws
 /// summed over all pipelines by the program of their last stage, the
-/// heaviest thirty.
+/// heaviest thirty. `ROCKSTCHE_CARD_TIMES=all` lists every kind instead.
 pub(crate) fn report() {
     if !times() {
         return;
@@ -940,6 +907,10 @@ pub(crate) fn report() {
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
+            #[cfg(feature = "replay")]
+            if matches!(name.as_str(), "aa-A" | "aa-B" | "ab-A" | "ab-B") {
+                tracing::info!(arm = name.as_str(), queue, hz, ticks = s.ticks, samples = s.stretches, "live RCAS dispatch timing");
+            }
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
@@ -958,15 +929,14 @@ pub(crate) fn report() {
         gap(gaps.inside, format!("{BETWEEN}: lists of one submission{tag}"));
         gap(gaps.unsent, format!("{BETWEEN}: a submission not yet sent{tag}"));
         gap(gaps.sent, format!("{BETWEEN}: a submission sent and not begun{tag}"));
-        for (behind, s) in gaps.sent_behind {
+        for (behind, s) in gaps.sent_behind.into_iter().enumerate() {
             if s.stretches > 0 {
-                let late = gaps.sent_late.get(&behind).copied().unwrap_or_default();
-                let lead = gaps.sent_lead.get(&behind).copied().unwrap_or_default();
+                let (late, lead) = (gaps.sent_late[behind], gaps.sent_lead[behind]);
                 stood.push(format!(
                     "{}{tag} {:.3} ms in {:.1} stretches, of them {:.3} ms in {:.1} before a submission sent under \
                      {SENT_LATE_MS} ms before the list ahead of it ended or after; {:.1} were sent before that, by {:.2} \
                      ms on average and {:.2} at most",
-                    behind_name(behind),
+                    behind_name(behind as u8),
                     ms(s.ticks) / frames,
                     s.stretches as f64 / frames,
                     ms(late.ticks) / frames,
@@ -976,7 +946,7 @@ pub(crate) fn report() {
                     ms(lead.longest),
                 ));
             }
-            gap(s, format!("{BETWEEN}: a submission sent and not begun, {}{tag}", behind_name(behind)));
+            gap(s, format!("{BETWEEN}: a submission sent and not begun, {}{tag}", behind_name(behind as u8)));
         }
         gap(gaps.unknown, format!("{BETWEEN}: when a submission was sent not read{tag}"));
         // What the read-backs of all the lists took, by those measured.
@@ -992,11 +962,17 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    static ALL: OnceLock<bool> = OnceLock::new();
+    let (kinds, programs) = if *ALL.get_or_init(|| std::env::var("ROCKSTCHE_CARD_TIMES").is_ok_and(|v| v.trim() == "all")) {
+        (usize::MAX, usize::MAX)
+    } else {
+        (40, 30)
+    };
     let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+        all.iter().take(kinds).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+    let draws: Vec<String> = last_stage.iter().take(programs).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
     tracing::info!(
         "the card's time by what ran (ROCKSTCHE_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
@@ -1021,52 +997,47 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
-    let asked: Vec<String> = ASKED
-        .iter()
-        .zip(["graphics queue", "compute queue"])
-        .map(|(counts, queue)| {
-            let each: Vec<String> = counts
-                .iter()
-                .zip(ASKED_NAMES)
-                .map(|(c, name)| (c.swap(0, Ordering::Relaxed) as f64 / frames, name))
-                .filter(|&(n, _)| n > 0.0)
-                .map(|(n, name)| format!("{name} {n:.2}"))
-                .collect();
-            format!("{queue}: {}", each.join(", "))
-        })
-        .collect();
-    tracing::info!(
-        "a host queue's waits for the other (ROCKSTCHE_CARD_TIMES), per frame over {frames:.0} frames: {}",
-        asked.join("; ")
-    );
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
 /// [`report`] finds the draws by it).
 const DRAWS: &str = "draws: ";
 
-/// What a pipeline's work goes under: its programs, each by [`program`]
-/// and joined by " + ". Made once per pipeline and kept.
+/// Build a single permanent label per pipeline. Look up borrowed hashes
+/// and append directly, without a temporary vector or per-stage strings.
 pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, str> {
     Cow::Borrowed(p.card_name.get_or_init(|| {
-        let programs: Vec<Cow<'static, str>> = p.stages.iter().map(|s| program(s.shader.stage, &s.shader.hash)).collect();
-        let text = match (p.compute, programs.is_empty()) {
-            (true, true) => "dispatches".to_owned(),
-            (true, false) => programs.join(" + "),
-            (false, true) => "draws".to_owned(),
-            (false, false) => format!("{DRAWS}{}", programs.join(" + ")),
-        };
+        if p.stages.is_empty() {
+            return if p.compute { "dispatches" } else { "draws" };
+        }
+        let names = program_names();
+        let timed = times();
+        let mut text = String::with_capacity(DRAWS.len() + 32 * p.stages.len());
+        if !p.compute {
+            text.push_str(DRAWS);
+        }
+        for (i, s) in p.stages.iter().enumerate() {
+            if i != 0 {
+                text.push_str(" + ");
+            }
+            match s.shader.title_name() {
+                Some(name) if timed && !names.contains_key(&s.shader.hash) => {
+                    use std::fmt::Write;
+                    write!(text, "{name} [{} {}]", s.shader.stage, s.shader.hash).unwrap();
+                }
+                _ => append_program(&mut text, names, s.shader.stage, &s.shader.hash, timed),
+            }
+        }
         Box::leak(text.into_boxed_str())
     }))
 }
 
-/// A program's name in a mark: the name the names file gives its hash
-/// (`ROCKSTCHE_SHADER_NAMES`: a file of lines `hash<TAB>name`, read once),
-/// else its stage and hash. With the sums on, the stage and hash follow a
-/// name: the sums are read to find a program by.
-pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
-    static NAMES: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
-    let names = NAMES.get_or_init(|| {
+type ProgramNames = std::collections::HashMap<String, String>;
+
+/// Read hash<TAB>name pairs once, keeping the last nonempty name for each hash.
+fn program_names() -> &'static ProgramNames {
+    static NAMES: OnceLock<ProgramNames> = OnceLock::new();
+    NAMES.get_or_init(|| {
         let text = std::env::var_os("ROCKSTCHE_SHADER_NAMES").and_then(|path| std::fs::read_to_string(path).ok());
         text.iter()
             .flat_map(|t| t.lines())
@@ -1076,10 +1047,50 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
                 (!name.is_empty()).then(|| (hash.to_owned(), name.to_owned()))
             })
             .collect()
-    });
+    })
+}
+
+/// With timing enabled the sums need the stage and hash even for a named program.
+fn append_program(text: &mut String, names: &ProgramNames, stage: &str, hash: &str, timed: bool) {
+    use std::fmt::Write;
     match names.get(hash) {
-        Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
-        Some(name) => Cow::Owned(name.clone()),
-        None => Cow::Owned(format!("{stage} {hash}")),
+        Some(name) if timed => write!(text, "{name} [{stage} {hash}]").unwrap(),
+        Some(name) => text.push_str(name),
+        None => write!(text, "{stage} {hash}").unwrap(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_matches_the_once_lock_with_or_without_the_cache() {
+        let expected = std::env::var("ROCKSTCHE_CARD_TIMES").is_ok_and(|s| !s.is_empty() && s != "0");
+        let state = AtomicU8::new(0);
+        let on = OnceLock::new();
+        assert_eq!(times_init(&state, &on), expected);
+        let byte = if crate::pipeline::hot_flags_cache() { 1 + u8::from(expected) } else { 0 };
+        assert_eq!(state.load(Ordering::Relaxed), byte);
+        assert_eq!(times(), expected);
+        assert_eq!(draws_by_pipeline(), expected);
+    }
+
+    #[test]
+    fn program_lookup_preserves_names_and_reuses_the_output_buffer() {
+        let names = ProgramNames::from([("abcd".into(), "sky".into())]);
+        let mut text = String::with_capacity(64);
+        let buffer = text.as_ptr();
+        for (hash, timed, expected) in [
+            ("abcd", false, "sky"),
+            ("abcd", true, "sky [pixel abcd]"),
+            ("ef01", false, "pixel ef01"),
+            ("ef01", true, "pixel ef01"),
+        ] {
+            text.clear();
+            append_program(&mut text, &names, "pixel", hash, timed);
+            assert_eq!(text, expected);
+            assert_eq!(text.as_ptr(), buffer);
+        }
     }
 }

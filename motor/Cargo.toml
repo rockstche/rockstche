@@ -21,8 +21,13 @@ rockstche-formats = { path = "crates/rockstche-formats" }
 rockstche-pipeline = { path = "crates/rockstche-pipeline" }
 rockstche-game = { path = "crates/rockstche-game" }
 rockstche-tracy = { path = "crates/rockstche-tracy" }
+rockstche-ultrawide = { path = "crates/rockstche-ultrawide" }
+rockstche-deflate = { path = "crates/rockstche-deflate" }
+rockstche-opus = { path = "crates/rockstche-opus" }
 
 # External crates
+# BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
+fast-bcpack = "=0.2.0"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
@@ -68,10 +73,7 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Across crates: every title call enters `rockstche-hle` and crosses into
-# `rockstche-gpu`, and without this nothing is inlined over that line. Fat LTO with one
-# code-generation unit inlines across every crate and module (as another port of the same code
-# builds, GPL-3): a slower build, less processor time a frame on weaker CPUs.
+# Whole-program Fat LTO across crates (`rockstche-hle` <-> `rockstche-gpu` hot path).
 lto = "fat"
 codegen-units = 1
 

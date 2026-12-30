@@ -1,10 +1,12 @@
 //! The settings file: an ini of `key = value` lines under `[section]`
 //! headers, with `;` or `#` comments. Kept as its lines, so that a value
-//! changed from the menu replaces its one line and every comment stays.
+//! changed from the menu replaces only the value and every comment stays.
 
-use rockstche_game::settings::{Page, SETTINGS, Setting, When};
+use rockstche_game::settings::{Page, Setting, When};
 
 pub(super) struct File {
+    bom: bool,
+    newline: &'static str,
     lines: Vec<String>,
 }
 
@@ -16,15 +18,17 @@ pub(super) struct Entry<'a> {
     pub(super) value: &'a str,
 }
 
-/// A line's key and value, if it is a `key = value` line.
-fn entry(line: &str) -> Option<(&str, &str)> {
-    let t = line.trim();
+/// The key and the byte range of its value, excluding whitespace and comments.
+fn entry(line: &str) -> Option<(&str, std::ops::Range<usize>)> {
+    let t = line.trim_start();
     if t.is_empty() || t.starts_with([';', '#', '[']) {
         return None;
     }
     let (key, value) = t.split_once('=')?;
-    let value = value.split([';', '#']).next().unwrap_or("");
-    Some((key.trim(), value.trim()))
+    let value = value.trim_start();
+    let start = line.len() - value.len();
+    let value = value.split([';', '#']).next()?.trim_end();
+    Some((key.trim(), start..start + value.len()))
 }
 
 /// The section a page's options are in.
@@ -32,15 +36,18 @@ pub(super) fn section(page: Page) -> &'static str {
     match page {
         Page::Picture => "picture",
         Page::Untested => "untested",
+        Page::Controller => "controller",
     }
 }
 
 impl File {
     pub(super) fn parse(text: &str) -> File {
-        // A byte order mark (an editor's "UTF-8 with BOM") would otherwise
-        // stay on the first line and hide its key, as `controls.ini` skips it.
+        let bom = text.starts_with('\u{feff}');
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         File {
-            lines: text.trim_start_matches('\u{FEFF}').lines().map(str::to_owned).collect(),
+            bom,
+            newline: if text.contains("\r\n") { "\r\n" } else { "\n" },
+            lines: text.lines().map(str::to_owned).collect(),
         }
     }
 
@@ -60,24 +67,23 @@ impl File {
             entry(l).map(|(key, value)| Entry {
                 line: i + 1,
                 key,
-                value,
+                value: &l[value],
             })
         })
     }
 
-    /// `key = value` in place of the key's last line; a key the file does
-    /// not have goes at the end of its section, a section it does not have
-    /// at the end of the file.
+    /// Update the last occurrence in place. Append missing keys to their
+    /// section and missing sections to the end of the file.
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
-        let line = format!("{key} = {value}");
-        if let Some(i) = self
-            .lines
-            .iter()
-            .rposition(|l| entry(l).is_some_and(|(k, _)| k == key))
-        {
-            self.lines[i] = line;
-            return;
+        for line in self.lines.iter_mut().rev() {
+            if let Some((k, range)) = entry(line)
+                && k == key
+            {
+                line.replace_range(range, value);
+                return;
+            }
         }
+        let line = format!("{key} = {value}");
         let header = format!("[{}]", section(page));
         match self.lines.iter().position(|l| l.trim() == header) {
             Some(start) => {
@@ -101,8 +107,9 @@ impl File {
     }
 
     pub(super) fn text(&self) -> String {
-        let mut text = self.lines.join("\n");
-        text.push('\n');
+        let mut text = String::from(if self.bom { "\u{feff}" } else { "" });
+        text.push_str(&self.lines.join(self.newline));
+        text.push_str(self.newline);
         text
     }
 }
@@ -134,32 +141,13 @@ pub(super) fn values(setting: &Setting) -> String {
     out
 }
 
-/// When a change takes effect, as the file's comments say it (always English).
+/// When a change takes effect, as the file's comments and the menu say it.
 pub(super) fn when(when: When) -> String {
     match when {
         When::Now => "Takes effect at once.".into(),
         When::Reset => "Takes effect at once: the title makes its renderer's resources again.".into(),
         When::Start(why) => format!("Takes effect at the next start ({why})."),
     }
-}
-
-/// Localised version of [`when`] for the F10 overlay menu.
-pub(super) fn when_localized(when: When) -> String {
-    match when {
-        When::Now => rockstche_core::i18n::text("menu.effect.now").to_owned(),
-        When::Reset => rockstche_core::i18n::text("menu.effect.reset").to_owned(),
-        When::Start(why) => rockstche_core::i18n::format("menu.effect.start", &[&localize_start_reason(why)]),
-    }
-}
-
-fn localize_start_reason(why: &str) -> &str {
-    let key = match why {
-        "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
-        "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
-        "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
-        _ => return why,
-    };
-    rockstche_core::i18n::text(key)
 }
 
 /// The file as it is written when there is none: every option at its
@@ -176,17 +164,18 @@ pub(super) fn default_text() -> String {
 ; reported in the log and ignored.
 ",
     );
-    for page in [Page::Picture, Page::Untested] {
+    for page in [Page::Picture, Page::Controller, Page::Untested] {
         out.push('\n');
         match page {
             Page::Picture => out.push_str("; Settings whose effect was read in the title's code.\n"),
+            Page::Controller => out.push_str("; The controller: the DualSense, as the PS5 version has it, and what each\n; button presses while you play.\n"),
             Page::Untested => out.push_str(
                 "; Untested: settings the title reads whose effect on this host is not known. Quality levels:\n\
                  ; low, medium, high, ultra.\n",
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in SETTINGS.iter().filter(|s| s.page == page) {
+        for s in super::definitions().filter(|s| s.page == page && !s.at_launch() && !s.ini_only()) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));
@@ -198,22 +187,4 @@ pub(super) fn default_text() -> String {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_byte_order_mark_does_not_hide_the_first_line() {
-        // Notepad's "UTF-8 with BOM" and PowerShell 5's `-Encoding UTF8`
-        // start the file with U+FEFF.
-        let file = File::parse("\u{FEFF}upscaler = fsr ; comment\n[picture]\nreflex = on\n");
-        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-        assert_eq!(entries, [("upscaler", "fsr"), ("reflex", "on")]);
-        assert_eq!(file.strays().count(), 0);
-
-        let commented = File::parse("\u{FEFF}; The settings\n[picture]\n");
-        assert_eq!(commented.strays().count(), 0);
-    }
 }

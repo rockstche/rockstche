@@ -4,8 +4,9 @@
 //! title's `ExecuteCommandLists` return as soon as host-side command lists are
 //! detached.
 //!
-//! Taken from another port of the same code (GPL-3.0-or-later) and adapted
-//! to this engine's queue.
+//! Ported from RockstcheCity PR #5706 (`ROCKSTCHE_SUBMIT_AHEAD`, GPL-3.0-or-later) and
+//! adapted to ROCKSTCHE's queue (`VecDeque<Held>`, `WAITING_LEN` mirror,
+//! `Releaser::Queue` pass accounting).
 //!
 //! What runs where:
 //! - On the title's thread, at `ExecuteCommandLists`: what touches the title's
@@ -24,7 +25,8 @@
 //! Drain points ([`drain`]) where the title thread waits until every call
 //! queued so far has executed: `PresentX`, final queue `Release`, blocking
 //! `SetEventOnCompletion` with no event handle, and a null-queue
-//! `ExecuteCommandLists`. 
+//! `ExecuteCommandLists`. (Upstream also drains on queue `Suspend`; this tree
+//! has no queue suspend method, so there is no such drain point here.)
 //! Fences still signal when their flights land after the worker submits them,
 //! so title fence waits remain ordered.
 //!
@@ -47,17 +49,11 @@ use std::time::Instant;
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
 
-/// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
-fn opted_value(v: &str) -> bool {
-    let v = v.trim();
-    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-}
-
 /// Whether `ROCKSTCHE_SUBMIT_AHEAD=1` is active (opt-in, default off).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("ROCKSTCHE_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
+        if !rockstche_core::switch::is_on(std::env::var("ROCKSTCHE_SUBMIT_AHEAD").ok().as_deref()) {
             return false;
         }
         if !crate::host::late() {
@@ -99,6 +95,11 @@ static DONE: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     /// True on the `rockstche-submit-ahead` worker thread.
     static WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the caller is running on the `rockstche-submit-ahead` worker thread.
+pub(crate) fn on_worker() -> bool {
+    WORKER.get()
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Line> {
@@ -310,22 +311,8 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, opted_value, push, wait_all};
+    use super::{Drain, Work, push, wait_all};
     use std::sync::{Arc, Mutex};
-
-    #[test]
-    fn opt_in_parsing_accepts_expected_values() {
-        assert!(opted_value("1"));
-        assert!(opted_value(" 1 "));
-        assert!(opted_value("on"));
-        assert!(opted_value("ON"));
-        assert!(opted_value("true"));
-        assert!(!opted_value("0"));
-        assert!(!opted_value("off"));
-        assert!(!opted_value("false"));
-        assert!(!opted_value(""));
-        assert!(!opted_value("2"));
-    }
 
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.
     #[test]

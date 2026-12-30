@@ -10,12 +10,11 @@
 //! it passes is the constant 0, 0, 1, 1) whatever its size, and the
 //! console's display lays them over each other.
 //!
-//! Here the window's back buffer is the screen: every plane is drawn over
-//! all of it, stretched if it is of another size, in the order the title
-//! gives them, the first as it is and each later one blended over what is
-//! there by its alpha. The blend takes the plane's colours as already
-//! weighted by its alpha (one, one minus alpha): that is what blending
-//! interface elements into a cleared target leaves in it.
+//! The window's back buffer has the first plane's resolution. Later planes
+//! are sampled over the full buffer and blended in the order the title
+//! gives them, so a 4K interface scales to a 1080p scene. The interface is
+//! premultiplied by its alpha when drawn into its cleared target, so the
+//! composition uses blend factors one and one minus source alpha.
 //!
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture, and the order under an HDR output mode, where `frame_end`
@@ -28,285 +27,25 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-const SOURCE: &str = concat!(include_str!("visual_cubes.hlsl"), r#"
-Texture2D<float4> plane : register(t0);
-SamplerState stretch : register(s0);
-cbuffer Params : register(b0) {
-    float exposure_mul;
-    float paper_white_nits;
-    uint flags;
-    float clarity;
-    float vibrance;
-    float contrast;
-    float deband;
-    float visual;
-};
-struct Corner {
-    float4 at : SV_Position;
-    float2 uv : TEXCOORD0;
-};
-Corner corner(uint i : SV_VertexID) {
-    Corner c;
-    c.uv = float2(float(i & 1), float(i >> 1)) * 2.0;
-    c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
-    return c;
-}
-float3 pq_to_linear(float3 pq) {
-    float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
-    float3 num = max(p - 0.8359375, 0.0);
-    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
-    return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
-}
-float3 linear_to_pq(float3 nits) {
-    float3 y = saturate(nits / 10000.0);
-    float3 p = pow(y, 0.1593017578125);
-    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
-}
-float3 tap(float2 uv, float2 d) { return plane.SampleLevel(stretch, uv + d, 0).rgb; }
-float vbright(float3 v) { return dot(v, float3(0.2126, 0.7152, 0.0722)); }
-// The brightness of 3 x 3 pixels around `at` (pixels from this one), their mean by four linear taps:
-// the one to one and a half pixel dots the title draws its soft parts with (and the upscaler
-// leaves some of) are not in it.
-float box3(float2 uv, float2 px, float2 at) {
-    const float q = 2.0 / 3.0;
-    return 0.25 * (vbright(tap(uv, px * (at + float2(-q, -q)))) + vbright(tap(uv, px * (at + float2(q, -q))))
-        + vbright(tap(uv, px * (at + float2(-q, q)))) + vbright(tap(uv, px * (at + float2(q, q)))));
-}
-float hash(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
-// The filters over the finished SDR picture: sharpening by local contrast
-// (after AMD FidelityFX CAS, MIT), smoothing of flat gradients (colour
-// bands), vibrance (more colour where there is little), an S-curve of
-// contrast.
-float3 filtered(Corner c, float3 e0) {
-    uint w, h;
-    plane.GetDimensions(w, h);
-    float2 px = 1.0 / float2(w, h);
-    float3 e = e0;
-    if (clarity > 0.0) {
-        float3 a = tap(c.uv, px * float2(-1, -1)), b = tap(c.uv, px * float2(0, -1)), cc = tap(c.uv, px * float2(1, -1));
-        float3 d = tap(c.uv, px * float2(-1, 0)), f = tap(c.uv, px * float2(1, 0));
-        float3 g = tap(c.uv, px * float2(-1, 1)), hh = tap(c.uv, px * float2(0, 1)), i = tap(c.uv, px * float2(1, 1));
-        float3 mn = min(min(min(d, e), min(f, b)), hh);
-        mn += min(mn, min(min(a, cc), min(g, i)));
-        float3 mx = max(max(max(d, e), max(f, b)), hh);
-        mx += max(mx, max(max(a, cc), max(g, i)));
-        float3 amp = sqrt(saturate(min(mn, 2.0 - mx) / max(mx, 1e-5)));
-        float3 wgt = amp * (-1.0 / lerp(8.0, 5.0, saturate(clarity)));
-        // Local contrast alone takes the dots on skin, cloth and the soft edge of a shadow for
-        // detail (there the weight is the greatest): flat parts are left, by the boxes around.
-        float n0 = box3(c.uv, px, float2(-1.5, 0)), n1 = box3(c.uv, px, float2(1.5, 0));
-        float n2 = box3(c.uv, px, float2(0, -1.5)), n3 = box3(c.uv, px, float2(0, 1.5));
-        wgt *= smoothstep(0.015, 0.07, max(max(n0, n1), max(n2, n3)) - min(min(n0, n1), min(n2, n3)));
-        e = saturate((b * wgt + d * wgt + f * wgt + hh * wgt + e) / (1.0 + 4.0 * wgt));
-    }
-    if (deband > 0.0) {
-        float ang = hash(c.at.xy) * 6.2831853;
-        float r = lerp(4.0, 14.0, hash(c.at.xy + 17.0)) * max(float(h) / 1080.0, 0.5);
-        float2 o = float2(cos(ang), sin(ang)) * r * px;
-        float2 o2 = float2(-o.y, o.x);
-        float3 s0 = tap(c.uv, o), s1 = tap(c.uv, -o), s2 = tap(c.uv, o2), s3 = tap(c.uv, -o2);
-        float3 diff = max(max(abs(s0 - e0), abs(s1 - e0)), max(abs(s2 - e0), abs(s3 - e0)));
-        if (all(diff < 0.012)) {
-            e = (s0 + s1 + s2 + s3 + e0) * 0.2;
-        }
-    }
-    if (vibrance != 0.0) {
-        float l = dot(e, float3(0.2126, 0.7152, 0.0722));
-        float sat = max(e.r, max(e.g, e.b)) - min(e.r, min(e.g, e.b));
-        // Not over the bright, nearly white parts (sunlight, sky, lamps):
-        // there it would tint white light yellow.
-        float hl = saturate((l - 0.55) / 0.3);
-        e = saturate(lerp(l.xxx, e, 1.0 + vibrance * (1.0 - sat) * (1.0 - hl)));
-    }
-    if (contrast != 0.0) {
-        // On the brightness only, the colours kept: a curve on each channel
-        // pulls them apart (warm light turns yellow).
-        float l = dot(e, float3(0.2126, 0.7152, 0.0722));
-        float s = lerp(l, l * l * (3.0 - 2.0 * l), contrast);
-        e = saturate(e * (s / max(l, 1e-4)));
-    }
-    if (deband > 0.0) {
-        e += (hash(c.at.xy + 3.1) - 0.5) / 255.0;
-    }
-    return e;
-}
-// The "Laboratório Visual" (the player's own, calibrated on captures of
-// the game): adaptive sharpening that spares flat areas and strong edges,
-// a luminance curve (contrast, lifted shadows), selective colour and
-// protected highlights. Four neighbours of the current frame only; `k` is
-// the strength, 0 to 1. Its weights are the package's: the learned detail
-// weight 0.6134 times the lighting profile's 1.25, contrast 0.5391,
-// shadows 0.2425, colour gain 0.18 (knee 0.1804, highlights from 0.7686),
-// edges: flat 0.01877, from 0.1087 to 0.3762, least gain 0.45.
-// The value is the strength plus the profile: (0, 1] that one, (1, 2] the
-// lab's "Fotográfico" (fitted on public photographs, checked on another:
-// detail 0.9, contrast 0.3774, shadows 0.1645, colour gain 0.24, the rest
-// as above, and its colour cube), (2, 3] "Retratos" (the same with the
-// portraits' cube), (3, 4] "Somente detalhes" (the learned sharpening
-// alone, no curve, colour or edge limits). The cube is looked up by the
-// colour as it came, trilinear, and its residual added at the strength.
-float3 visual_cube_at(uint which, uint3 p) {
-    uint i = p.r + p.g * 16u + p.b * 256u;
-    uint4 e = which == 1u ? visual_cube_photo[i >> 2] : visual_cube_portrait[i >> 2];
-    uint packed = e[i & 3u];
-    return float3(float((packed >> 16) & 255u), float((packed >> 8) & 255u), float(packed & 255u));
-}
-float3 visual_cube(uint which, float3 original) {
-    float3 pos = saturate(original) * 15.0;
-    uint3 a = uint3(floor(pos));
-    uint3 b = min(a + 1u, uint3(15u, 15u, 15u));
-    float3 f = pos - float3(a);
-    float3 c00 = lerp(visual_cube_at(which, uint3(a.r, a.g, a.b)), visual_cube_at(which, uint3(b.r, a.g, a.b)), f.r);
-    float3 c10 = lerp(visual_cube_at(which, uint3(a.r, b.g, a.b)), visual_cube_at(which, uint3(b.r, b.g, a.b)), f.r);
-    float3 c01 = lerp(visual_cube_at(which, uint3(a.r, a.g, b.b)), visual_cube_at(which, uint3(b.r, a.g, b.b)), f.r);
-    float3 c11 = lerp(visual_cube_at(which, uint3(a.r, b.g, b.b)), visual_cube_at(which, uint3(b.r, b.g, b.b)), f.r);
-    float3 bytes = lerp(lerp(c00, c10, f.g), lerp(c01, c11, f.g), f.b);
-    return (bytes - 128.0) / 1024.0;
-}
-// `raw` is the plane's own colour here, as its neighbours are read: against `color`, which the
-// filters before changed, their contrast and colour would count as detail.
-float3 visual_lab(Corner c, float3 color, float3 raw, float v) {
-    uint profile = min(uint(ceil(v)) - 1u, 3u);
-    float k = v - float(profile);
-    bool photo = profile == 1u || profile == 2u;
-    bool detail_only = profile == 3u;
-    float3 original = color;
-    float detail_mul = detail_only ? 1.0 : photo ? 0.9 : 1.25;
-    float tone_contrast = detail_only ? 0.0 : photo ? 0.3774132 : 0.5391201;
-    float tone_shadows = detail_only ? 0.0 : photo ? 0.1644946 : 0.2425394;
-    float colour_gain = photo ? 0.24 : 0.18;
-    uint w, h;
-    plane.GetDimensions(w, h);
-    float2 px = 1.0 / float2(w, h);
-    float y = vbright(color);
-    float left = vbright(tap(c.uv, float2(-px.x, 0))), right = vbright(tap(c.uv, float2(px.x, 0)));
-    float above = vbright(tap(c.uv, float2(0, -px.y))), below = vbright(tap(c.uv, float2(0, px.y)));
-    // A 3 x 3 box against four taps further out, not the pixel against its four neighbours: that
-    // answers the most to dots of one pixel, which are no detail.
-    const float t = 5.0 / 3.0;
-    float around = 0.25 * (vbright(tap(c.uv, px * float2(-t, -t))) + vbright(tap(c.uv, px * float2(t, -t)))
-        + vbright(tap(c.uv, px * float2(-t, t))) + vbright(tap(c.uv, px * float2(t, t))));
-    float detail = 0.6133958 * detail_mul * k * 0.4 * (box3(c.uv, px, float2(0, 0)) - around);
-    float own = vbright(raw);
-    float localHigh = max(own, max(max(left, right), max(above, below)));
-    float localLow = min(own, min(min(left, right), min(above, below)));
-    float localRange = localHigh - localLow;
-    detail *= detail_only ? 1.0 : smoothstep(0.0, 0.0187741, localRange) * lerp(1.0, 0.45, smoothstep(0.1086870, 0.3762416, localRange));
-    float delta = detail;
-    delta += y * (1.0 - y) * (tone_contrast * k * (2.0 * y - 1.0) + tone_shadows * k * (1.0 - y));
-    float high = max(color.r, max(color.g, color.b));
-    float low = min(color.r, min(color.g, color.b));
-    float highlight = smoothstep(0.7686275, 0.99, high);
-    float chroma = colour_gain * k * (1.0 - smoothstep(0.0, 0.1803922, high - low)) * smoothstep(0.06, 0.25, y) * (1.0 - highlight);
-    float brightened = high + (high - y) * chroma;
-    float darkened = low + (low - y) * chroma;
-    if (detail_only) {
-        delta = clamp(delta, -0.16, 0.16);
-    } else {
-        color += (color - y.xxx) * chroma;
-        delta = min(delta, 0.0) + max(delta, 0.0) * (1.0 - highlight);
-        delta = clamp(clamp(delta, -0.16, 0.16), -darkened, 1.0 - brightened);
-    }
-    color += delta.xxx;
-    if (photo) {
-        color = saturate(color + visual_cube(profile, original) * k);
-    }
-    return saturate(color);
-}
-float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
-    if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
-        float3 lin2020 = float3(
-            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
-            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
-            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
-        );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
-        return col;
-    }
-    float3 raw = col.rgb;
-    if ((flags & 1u) == 0u && (clarity > 0.0 || deband > 0.0 || vibrance != 0.0 || contrast != 0.0)) {
-        col.rgb = filtered(c, col.rgb);
-    }
-    if ((flags & 1u) == 0u && visual > 0.0) {
-        col.rgb = visual_lab(c, col.rgb, raw, visual);
-    }
-    if (exposure_mul != 1.0) {
-        if ((flags & 1u) != 0u) {
-            col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
-        } else {
-            float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
-            col.rgb = pow(saturate(lin), 1.0 / 2.2);
-        }
-    }
-    return col;
-}
-"#);
+/// The passes that show a plane as it is.
+const SOURCE: &str = concat!(include_str!("transfer.hlsl"), include_str!("planes.hlsl"));
+/// The one that corrects the scene ([`Layer::Corrected`]): the colour cubes
+/// alone are 64 KB, so nothing else compiles them.
+const CORRECTED: &str = concat!(
+    include_str!("transfer.hlsl"),
+    include_str!("planes.hlsl"),
+    include_str!("visual_cubes.hlsl"),
+    include_str!("filters.hlsl"),
+    include_str!("correct.hlsl")
+);
 
-/// Live exposure offset in EV (`ROCKSTCHE_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
-static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
-
-/// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, 0.0 = off).
-pub fn ask_exposure(ev: f64) {
-    let clamped = if ev.is_finite() { (ev as f32).clamp(-2.0, 2.0) } else { 0.0 };
-    EXPOSURE_EV.store(clamped.to_bits(), Ordering::Relaxed);
-}
-
-/// Current exposure offset in EV.
-pub fn exposure_ev() -> f32 {
-    f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
-}
-
-/// Whether a non-zero exposure offset is currently active.
-pub(crate) fn exposure_active() -> bool {
-    exposure_ev().abs() > 1e-4
-}
-
-/// The filters over the finished picture, each 0 (off) and up, as `f32` bits:
-/// 0 clarity (sharpening by local contrast, 0 to 1), 1 vibrance (0 to 1), 2
-/// contrast (0 to 1), 3 smoothing of colour bands (0 off, 1 on). Only on an
-/// SDR output.
-static FILTERS: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
-
-/// Sets filter `k` ([`FILTERS`]) to `v` (clamped to 0..=1).
-pub fn ask_filter(k: u8, v: f64) {
-    if let Some(slot) = FILTERS.get(usize::from(k)) {
-        let v = if v.is_finite() { (v as f32).clamp(0.0, 1.0) } else { 0.0 };
-        slot.store(v.to_bits(), Ordering::Relaxed);
-    }
-}
-
-/// Filter `k`'s strength.
-pub(crate) fn filter(k: u8) -> f32 {
-    FILTERS.get(usize::from(k)).map_or(0.0, |s| f32::from_bits(s.load(Ordering::Relaxed)))
-}
-
-/// Whether the first plane is to be drawn (not copied): an exposure
-/// offset or a filter is on.
-pub(crate) fn adjust_active() -> bool {
-    exposure_active() || (0..5).any(|k| filter(k) > 1e-4)
-}
-
-/// Status string for the F10 settings menu.
-pub fn exposure_status() -> String {
-    let ev = exposure_ev();
-    if ev.abs() <= 1e-4 {
-        String::new()
-    } else {
-        let sign_ev = format!("{ev:+.2}");
-        let mul = format!("{:.2}", ev.exp2());
-        rockstche_core::i18n::format("status.exposure_active", &[&sign_ev, &mul])
-    }
-}
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
 const VIEWS: u32 = 64;
 
 /// What the planes are drawn with: the heap of their views, the root
-/// signature, and a pipeline for each back buffer format, blending or not
+/// signature, and a pipeline for each back buffer format and pass kind
 /// (`None`: the host refused).
 struct Pass {
     views: ID3D12DescriptorHeap,
@@ -315,7 +54,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<(i32, PassKind, Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -359,7 +98,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 8,
+                        Num32BitValues: CONSTANTS as u32,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -411,28 +150,31 @@ impl Pass {
         }
     }
 
-    /// The pipeline that draws into a target of `format`, blending over it
-    /// (`blend`) or not.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
+    /// Pipeline for the target format and the layer being drawn.
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, kind: PassKind) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
+        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, kind)) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format, blend) {
+        let pipeline = match self.make(device, format, kind) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
+                tracing::warn!(error = %e, format = format.0, ?kind, "present planes: no pipeline to draw one, it is not shown");
                 None
             }
         };
-        made.push((format.0, blend, pipeline.clone()));
+        made.push((format.0, kind, pipeline.clone()));
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, kind: PassKind) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        // The regular scene and UI shaders contain no correction math or branch.
+        let (source, entry) =
+            if kind == PassKind::Corrected { (CORRECTED, s!("correct_scene")) } else { (SOURCE, s!("texel")) };
+        let ps = crate::host::compile(source, entry, s!("ps_5_1"))?;
+        let blend = kind == PassKind::Overlay;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -474,55 +216,52 @@ impl Pass {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassKind {
+    Scene,
+    Overlay,
+    Corrected,
+}
+
+impl Layer {
+    fn kind(&self) -> PassKind {
+        match self {
+            Self::Scene => PassKind::Scene,
+            Self::Overlay => PassKind::Overlay,
+            Self::Corrected(_) => PassKind::Corrected,
+        }
+    }
+}
+
+pub(crate) enum Layer {
+    Scene,
+    Overlay,
+    Corrected(Correction),
+}
+
+/// What the corrected scene is changed by.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Correction {
+    /// Of the yellow cast (`crate::color_filter`), 0 to 1.
+    pub reduction: f32,
+    /// In photographic steps, 0 for none.
+    pub exposure: f32,
+    /// The filters of SDR pictures, 0 to 1 each: clarity, vibrance, contrast,
+    /// smoothing of gradients.
+    pub filters: [f32; 4],
+    /// The Visual Lab's strength (above 0 to 1) plus its profile (0 to 3), 0 for none.
+    pub visual: f32,
+}
+
+/// The passes' constants, as `planes.hlsl` names them.
+const CONSTANTS: usize = 9;
+
 /// Records into `list`, a list of the layer's own, the draw of `plane`
 /// over all of `back`: `back` a render target of `size` and `format`,
-/// `plane` readable by pixel shaders and viewed as `viewed`; blended over
-/// what `back` holds (`blend`) or in place of it. The draw sets the list's
+/// `plane` readable by pixel shaders and viewed as `viewed`; overlays blend
+/// over what `back` holds, scenes replace it. The draw sets the list's
 /// descriptor heap, root signature, pipeline, target, viewport, scissor
 /// and topology and puts none of them back. False if nothing was drawn.
-/// Computes an aspect-preserving viewport inside `buf` (`[buf_w, buf_h]`) for a window
-/// client size `win` (`[win_w, win_h]`) so DWM's stretch onto 16:10 (`1920x1200`),
-/// 21:9 (`3440x1440`), or 32:9 (`5120x1440`) monitors produces unstretched square pixels
-/// with black letterbox/pillarbox bars (Issue #22). Returns `None` when the aspect ratio
-/// already matches within 1% (all 16:9 monitors) or when `ROCKSTCHE_STRETCH=1` is set.
-fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    if buf[0] == 0 || buf[1] == 0 || win[0] == 0 || win[1] == 0 {
-        return None;
-    }
-    let buf_ar = buf[0] as f32 / buf[1] as f32;
-    let win_ar = win[0] as f32 / win[1] as f32;
-    if (win_ar - buf_ar).abs() / buf_ar < 0.01 {
-        return None;
-    }
-    let (bw, bh) = (buf[0] as f32, buf[1] as f32);
-    let (x, y, w, h) = if win_ar < buf_ar {
-        // Taller monitor (e.g. 1920x1200 16:10): letterbox top & bottom.
-        let h = bh * (win_ar / buf_ar);
-        (0.0, (bh - h) * 0.5, bw, h)
-    } else {
-        // Wider monitor (e.g. 3440x1440 21:9, 5120x1440 32:9): pillarbox left & right.
-        let w = bw * (buf_ar / win_ar);
-        ((bw - w) * 0.5, 0.0, w, bh)
-    };
-    Some(D3D12_VIEWPORT {
-        TopLeftX: x,
-        TopLeftY: y,
-        Width: w,
-        Height: h,
-        MinDepth: 0.0,
-        MaxDepth: 1.0,
-    })
-}
-
-pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    static STRETCH: OnceLock<bool> = OnceLock::new();
-    if *STRETCH.get_or_init(|| std::env::var("ROCKSTCHE_STRETCH").is_ok_and(|v| v.trim() == "1")) {
-        return None;
-    }
-    let win = crate::host::shown_client_size()?;
-    aspect_viewport_for(buf, win)
-}
-
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -531,28 +270,26 @@ pub(crate) fn record(
     format: DXGI_FORMAT,
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
-    blend: bool,
-) -> bool {
-    let target = host.rtv(0, Some(back), None);
-    record_to(host, list, target, size, format, plane, viewed, blend, aspect_viewport(size))
-}
-
-/// As [`record`], with the caller's render target view and viewport. The AMD
-/// present callback uses its own view and the viewport of the prepared frame.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn record_to(
-    host: &crate::host::Host,
-    list: &ID3D12GraphicsCommandList,
-    target: D3D12_CPU_DESCRIPTOR_HANDLE,
-    size: [u32; 2],
-    format: DXGI_FORMAT,
-    plane: &ID3D12Resource,
-    viewed: DXGI_FORMAT,
-    blend: bool,
-    viewport: Option<D3D12_VIEWPORT>,
+    layer: Layer,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
+    let Some(pipeline) = pass.pipeline(&host.device, format, layer.kind()) else { return false };
+    draw(pass, &host.device, list, &pipeline, host.rtv(0, Some(back), None), size, plane, viewed, layer, crate::hdr::hdr_active());
+    true
+}
+
+fn draw(
+    pass: &Pass,
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    pipeline: &ID3D12PipelineState,
+    target: D3D12_CPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    layer: Layer,
+    hdr: bool,
+) {
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
@@ -567,73 +304,74 @@ pub(crate) fn record_to(
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
-        host.device.CreateShaderResourceView(plane, Some(&view), cpu);
+        device.CreateShaderResourceView(plane, Some(&view), cpu);
         crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
-        list.SetPipelineState(&pipeline);
+        list.SetPipelineState(pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
+        let blend = matches!(layer, Layer::Overlay);
+        let mut flags: u32 = if hdr && blend {
             2
         } else if hdr {
             1
         } else {
             0
         };
-        let [clarity, vibrance, contrast, deband, visual] = if blend { [0.0f32; 5] } else { std::array::from_fn(|k| filter(k as u8)) };
-        // Filter 5 picks the Visual Lab's profile (0 Iluminação, 1 Fotográfico,
-        // 2 Retratos, 3 Somente detalhes): the shader reads the strength plus it.
-        let visual = if visual > 0.0 { visual.min(1.0) + filter(5).round().clamp(0.0, 3.0) } else { visual };
-        let constants = [
-            exposure_mul.to_bits(),
-            paper_white.to_bits(),
+        let correction = if let Layer::Corrected(correction) = layer {
+            if matches!(
+                viewed,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            ) {
+                flags |= 4;
+            }
+            correction
+        } else {
+            Correction::default()
+        };
+        let [clarity, vibrance, contrast, deband] = correction.filters.map(f32::to_bits);
+        let constants: [u32; CONSTANTS] = [
+            crate::hdr::paper_white().to_bits(),
             flags,
-            clarity.to_bits(),
-            vibrance.to_bits(),
-            contrast.to_bits(),
-            deband.to_bits(),
-            visual.to_bits(),
+            correction.reduction.to_bits(),
+            correction.exposure.exp2().to_bits(),
+            clarity,
+            vibrance,
+            contrast,
+            deband,
+            correction.visual.to_bits(),
         ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let vp = viewport.unwrap_or(D3D12_VIEWPORT {
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
             Height: size[1] as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
-        });
-        if !blend && viewport.is_some() {
-            list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
-        }
-        list.OMSetRenderTargets(1, Some(&target), false, None);
-        list.RSSetViewports(&[vp]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
-        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        }]);
+        list.RSSetScissorRects(&[RECT {
+            left: 0,
+            top: 0,
+            right: size[0] as i32,
+            bottom: size[1] as i32,
+        }]);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(
+            4,
+        ));
         list.DrawInstanced(3, 1, 0, 0);
     }
-    true
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
-        assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
-        assert!(aspect_viewport_for([3840, 2160], [2560, 1440]).is_none());
-        // 1920x1200 (16:10): letterboxed vertically so displayed image is 1920x1080
-        let vp = aspect_viewport_for([3840, 2160], [1920, 1200]).unwrap();
-        assert_eq!(vp.TopLeftX, 0.0);
-        assert!((vp.Height - 1944.0).abs() < 0.5);
-        assert!((vp.TopLeftY - 108.0).abs() < 0.5);
-        // 3440x1440 (21:9): pillarboxed horizontally so displayed image is 2560x1440
-        let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
-        assert_eq!(uw.TopLeftY, 0.0);
-        assert!((uw.Width - 2857.67).abs() < 1.0);
-    }
+#[cfg(all(test, windows))]
+#[test]
+fn color_filter_and_overlay_shader_compiles() {
+    use windows::core::s;
+    crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).unwrap();
+    crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).unwrap();
+    crate::host::compile(CORRECTED, s!("correct_scene"), s!("ps_5_1")).unwrap();
 }
+
+#[cfg(all(test, windows))]
+mod tests;

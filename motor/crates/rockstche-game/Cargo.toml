@@ -11,6 +11,7 @@ publish.workspace = true
 memchr.workspace = true
 rockstche-core.workspace = true
 rockstche-formats.workspace = true
+rockstche-overlay = { path = "../rockstche-overlay" }
 zlib-rs.workspace = true
 
 [target.'cfg(windows)'.dependencies]

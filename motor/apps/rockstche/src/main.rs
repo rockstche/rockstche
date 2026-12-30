@@ -3,77 +3,127 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
-mod advisor;
 mod agility;
+mod batch_contexts;
 mod census;
 mod copyback;
+mod evidence;
+mod first_person_fov;
 mod heap_events;
 mod hooks;
 mod inspect;
 mod mips;
 mod mods;
-#[cfg(windows)]
-mod nvprofile;
 mod pieces;
 mod play;
-mod reflections;
+mod rain;
+mod record_room;
 mod run;
 mod shader;
 mod subrender;
+mod shader_manifest;
 mod translate;
-mod ultrawide;
-mod ziplogs;
+mod weather;
 
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-/// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
-/// bundles it with its default features), whose per-thread heaps keep the
-/// translation workers and the recording threads from queueing on the
-/// system heap's locks. It replaces no `malloc`: only what goes through
-/// Rust's global allocator comes from mimalloc (ours, and the blocks
-/// `XMemAllocDefault` takes with `std::alloc::alloc`), while the title's
-/// CRT `malloc`, `XMemVirtualAlloc`, the graphics runtime and the driver
-/// keep the system's heaps and `VirtualAlloc`, and no block is freed by an
-/// allocator other than its own. Its memory comes from `VirtualAlloc` with
-/// no fixed address, only a hint from 2 TiB up that falls back to an
-/// address the OS picks when that range is taken, so its blocks normally
-/// lie above 2^40 as the system heap's do: the same exposure, not a
-/// guarantee. Freed pages are scheduled for decommit once
-/// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
-/// is checked while the allocator runs or collects, so idle time alone
-/// does not promise the memory back.
+/// The process's allocator: mimalloc v3 (3.3.2), whose per-thread heaps
+/// keep the translation workers and the recording threads from queueing on
+/// the system heap's locks. Only Rust's global allocator goes through
+/// mimalloc; the title's CRT `malloc`, `XMemVirtualAlloc`, D3D12 and the
+/// driver keep the system's heaps and `VirtualAlloc`.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// In diagnostics builds every block of ours is counted on its way to
-/// mimalloc (`rockstche_gpu` `copystat`'s memory lines). Only this binary's own
-/// `diagnostics` feature selects it: other binaries and the tests, and a
-/// build that turns on just `rockstche-gpu/diagnostics` (feature unification
-/// included), leave their allocator uncounted and those counters at zero.
 #[cfg(feature = "diagnostics")]
 #[global_allocator]
 static HEAP: rockstche_gpu::Counting<mimalloc::MiMalloc> = rockstche_gpu::Counting(mimalloc::MiMalloc);
 
+/// mimalloc commit tuning, from DarlingLucia `03ad2d8` (on the MiniXS
+/// v2.1 base): purge freed pages after 200 ms instead of v3's 1000 ms and
+/// commit page memory on demand, part of the lower commit charge of
+/// DarlingLucia's v2.1.1 low-spec preset. Enum ids of `mi_option_e` in the mimalloc v3 the
+/// `mimalloc` 0.1.52 / `libmimalloc-sys` 0.1.49 crates build (their default;
+/// no `v2` feature here), checked against `c_src/mimalloc/v3/include/mimalloc.h`:
+/// `mi_option_purge_delay` = 15, `mi_option_page_commit_on_demand` = 40.
+/// Recheck both when bumping `libmimalloc-sys` (v2 has no
+/// `page_commit_on_demand`; its option list ends at 38).
+#[cfg(windows)]
+const MI_OPTION_PURGE_DELAY: i32 = 15;
+#[cfg(windows)]
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+
+#[cfg(windows)]
+unsafe extern "C" {
+    // Exported by the mimalloc library the `mimalloc` crate links (without
+    // its `extended` feature the binding is not re-exported).
+    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+}
+
+/// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
+/// only: a `MIMALLOC_PURGE_DELAY` / `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
+/// environment variable marks its option initialised and still wins.
+#[cfg(windows)]
+fn tune_allocator() {
+    // SAFETY: writes mimalloc's option table for valid v3 option ids only.
+    unsafe {
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+    }
+}
+
+/// The build's identity (`build.rs` `build_id`), kept in the executable as
+/// `ROCKSTCHE-BUILD-ID:<id>;` for the release script to check and logged at start.
+#[used]
+static BUILD_ID: &str = concat!("ROCKSTCHE-BUILD-ID:", env!("ROCKSTCHE_BUILD_ID"), ";");
+
 #[derive(Parser)]
 #[command(
     name = "rockstche",
-    version = option_env!("ROCKSTCHE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
-    about = "Run an Xbox Series title natively on Windows"
+    version,
+    about = "ROCKSTCHE - Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
-    /// Display language (e.g. en, de, fr, pl, tr, zh-CN, zh-TW, auto).
-    #[arg(long, global = true, value_name = "TAG")]
-    lang: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Replay a private descriptor table trace on the CPU with the title closed.
+    #[cfg(feature = "replay")]
+    ReplayTables {
+        /// Complete .vkt captured with ROCKSTCHE_TABLE_REPLAY_CAPTURE.
+        capture: PathBuf,
+        /// New directory for the verification report and timing samples.
+        #[arg(long)]
+        out: PathBuf,
+        /// Even number of four-slot control blocks, from 2 through 64.
+        #[arg(long, default_value_t = 12)]
+        iterations: u32,
+        /// Number of worker threads across independent recorded lanes.
+        #[arg(long, default_value_t = 1)]
+        workers: usize,
+    },
+    /// Replay one private HDR sharpening capture without starting the title.
+    #[cfg(feature = "replay")]
+    Replay {
+        /// A complete .vkr captured with ROCKSTCHE_REPLAY_CAPTURE.
+        capture: PathBuf,
+        /// New directory for raw samples, metadata and HLSL.
+        #[arg(long)]
+        out: PathBuf,
+        /// Trusted local compute DXIL. Defaults to the tiled version of the same shader.
+        #[arg(long)]
+        candidate: Option<PathBuf>,
+        /// Even number of ABBA/BAAB blocks in each of A/A and A/B.
+        #[arg(long, default_value_t = 24)]
+        blocks: u32,
+    },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -118,6 +168,18 @@ enum Command {
     /// translator and report what it cannot handle yet.
     Translate {
         paths: Vec<PathBuf>,
+        /// Measure original translations without loading replacements or a device.
+        #[arg(long, requires = "profile", conflicts_with_all = ["pipelines", "list"])]
+        digests: Option<PathBuf>,
+        #[arg(long, requires = "digests", conflicts_with_all = ["pipelines", "list"])]
+        profile: Option<String>,
+        /// Compare every retained value placement symbolically and report undecided forms.
+        #[arg(long, requires = "digests")]
+        check_placement: bool,
+        #[arg(long, hide = true, requires = "digests")]
+        promoted_only: bool,
+        #[arg(long, hide = true, requires = "digests")]
+        reverse: bool,
         /// Check emitted DXIL with dxil.dll's validator (`ROCKSTCHE_DXIL`,
         /// else the newest Windows SDK's).
         #[arg(long)]
@@ -128,7 +190,51 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
-        /// Worker threads (default: every logical core).
+        /// Worker threads (default: every logical core; with --pipelines
+        /// 3/4 of them, 2 to 24, fewer on low commit headroom).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
+    /// Generate and check all release translation profiles in isolated workers.
+    ShaderManifest {
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Reuse successful DXIL checks across runs in a trusted local file
+        /// (defaults to ROCKSTCHE_DXIL_VALIDATE_CACHE, otherwise this run only).
+        #[arg(long, value_name = "PATH", conflicts_with = "worker")]
+        validation_cache: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        worker: Option<String>,
+        #[arg(long, hide = true, requires = "worker")]
+        validated_cache: Option<PathBuf>,
+    },
+    /// Verify the embedded translation manifest and optionally compare a prior set.
+    ShaderKey {
+        #[arg(long)]
+        diff: Option<PathBuf>,
+        #[arg(long, requires = "diff")]
+        require_equal: bool,
+    },
+    /// Pre-warm the gameplay disk shader cache (`ROCKSTCHE_CACHE_DIR/shaders`)
+    /// using the exact same host device limits and cache key as `rockstche run`.
+    PrepareShaders {
+        paths: Vec<PathBuf>,
+        /// Match the console selected for gameplay.
+        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
+        console: Console,
+        /// Also warm host D3D12 pipelines for each translated shader (alias for full).
+        #[arg(long, conflicts_with = "prepare_mode")]
+        pipelines: bool,
+        /// Choose offline preparation. Without either flag, only translate shaders.
+        #[arg(long, value_enum)]
+        prepare_mode: Option<translate::PrepareMode>,
+        /// Worker threads. Pipeline checks default to 3/4 of logical CPUs,
+        /// capped at 24 (8 on AMD). Low memory can reduce concurrency.
         #[arg(long)]
         jobs: Option<usize>,
     },
@@ -147,10 +253,10 @@ enum Command {
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
-        /// The title's budget for streamed memory (texture levels and
-        /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit.
+        /// Target in MB for lowering texture and geometry category budgets,
+        /// relative to the console's streaming pool. The native total pool
+        /// stays available for required loads. The title drops levels to fit
+        /// the category targets.
         #[arg(long, value_name = "MB")]
         stream_budget: Option<u64>,
         /// The budget of the card's memory the layer goes by, in MB, in
@@ -166,27 +272,19 @@ enum Command {
     /// Show the paths the environment gives (`ROCKSTCHE_GAME_DIR`,
     /// `ROCKSTCHE_CACHE_DIR`, `ROCKSTCHE_DATA_DIR`) and check them.
     Config,
-    /// Make every pipeline earlier runs listed, with no title running (the
-    /// launcher's preload): the next start finds them made.
-    #[command(hide = true)]
-    Preload,
-    /// Bundle the latest logs and settings into a `.zip` with the Windows
-    /// username stripped out for safe bug reports.
-    ZipLogs,
-    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
-    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
-    #[cfg(windows)]
-    NvProfile {
-        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
-        #[arg(long, value_name = "MB")]
-        mb: Option<u32>,
-        /// Remove the "ROCKSTCHE (shader heap)" profile (requires Administrator).
-        #[arg(long)]
-        remove: bool,
-        /// Extra executable names to include alongside `rockstche.exe`.
-        #[arg(long = "exe", value_name = "EXE")]
-        exes: Vec<String>,
-    },
+    /// Configure the NVIDIA shader heap for ROCKSTCHE.
+    /// Returns 0 on success, 1 on failure, 2 if administrator rights are
+    /// required, or 3 if no NVIDIA driver settings are available.
+    // VILauncher reports the hyphenated spelling (#668).
+    #[command(visible_alias = "nv-profile")]
+    Nvprofile,
+}
+
+impl Command {
+    /// Whether this starts the title: only `run` with `--execute` does.
+    fn starts_title(&self) -> bool {
+        matches!(self, Command::Run { execute: true, .. })
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -201,24 +299,103 @@ enum Console {
     SeriesS,
 }
 
+/// Opened by the launcher (`play`, its window hidden), an error that ends the
+/// game would leave nothing behind: it goes to the log and to a message on
+/// the screen too.
+fn main() -> Result<()> {
+    let command = std::env::args().nth(1);
+    if matches!(command.as_deref(), Some("play" | "run")) {
+        play::require_agility()?;
+    }
+    let result = real_main();
+    if let Err(error) = &result {
+        tracing::error!("the engine stopped: {error:#}");
+        rockstche_core::logging::flush();
+        if command.as_deref() == Some("play") {
+            play::say_error(error);
+        }
+    }
+    result
+}
+
 fn real_main() -> Result<()> {
-    // The ROCKSTCHE launcher's `play`: its settings, then the `run` it stands for.
+    #[cfg(windows)]
+    tune_allocator();
+    // The launcher's `play`: its settings, then the `run` it stands for.
     let play = play::args().transpose()?;
+    let cli = match &play {
+        Some(args) => Cli::try_parse_from(args),
+        None => Cli::try_parse(),
+    };
+    // The title's 32-bit graphics heap needs 185 MB in one piece below 4 GB.
+    // Keep its place before the log's thread, the mods, the title's images
+    // and the drivers can take it. Nothing but a run of the title needs it.
+    let low_memory = cli
+        .as_ref()
+        .is_ok_and(|cli| cli.command.starts_title())
+        .then(rockstche_hle::modules::xmem::reserve_low4g_cushion);
+    rockstche_gpu::overlay::set_version(env!("CARGO_PKG_VERSION"));
     rockstche_core::logging::init();
+    // The preparation of the shaders keeps its window: its progress shows there.
+    if play.as_ref().and_then(|args| args.get(1)).is_some_and(|command| command == "run") {
+        play::hide_console();
+    }
+    struct LogFlushGuard;
+    impl Drop for LogFlushGuard {
+        fn drop(&mut self) {
+            rockstche_core::logging::flush();
+        }
+    }
+    let _log_flush = LogFlushGuard;
+    // The baseline launcher inspects this marker before starting a v3 binary
+    // on older CPUs. Leave custom builds targeting a lower baseline alone.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "bmi1",
+        target_feature = "bmi2",
+        target_feature = "f16c",
+        target_feature = "fma",
+        target_feature = "lzcnt",
+        target_feature = "movbe",
+        target_feature = "popcnt",
+        target_feature = "sse4.2",
+        target_feature = "cmpxchg16b",
+    ))]
+    std::hint::black_box("ROCKSTCHE-CPU:x86-64-v3;");
+    // Logs the whole marker so link-time optimisation cannot drop its text.
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        build = std::hint::black_box(BUILD_ID),
+        "rockstche build"
+    );
+    if let Some(args) = &play {
+        tracing::info!(
+            command = args[1..].join(" "),
+            given = std::env::var(play::GIVEN).unwrap_or_default(),
+            "launcher: its choices"
+        );
+    }
+    if let Some(low_memory) = low_memory {
+        low_memory.log("at the start");
+    }
     rockstche_tracy::thread_name("rockstche-main");
     rockstche_tracy::wait_for_profiler();
-    let cli = match play {
-        Some(args) => {
-            // The preload keeps its window: its progress shows there.
-            if args.get(1).is_none_or(|a| a != "preload") {
-                play::hide_console();
-            }
-            Cli::parse_from(args)
-        }
-        None => Cli::parse(),
-    };
-    rockstche_core::i18n::initialize(cli.lang.as_deref());
+    let cli = cli.unwrap_or_else(|error| {
+        rockstche_core::logging::flush();
+        error.exit()
+    });
     match cli.command {
+        #[cfg(feature = "replay")]
+        Command::ReplayTables { capture, out, iterations, workers } => {
+            rockstche_gpu::tablefill::replay::run(&capture, &out, iterations, workers)
+                .map_err(anyhow::Error::msg)
+        }
+        #[cfg(feature = "replay")]
+        Command::Replay { capture, out, candidate, blocks } => {
+            rockstche_gpu::sharpen::replay::run(&capture, &out, candidate.as_deref(), blocks)
+                .map_err(anyhow::Error::msg)
+        }
         Command::Inspect {
             file,
             imports,
@@ -237,17 +414,74 @@ fn real_main() -> Result<()> {
         } => shader::run(paths, verbose || disasm, disasm),
         Command::Translate {
             paths,
+            digests,
+            profile,
+            check_placement,
+            promoted_only,
+            reverse,
             validate,
             pipelines,
             list,
             jobs,
         } => {
+            if let (Some(out), Some(profile)) = (digests, profile) {
+                let options = translate::digests::CollectOptions {
+                    validated_cache: None,
+                    validate,
+                    jobs: jobs.unwrap_or_else(|| {
+                        rockstche_core::processors().map_or(4, usize::from)
+                    }),
+                    check_placement,
+                    promoted_only,
+                    reverse,
+                };
+                return translate::digests::run(paths, &out, &profile, options);
+            }
             // `ROCKSTCHE_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
-            if let Some(n) = view_limit_from_env(std::env::var("ROCKSTCHE_VIEW_LIMIT").ok().as_deref()) {
+            if let Some(n) = std::env::var("ROCKSTCHE_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
                 rockstche_hle::translate_as_host(n);
             }
+            if pipelines {
+                rockstche_loader::report_unhandled_crashes();
+            }
             translate::run(paths, validate, pipelines, list, jobs)
+        }
+        Command::ShaderManifest { paths, out, check, jobs, validation_cache, worker, validated_cache } => {
+            if let Some(profile) = worker {
+                anyhow::ensure!(check, "worker requires --check");
+                return shader_manifest::check_profile(
+                    &paths,
+                    &profile,
+                    jobs.unwrap_or(2),
+                    &out,
+                    validated_cache.as_deref(),
+                )
+                .map(|_| ());
+            }
+            let validation_cache = validation_cache.or_else(|| {
+                std::env::var_os("ROCKSTCHE_DXIL_VALIDATE_CACHE")
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from)
+            });
+            shader_manifest::run(paths, out, check, jobs, validation_cache)
+        }
+        Command::ShaderKey { diff, require_equal } => shader_manifest::key(diff, require_equal),
+        Command::PrepareShaders {
+            paths,
+            console,
+            pipelines,
+            prepare_mode,
+            jobs,
+        } => {
+            use translate::PrepareMode;
+            // Include the faulting module in the launcher's current-run diagnostics.
+            rockstche_loader::report_unhandled_crashes();
+            let mode = prepare_mode.unwrap_or(if pipelines { PrepareMode::Full } else { PrepareMode::Fast });
+            if matches!(console, Console::SeriesS) {
+                rockstche_gpu::console::set(rockstche_gpu::console::Console::SeriesS);
+            }
+            translate::prepare_shaders(paths, mode, jobs)
         }
         Command::Run {
             exe,
@@ -259,60 +493,21 @@ fn real_main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // Mods load before the title is mapped and started, as RockstcheCity's do.
             if execute {
-                advisor::check();
-                mods::load_mfg();
+                run::remember_window(&exe);
+                mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }
-            run::run(
-                &exe,
-                unimplemented,
-                strict,
-                execute,
-                console,
-                stream_budget,
-                card_budget,
-                &title_args,
-            )
+            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
         Command::Config => show_config(),
-        Command::Preload => preload(),
-        Command::ZipLogs => ziplogs::run(),
-        #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
-            let own = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-            let names = nvprofile::exe_names(own.as_deref(), &exes);
-            if remove {
-                nvprofile::remove()
-            } else if let Some(mb) = mb {
-                nvprofile::install(mb, &names)
-            } else {
-                nvprofile::status(&names)
-            }
+        Command::Nvprofile => {
+            let status = rockstche_hle::nvprofile::command();
+            rockstche_core::logging::flush();
+            std::process::exit(status)
         }
     }
-}
-
-/// The launcher's preload: the caches as a run opens them, then every
-/// listed pipeline made on all the workers, its progress on the console.
-fn preload() -> Result<()> {
-    use std::io::Write;
-    let cfg = rockstche_core::Config::load()?;
-    rockstche_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    rockstche_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
-    let began = std::time::Instant::now();
-    println!("ROCKSTCHE: pre-carregando shaders e pipelines com todos os nucleos...");
-    let made = rockstche_hle::modules::d3d12x::preload(|made, waiting| {
-        print!("\r  prontos {made}  faltam {waiting}        ");
-        let _ = std::io::stdout().flush();
-    })
-    .ok_or_else(|| anyhow::anyhow!("preload: no D3D12 device"))?;
-    let secs = began.elapsed().as_secs();
-    println!("\nROCKSTCHE: pronto, {made} pipelines em {secs} s.");
-    tracing::info!(made, secs, "preload: every listed pipeline is made");
-    Ok(())
 }
 
 fn show_config() -> Result<()> {
@@ -322,9 +517,6 @@ fn show_config() -> Result<()> {
         Some(p) => format!("{}  (does not exist)", p.display()),
         None => "(not set)".to_owned(),
     };
-    let tag = rockstche_core::i18n::language();
-    let lang_name = rockstche_core::i18n::language_name(tag).unwrap_or(tag);
-    println!("language    : {tag} ({lang_name})");
     println!("game_dir    : {game}");
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
@@ -346,102 +538,104 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     Ok(game.into_iter().collect())
 }
 
-/// Opened by the launcher (`play`, its window hidden), an error that ends
-/// the game (panics: `rockstche_loader::crash`) would leave nothing behind: it goes to the log and to
-/// a message on the screen too.
-fn main() -> Result<()> {
-    // A panic's message and place into the log (the console is not seen when the launcher opens
-    // the engine; code 0x65 alone says nothing of where). Then as before.
-    let before = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let thread = std::thread::current();
-        tracing::error!(
-            thread = thread.name().unwrap_or("?"),
-            "the engine panicked: {info}\n{}",
-            std::backtrace::Backtrace::force_capture()
-        );
-        before(info);
-    }));
-    let command = std::env::args().nth(1);
-    let launched = command.as_deref() == Some("play");
-    // The Agility SDK's runtime (D3D12\ beside this exe, `agility.rs`): without
-    // it the game's own root signatures fail ("D3D12SerializeVersionedRootSignature")
-    // far from the cause. Said plainly before anything starts.
-    if matches!(command.as_deref(), Some("play" | "run")) {
-        let folder = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("D3D12")))
-            .unwrap_or_default();
-        if !folder.join("D3D12Core.dll").is_file() {
-            fatal_message(&format!(
-                "Falta a pasta D3D12 (DirectX 12 da Microsoft que vem no pacote):\n{}\\D3D12Core.dll\n\n\
-                 Sem ela o jogo não abre (erro \"D3D12SerializeVersionedRootSignature\").\n\n\
-                 No launcher: Configurações → Jogo e cache → Verificar arquivos (baixa o que falta). \
-                 Ou extraia de novo o zip completo do ROCKSTCHE, por cima desta pasta, \
-                 e confira se o antivírus não apagou a pasta D3D12.",
-                folder.display()
-            ));
-            anyhow::bail!("the D3D12 folder (Agility SDK) is missing: {}", folder.display());
-        }
-    }
-    let result = real_main();
-    if let Err(error) = &result {
-        tracing::error!("the engine stopped: {error:#}");
-        if launched {
-            // Where `play` puts the logs: the launcher's profile folder.
-            let logs = std::env::var_os("VICTORY_HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| {
-                    std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("ScarlettPC")
-                })
-                .join("logs");
-            fatal_message(&format!(
-                "O jogo não pôde abrir:\n\n{error:#}\n\n\
-                 Os logs para análise ficam nesta pasta:\n{}\n\
-                 (o mais recente é o rockstche-....log mais novo; no launcher, \
-                 o botão Logs de erros abre essa pasta).\n\n\
-                 Se continuar sem abrir pelo launcher, abra o ABRIR-SEM-LAUNCHER.cmd \
-                 que está na pasta do ROCKSTCHE: ele abre o motor direto.",
-                logs.display()
-            ));
-        }
-    }
-    result
-}
-
-fn fatal_message(text: &str) {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        let (body, title) = (wide(text), wide("ROCKSTCHE"));
-        // SAFETY: both strings end in a zero and outlive the call.
-        unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
-    }
-    #[cfg(not(windows))]
-    eprintln!("{text}");
-}
-
-/// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other ROCKSTCHE switches do.
-fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
-    value.and_then(|value| value.trim().parse().ok())
-}
-
 #[cfg(test)]
-mod view_limit_tests {
-    use super::view_limit_from_env;
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
 
     #[test]
-    fn view_limit_accepts_shell_whitespace() {
-        assert_eq!(view_limit_from_env(Some(" 1024 ")), Some(1024));
-        assert_eq!(view_limit_from_env(Some("1024 ")), Some(1024));
-        assert_eq!(view_limit_from_env(Some("\t1024\n")), Some(1024));
+    fn digest_flags_are_paired() {
+        for args in [
+            vec!["rockstche", "translate", "--profile", "amd"],
+            vec!["rockstche", "translate", "--promoted-only"],
+            vec!["rockstche", "translate", "--reverse"],
+            vec!["rockstche", "translate", "--digests", "out"],
+            vec!["rockstche", "translate", "--digests", "out", "--profile", "amd", "--list"],
+            vec!["rockstche", "translate", "--digests", "out", "--profile", "amd", "--pipelines"],
+            vec!["rockstche", "shader-key", "--require-equal"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        let args = ["rockstche", "translate", "--digests", "out", "--profile", "amd"];
+        assert!(matches!(Cli::try_parse_from(args).unwrap().command, Command::Translate {
+            promoted_only: false, reverse: false, ..
+        }));
+        assert!(Cli::try_parse_from(["rockstche", "translate", "--check-placement"]).is_err());
+        let audit = Cli::try_parse_from(args.into_iter().chain(["--check-placement"])).unwrap();
+        assert!(matches!(audit.command, Command::Translate { check_placement: true, .. }));
+        let child = Cli::try_parse_from(args.into_iter().chain(["--promoted-only", "--reverse"])).unwrap();
+        assert!(matches!(child.command, Command::Translate {
+            promoted_only: true, reverse: true, validate: false, ..
+        }));
     }
 
     #[test]
-    fn view_limit_ignores_missing_or_invalid_values() {
-        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
-            assert_eq!(view_limit_from_env(value), None, "{value:?}");
+    fn only_a_run_of_the_title_reserves_low_memory() {
+        let starts = |args: &[&str]| {
+            Cli::try_parse_from([&["rockstche"], args].concat()).is_ok_and(|cli| cli.command.starts_title())
+        };
+        // As the launcher starts it, and as the title starts itself again.
+        assert!(starts(&["run", "game.exe", "--execute"]));
+        assert!(starts(&["run", "game.exe", "--execute", "--console", "series-s", "--", "-again"]));
+        for other in [
+            &["run", "game.exe"][..],
+            &["run", "game.exe", "--", "--execute"],
+            &["prepare-shaders", "folder", "--pipelines"],
+            &["translate", "folder"],
+            &["shader-key"],
+            &["inspect", "game.exe"],
+            &["config"],
+            &["nvprofile"],
+            &["--version"],
+            &["--help"],
+            &["run", "--execute"],
+            &[],
+        ] {
+            assert!(!starts(other), "{other:?}");
         }
+    }
+
+    #[test]
+    fn low_memory_is_reserved_before_anything_is_loaded_or_started() {
+        let source = include_str!("main.rs");
+        let body = &source[source.find("fn real_main() -> Result<()> {").unwrap()..];
+        let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}"));
+        let reserved = at("xmem::reserve_low4g_cushion");
+        for later in ["logging::init()", "wait_for_profiler()", "start_ultrawide(", "load_mods()", "run::run("] {
+            assert!(reserved < at(later), "{later}");
+        }
+        // The second try, before the device and its drivers.
+        let run = include_str!("run.rs");
+        let again = run.find("reserve_low4g_cushion().log(\"before device creation\")").unwrap();
+        assert!(again < run.find("require_gameplay_device()").unwrap());
+    }
+
+    #[test]
+    fn legacy_translate_dispatch_is_unchanged() {
+        let cli = Cli::try_parse_from(["rockstche", "translate", "--list", "--pipelines"]).unwrap();
+        assert!(matches!(cli.command, Command::Translate {
+            digests: None, profile: None, list: true, pipelines: true, ..
+        }));
+    }
+
+    #[test]
+    fn nvprofile_answers_to_nv_profile_too() {
+        for name in ["nvprofile", "nv-profile"] {
+            let cli = Cli::try_parse_from(["rockstche", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(matches!(cli.command, Command::Nvprofile), "{name}");
+            let help = Cli::try_parse_from(["rockstche", name, "--help"]).err().expect("subcommand help");
+            assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");
+            assert!(help.to_string().contains("ROCKSTCHE"), "{help}");
+        }
+        assert!(Cli::try_parse_from(["rockstche", "nv_profile"]).is_err());
+    }
+
+    #[test]
+    fn nvprofile_alias_is_visible_in_help() {
+        let help = Cli::try_parse_from(["rockstche", "--help"]).err().expect("top-level help");
+        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+        let text = help.to_string();
+        assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");
+        assert!(text.contains("nv-profile"), "{text}");
     }
 }

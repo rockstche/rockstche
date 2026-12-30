@@ -15,7 +15,7 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
-use windows_sys::core::{PCSTR, PCWSTR, s, w};
+use windows_sys::core::{PCSTR, PCWSTR, w};
 
 use crate::{HleModule, hle_export};
 
@@ -73,9 +73,7 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // A top-level window with a name (the title's internal name) is named ROCKSTCHE.
-    let name = if parent.is_null() && !name.is_null() { w!("ROCKSTCHE") } else { name };
+    let (x, y, width, height) = fit(ex_style, style, parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -101,8 +99,7 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    let name = if parent.is_null() && !name.is_null() { s!("ROCKSTCHE") } else { name };
+    let (x, y, width, height) = fit(ex_style, style, parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -117,13 +114,26 @@ pub extern "system" fn CreateWindowExA(
 /// the title: 3840x2160 on a Series X), which can exceed the host's screen.
 /// A top-level window larger than the work area is shrunk to fit, keeping
 /// its proportions, and centred; what it shows is scaled to it (the swap
-/// chain stretches).
-fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+/// chain stretches). The main window reopens on the display it was last
+/// used on instead (`rockstche_gpu::windowplace`), if that is attached.
+fn fit(
+    ex_style: u32,
+    style: u32,
+    parent: HWND,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32, i32, i32) {
+    if let Some(place) = rockstche_gpu::windowplace::restore(ex_style, style, parent, width, height) {
+        return place;
+    }
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
         unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
-    let fitted = fit_into(&area, width, height);
+    let room = (area.right - area.left, area.bottom - area.top);
+    let fitted = rockstche_gpu::windowplace::fit_into(room, width, height);
     if !parent.is_null() || known == 0 || fitted == (width, height) {
         return (x, y, width, height);
     }
@@ -132,23 +142,6 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
     (left, top, w, h)
-}
-
-/// `width` x `height` scaled down to fit `area`, or unchanged if it fits
-/// (or is `CW_USEDEFAULT`).
-fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
-    let (aw, ah) = (area.right - area.left, area.bottom - area.top);
-    if width <= 0 || height <= 0 || aw <= 0 || ah <= 0 || (width <= aw && height <= ah) {
-        return (width, height);
-    }
-    let scale = f64::min(
-        f64::from(aw) / f64::from(width),
-        f64::from(ah) / f64::from(height),
-    );
-    (
-        (f64::from(width) * scale) as i32,
-        (f64::from(height) * scale) as i32,
-    )
 }
 
 /// Puts our procedure in front of the title's.
@@ -163,62 +156,17 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
-    super::theme::apply(hwnd);
-    super::gameinput::mnk::register_raw_mouse(hwnd);
+    rockstche_gpu::disable_ime(hwnd);
 }
 
-/// Mouse and keyboard's share of the window's messages
-/// (`super::gameinput::mnk`): `Some` answers the message, the title does not see it.
-fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    use super::gameinput::mnk;
-    // F1: mouse and keyboard on or off (the F10 menu's switch, from a key).
-    if message == wm::WM_KEYDOWN && wparam as u32 == mnk::VK_SWITCH && (lparam & (1 << 30)) == 0 {
-        mnk::set_enabled(!mnk::enabled());
-        return Some(0);
+/// A later subclass gets first refusal on cursor and mouse messages.
+/// Never splice it out or install our procedure again above it.
+pub(crate) fn title_subclassed(hwnd: HWND) -> bool {
+    // SAFETY: read-only queries on our foreground window.
+    unsafe {
+        !wm::GetPropW(hwnd, TITLE_PROC).is_null()
+            && wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC) != window_proc as *const () as isize
     }
-    if !mnk::enabled() {
-        return None;
-    }
-    match message {
-        wm::WM_INPUT if mnk::mouse_captured() => {
-            mnk::on_raw_input(lparam);
-            return Some(0);
-        }
-        wm::WM_SETCURSOR if mnk::native_mouse_enabled() && (lparam & 0xffff) == wm::HTCLIENT as isize => {
-            // SAFETY: plain cursor calls on the window's thread.
-            unsafe {
-                wm::SetCursor(if mnk::mouse_captured() {
-                    std::ptr::null_mut()
-                } else {
-                    wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)
-                });
-            }
-            return Some(1);
-        }
-        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_RBUTTONDOWN | wm::WM_RBUTTONUP | wm::WM_MBUTTONDOWN
-        | wm::WM_MBUTTONUP => {
-            if mnk::on_button(message) {
-                return Some(0);
-            }
-        }
-        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => mnk::on_focus_lost(),
-        wm::WM_MOVE | wm::WM_SIZE => mnk::refresh_cursor_clip(hwnd),
-        wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 => match wparam as u32 {
-            mnk::VK_TOGGLE => {
-                mnk::toggle_capture();
-                return Some(0);
-            }
-            mnk::VK_SENS_DOWN if mnk::native_mouse_enabled() => {
-                mnk::adjust_mouse_sensitivity(1.0 / 1.15);
-            }
-            mnk::VK_SENS_UP if mnk::native_mouse_enabled() => {
-                mnk::adjust_mouse_sensitivity(1.15);
-            }
-            _ => {}
-        },
-        _ => {}
-    }
-    None
 }
 
 extern "system" fn window_proc(
@@ -227,9 +175,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // A close: the user's (close button, Alt+F4, window or taskbar menu),
+    // or a WM_CLOSE sent to the window from outside (Task Manager's End
+    // task, taskkill without /F, a tool). A console title never sees
+    // either; passed on, a WM_CLOSE reaches the title's procedure, which
+    // destroys the window under the swap chain and frame generation.
+    if rockstche_gpu::closes_game_window(hwnd, message, wparam) {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -245,19 +196,12 @@ extern "system" fn window_proc(
     // Alt+Enter is the layer's (a console title has no such key): the
     // window the picture is shown in becomes a borderless one over its
     // monitor, or goes back.
-    if message == wm::WM_SETTINGCHANGE {
-        super::theme::apply_for_setting(hwnd, lparam);
-    }
     if rockstche_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
-    // the original mouse and keyboard (`ROCKSTCHE_MNK=1`) take the window's mouse and key messages
-    // in place of the built-in mouse and keyboard, which then sees none of them.
-    if let Some(answer) = mouse_and_keyboard(hwnd, message, wparam, lparam) {
-        return answer;
-    }
-    if !super::gameinput::mnk::enabled() && super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
-        return 0;
+    // Mouse and keyboard (`gameinput::mnk`): buttons, the wheel, the cursor.
+    if let Some(handled) = rockstche_gpu::window_input(hwnd, message, wparam, lparam) {
+        return handled;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
@@ -268,6 +212,22 @@ extern "system" fn window_proc(
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
+}
+
+/// The window the picture is shown in is gone (`rockstche_gpu::on_window_gone`:
+/// destroyed under the swap chain): the title ends as on a close, with no
+/// `std::process::exit`, whose DLL teardown would run under the frame
+/// generation threads.
+pub(crate) fn window_gone() {
+    end_title("window gone", Box::new(|| {}));
+}
+
+/// Stop accepting async saves and drain pending commits while the save
+/// workers are still running. Flush window placement after the game saves.
+/// Call only when the title is ending.
+pub fn drain_saves() {
+    super::xgamesave::shutdown();
+    rockstche_gpu::windowplace::flush();
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -286,14 +246,18 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!("title: ending ({how})");
         if let Some(then) = then.take() {
+            // Suspend routines can submit saves. Drain before relaunch or
+            // termination even when the suspend deadline won the race.
+            drain_saves();
             then();
         }
         end();
     };
     let late = finish.clone();
+    let refused = finish.clone();
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
-    std::thread::spawn(move || {
+    let suspending = on_thread(std::thread::Builder::new(), move || {
         rockstche_tracy::thread_name("rockstche: title suspend routines");
         super::placement::title_thread();
         for (_, routine, context) in suspend {
@@ -301,10 +265,25 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         }
         finish("suspended");
     });
-    std::thread::spawn(move || {
+    if !suspending {
+        // The routines cannot run, but the saves already submitted still can.
+        refused("no thread for the suspend routines");
+        return;
+    }
+    on_thread(std::thread::Builder::new(), move || {
         std::thread::sleep(SUSPEND_DEADLINE);
         late("did not finish suspending in time");
     });
+}
+
+/// Runs `run` on a thread of its own; false if Windows refuses one (the
+/// system is out of commit memory), where `thread::spawn` would panic and so
+/// end the process inside the title's call.
+fn on_thread(thread: std::thread::Builder, run: impl FnOnce() + Send + 'static) -> bool {
+    thread
+        .spawn(run)
+        .inspect_err(|error| tracing::error!(%error, "title: no thread to end it on"))
+        .is_ok()
 }
 
 /// Set in the environment of a relaunched `rockstche`: an inherited handle
@@ -364,12 +343,171 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
-    super::xgamesave::drain_on_exit();
-    rockstche_gpu::balance::ended();
+    // Release stiff DualSense triggers and stop pad rumble before ending.
+    super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     rockstche_gpu::pipeline::save_pipeline_cache();
+    rockstche_gpu::dlss::nr::clean_exit(0);
+    let switch = std::env::var_os("ROCKSTCHE_CLEAN_EXIT");
+    let wine = rockstche_gpu::runs_under_wine();
+    // Even without generated frames, Streamline may own the swap chain.
+    let streamline = rockstche_gpu::streamline::active();
+    let frame_generation = rockstche_gpu::dlssfg::running().is_some() || rockstche_gpu::dlssfg::xess_presents();
+    let clean = clean_exit(switch.as_deref(), wine, streamline || frame_generation)
+        && prepare_clean_exit();
+    tracing::info!(
+        wine, streamline, frame_generation, switch = ?switch,
+        "title: calling {}",
+        if clean { "ExitProcess" } else { "TerminateProcess" }
+    );
+    rockstche_core::logging::shutdown();
+    if clean {
+        // SAFETY: end this process normally so the Wine host exit handlers
+        // can commit NVIDIA's driver shader cache (#3842).
+        unsafe { windows_sys::Win32::System::Threading::ExitProcess(0) };
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+/// Whether `end` ends the process with `ExitProcess` (DLL teardown and,
+/// under Wine, the host's exit handlers) instead of `TerminateProcess`.
+/// `ROCKSTCHE_CLEAN_EXIT=1`/`0` decides; otherwise only under Wine, and not
+/// with Streamline or frame generation (avoid DLL teardown under their threads).
+fn clean_exit(env: Option<&std::ffi::OsStr>, wine: bool, teardown_risk: bool) -> bool {
+    match env.and_then(|v| v.to_str()).map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => wine && !teardown_risk,
+    }
+}
+
+/// How long `ExitProcess` may take before the watchdog ends the process
+/// with `TerminateProcess`.
+const CLEAN_EXIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The watchdog delay: `ROCKSTCHE_CLEAN_EXIT_TIMEOUT_MS` in milliseconds, `0`
+/// turns the watchdog off (`None`); unset or unparsable means the default.
+fn clean_exit_timeout(env: Option<&std::ffi::OsStr>) -> Option<Duration> {
+    match env.and_then(|v| v.to_str()).map(|v| v.trim().parse::<u64>()) {
+        Some(Ok(0)) => None,
+        Some(Ok(ms)) => Some(Duration::from_millis(ms)),
+        _ => Some(CLEAN_EXIT_TIMEOUT),
+    }
+}
+
+/// Hide the windows first because Wine can take a minute to exit. Count
+/// visible windows, since an asynchronous hide request may still be pending.
+fn prepare_clean_exit() -> bool {
+    let visible_windows = hide_windows();
+    let Some(timeout) = clean_exit_timeout(std::env::var_os("ROCKSTCHE_CLEAN_EXIT_TIMEOUT_MS").as_deref()) else {
+        tracing::info!(visible_windows, "title: ExitProcess watchdog disabled");
+        return true;
+    };
+    let timeout_ms = timeout.as_millis() as u64;
+    match arm_exit_watchdog(timeout) {
+        Ok(()) => {
+            tracing::info!(visible_windows, timeout_ms, "title: ExitProcess watchdog started");
+            true
+        }
+        Err(error) => {
+            tracing::warn!(
+                visible_windows, timeout_ms, %error,
+                "title: ExitProcess watchdog failed to start, falling back to TerminateProcess"
+            );
+            false
+        }
+    }
+}
+
+/// Ends the process with `TerminateProcess` if `ExitProcess` has not
+/// finished after `timeout`. This covers a stall before `ExitProcess` ends
+/// the other threads (e.g. waiting for the loader lock); a stall after that
+/// point also ends this thread, and only the hidden windows remain.
+fn arm_exit_watchdog(timeout: Duration) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("rockstche: exit watchdog".into())
+        .spawn(move || {
+            std::thread::sleep(timeout);
+            // Logging may already be down. Ignore errors from a closed stderr.
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "rockstche: clean exit timed out, calling TerminateProcess");
+            // SAFETY: ends this process, as `end` does without a clean exit.
+            unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+        })
+        .map(drop)
+}
+
+/// Hides this process's visible top-level windows. Windows of other threads
+/// are hidden asynchronously (their thread may be busy or blocked), so wait
+/// a moment, bounded, for them to go. Returns how many were visible.
+fn hide_windows() -> usize {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+    unsafe extern "system" fn collect(hwnd: HWND, windows: LPARAM) -> i32 {
+        let mut pid = 0u32;
+        // SAFETY: `hwnd` comes from `EnumWindows`; `pid` is a local.
+        unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
+        // SAFETY: as above.
+        if pid == unsafe { GetCurrentProcessId() } && unsafe { wm::IsWindowVisible(hwnd) } != 0 {
+            // SAFETY: `windows` is the `Vec` `hide_windows` passes below.
+            unsafe { (*(windows as *mut Vec<HWND>)).push(hwnd) };
+        }
+        1
+    }
+    let mut windows: Vec<HWND> = Vec::new();
+    // SAFETY: `collect` only pushes into `windows`, which outlives the call.
+    unsafe { wm::EnumWindows(Some(collect), &mut windows as *mut Vec<HWND> as LPARAM) };
+    // SAFETY: plain calls on window handles of this process.
+    unsafe {
+        let me = GetCurrentThreadId();
+        for &hwnd in &windows {
+            if wm::GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) == me {
+                wm::ShowWindow(hwnd, wm::SW_HIDE);
+            } else {
+                wm::ShowWindowAsync(hwnd, wm::SW_HIDE);
+            }
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(250);
+        while windows.iter().any(|&hwnd| wm::IsWindowVisible(hwnd) != 0)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    windows.len()
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::{CLEAN_EXIT_TIMEOUT, clean_exit, clean_exit_timeout};
+    use std::ffi::OsStr;
+    use std::time::Duration;
+
+    #[test]
+    fn clean_exit_only_under_wine_without_frame_generation() {
+        assert!(clean_exit(None, true, false));
+        assert!(!clean_exit(None, true, true));
+        assert!(!clean_exit(None, false, false));
+        assert!(!clean_exit(Some(OsStr::new("")), false, false));
+    }
+
+    #[test]
+    fn clean_exit_switch_overrides_the_default() {
+        assert!(clean_exit(Some(OsStr::new("1")), false, true));
+        assert!(!clean_exit(Some(OsStr::new("0")), true, false));
+        assert!(clean_exit(Some(OsStr::new("junk")), true, false));
+    }
+
+    #[test]
+    fn clean_exit_timeout_parses_the_switch() {
+        assert_eq!(clean_exit_timeout(None), Some(CLEAN_EXIT_TIMEOUT));
+        assert_eq!(clean_exit_timeout(Some(OsStr::new("5000"))), Some(Duration::from_millis(5000)));
+        assert_eq!(clean_exit_timeout(Some(OsStr::new(" 1500 "))), Some(Duration::from_millis(1500)));
+        assert_eq!(clean_exit_timeout(Some(OsStr::new("0"))), None);
+        assert_eq!(clean_exit_timeout(Some(OsStr::new(""))), Some(CLEAN_EXIT_TIMEOUT));
+        assert_eq!(clean_exit_timeout(Some(OsStr::new("-1"))), Some(CLEAN_EXIT_TIMEOUT));
+        assert_eq!(clean_exit_timeout(Some(OsStr::new("20s"))), Some(CLEAN_EXIT_TIMEOUT));
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -385,5 +523,136 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+// Adapted from rinsrevenge's #385. The real shutdown path terminates
+// the process, so only exercise it in a separately filtered test binary.
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    const CHILD: &str = "ROCKSTCHE_TEST_WINDOW_LOST";
+
+    #[test]
+    fn a_refused_thread_is_reported_and_does_not_panic() {
+        let (ran, runs) = std::sync::mpsc::channel();
+        let refused = ran.clone();
+        // No address space holds this stack.
+        let huge = std::thread::Builder::new().stack_size(1 << 47);
+        assert!(!on_thread(huge, move || refused.send("refused").unwrap()));
+        assert!(on_thread(std::thread::Builder::new(), move || ran.send("ran").unwrap()));
+        assert_eq!(runs.recv_timeout(Duration::from_secs(5)), Ok("ran"));
+        assert!(runs.recv_timeout(Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn lost_window_suspends_once_and_has_a_deadline() {
+        let test = concat!(module_path!(), "::lost_window_suspends_once_and_has_a_deadline")
+            .split_once("::")
+            .unwrap()
+            .1;
+        if std::env::args().any(|arg| arg == test)
+            && let Ok(mode) = std::env::var(CHILD)
+        {
+            extern "system" fn suspend(_: u8, _: *mut c_void) {
+                eprintln!("entered suspend");
+                if std::env::var(CHILD).as_deref() == Ok("stall") {
+                    std::thread::sleep(SUSPEND_DEADLINE * 10);
+                }
+                eprintln!("returned from suspend");
+            }
+            assert!(matches!(mode.as_str(), "quick" | "stall"));
+            let mut id = 0;
+            assert_eq!(RegisterAppStateChangeNotification(Some(suspend), std::ptr::null_mut(), &mut id), 0);
+            window_gone();
+            window_gone();
+            std::thread::sleep(SUSPEND_DEADLINE * 4);
+            panic!("shutdown missed the deadline");
+        }
+
+        for mode in ["quick", "stall"] {
+            let start = Instant::now();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, mode)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            while child.try_wait().unwrap().is_none() {
+                if start.elapsed() > SUSPEND_DEADLINE * 6 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("window loss hung in {mode}");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let result = child.wait_with_output().unwrap();
+            assert!(result.status.success(), "{mode}: {result:?}");
+            if mode == "stall" {
+                assert!(start.elapsed() >= SUSPEND_DEADLINE, "shutdown cut short the suspend period");
+            }
+            let log = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(log.matches("entered suspend").count(), 1, "{mode}: {log}");
+            assert_eq!(log.contains("returned from suspend"), mode == "quick", "{mode}: {log}");
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod ime_tests {
+    use super::*;
+
+    /// Whether `hwnd`, a window of this thread, has an input context.
+    pub(crate) fn has_ime(hwnd: HWND) -> bool {
+        #[link(name = "imm32")]
+        unsafe extern "system" {
+            fn ImmGetContext(hwnd: HWND) -> *mut c_void;
+            fn ImmReleaseContext(hwnd: HWND, context: *mut c_void) -> i32;
+        }
+        // SAFETY: the context is released before anything else uses it.
+        unsafe {
+            let context = ImmGetContext(hwnd);
+            if !context.is_null() {
+                ImmReleaseContext(hwnd, context);
+            }
+            !context.is_null()
+        }
+    }
+
+    #[test]
+    fn title_windows_have_no_ime_and_other_windows_keep_theirs() {
+        let null = std::ptr::null_mut();
+        // SAFETY: invisible windows, made and destroyed on this thread.
+        unsafe {
+            let make = || {
+                wm::CreateWindowExW(
+                    0, w!("STATIC"), w!(""), wm::WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, null, null, null, std::ptr::null(),
+                )
+            };
+            let before = make();
+            let had = has_ime(before);
+            let wide = CreateWindowExW(
+                0, w!("STATIC"), w!(""), wm::WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, null, null, null, std::ptr::null(),
+            );
+            let ansi = CreateWindowExA(
+                0, c"STATIC".as_ptr().cast(), c"".as_ptr().cast(), wm::WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, null, null,
+                null, std::ptr::null(),
+            );
+            let after = make();
+            for hwnd in [before, wide, ansi, after] {
+                assert!(!hwnd.is_null());
+            }
+            assert!(!has_ime(wide));
+            assert!(!has_ime(ansi));
+            // Same thread, not the title's: unchanged.
+            assert_eq!((has_ime(before), has_ime(after)), (had, had));
+            for hwnd in [before, wide, ansi, after] {
+                wm::DestroyWindow(hwnd);
+            }
+        }
     }
 }

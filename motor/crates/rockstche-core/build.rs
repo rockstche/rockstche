@@ -1,3 +1,5 @@
+//! Puts the display languages (`locales/*.json`) into the program.
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::Path;
@@ -216,36 +218,11 @@ fn main() {
         .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
         .collect();
     files.sort();
+    let mut output = String::from("const CATALOGS: &[Catalog] = &[\n");
     for path in &files {
         println!("cargo:rerun-if-changed={}", path.display());
-    }
-    let locales: Vec<Locale> = files
-        .iter()
-        .map(|path| {
-            let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            Parser::new(&text)
-                .parse_locale()
-                .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-        })
-        .collect();
-    let english = locales
-        .iter()
-        .position(|locale| locale.tag == "en")
-        .expect("missing English catalog");
-    let mut output = format!("const ENGLISH: usize = {english};\nconst CATALOGS: &[Catalog] = &[\n");
-    for (i, locale) in locales.iter().enumerate() {
-        let path = &files[i];
-        assert!(
-            !locale.tag.trim().is_empty() && !locale.name.trim().is_empty(),
-            "{}: missing language tag or name",
-            path.display()
-        );
-        assert!(
-            !locales[..i].iter().any(|other| other.tag.eq_ignore_ascii_case(&locale.tag)),
-            "{}: duplicate language tag {:?}",
-            path.display(),
-            locale.tag,
-        );
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let locale = Parser::new(&text).parse_locale().unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         writeln!(
             output,
             "Catalog {{ tag: {:?}, name: {:?}, aliases: &{:?}, messages: &[",
@@ -253,22 +230,6 @@ fn main() {
         )
         .unwrap();
         for (key, text) in &locale.messages {
-            assert!(
-                key.contains('.')
-                    && key.split('.').all(|part| {
-                        !part.is_empty()
-                            && part
-                                .bytes()
-                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                    }),
-                "{}: invalid message key {key:?}",
-                path.display(),
-            );
-            assert!(
-                locales[english].messages.contains_key(key),
-                "{}: message key {key:?} has no English text",
-                path.display(),
-            );
             writeln!(output, "({key:?}, {text:?}),").unwrap();
         }
         output.push_str("]},\n");

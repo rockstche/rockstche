@@ -1,100 +1,70 @@
-﻿ROCKSTCHE 1.36.4 para Windows (26/12/2026)
+﻿ROCKSTCHE 1.37.0 para Windows (29/12/2026)
 
 COMO USAR
 1. Extraia a pasta ROCKSTCHE inteira em qualquer lugar (de preferência num SSD).
-2. Abra ROCKSTCHE.exe, vá na aba Configurações → Jogo e cache e clique em Escolher pasta.
+2. Abra ROCKSTCHE.exe, vá em Configurações → Jogo e cache e clique em Escolher pasta.
 3. Escolha a pasta da sua instalação compatível, onde está game_scarlett_master.exe.
-4. Na primeira partida o próprio jogo monta os shaders ("Compilando pipelines" no alto
-   da tela) e pode travar um pouco enquanto isso: deixe terminar.
-   Depois dela, "Pré-carregar shaders" remonta tudo o que já apareceu, com todos os núcleos
-   do processador e sem abrir o jogo (útil depois de atualizar o driver ou o ROCKSTCHE).
-   Numa instalação nova ele ainda não tem o que montar e termina na hora.
-5. Volte à aba Jogar e clique em Abrir jogo. A pasta escolhida fica lembrada.
-   Se o jogo piscar e não abrir pelo launcher, abra o ABRIR-SEM-LAUNCHER.cmd (nesta pasta):
-   ele abre o motor direto, com a pasta do jogo escolhida, e mostra o erro se houver.
-   Os logs para análise (mande para quem for ajudar): botão "Logs de erros" no launcher, ou:
-   %LOCALAPPDATA%\ScarlettPC\logs   (cole isso na barra de endereço do Explorador de Arquivos)
-   O mais recente é o rockstche-....log com a data mais nova.
-   Se algo der errado: Configurações → Jogo e cache → Verificar e corrigir.
-   O launcher confere os arquivos (baixa só o que falta), a pasta do jogo e ajustes do
-   Windows, corrige sozinho o que for simples e diz o que você precisa fazer (BIOS, driver).
-   As opções de tela, renderização e mouse ficam na aba Configurações e valem ao abrir o jogo.
+4. Volte à aba Jogar e clique em ABRIR JOGO. Na primeira vez o ROCKSTCHE prepara os shaders para a
+   sua placa: uma janela mostra quanto falta (uns 10 minutos, mais num processador antigo).
+   Depois o jogo abre sozinho. Nas próximas vezes ele abre direto.
+
+SE ALGO DER ERRADO
+- Configurações → Jogo e cache → Verificar e corrigir: confere os arquivos (baixa só o que falta), a
+  pasta do jogo e ajustes do Windows. Corrige o que for simples e diz o que você precisa fazer.
+- O jogo cai, pisca ou trava: abra pelo ABRIR-MODO-SEGURO.cmd (nesta pasta). Se melhorar, mande o log.
+- O jogo pisca e não abre pelo launcher: abra o ABRIR-SEM-LAUNCHER.cmd. A janela mostra o erro.
+- Os logs para análise: botão "Logs de erros" no launcher, ou %LOCALAPPDATA%\ScarlettPC\logs
+  (cole na barra de endereço do Explorador de Arquivos). O mais novo é o da última partida.
+
+CONFIGURAÇÕES
+As opções do launcher e as do F10 são as mesmas: o que você muda num aparece no outro.
+As do launcher valem ao abrir o jogo. Passe a roda do mouse para ver todas as linhas de cada página.
+O botão "Configurar para este PC" olha o seu PC e sugere as opções. Só muda se você confirmar.
 
 ABA COMPONENTES
-Mostra o que o ROCKSTCHE usa e o que falta no seu PC (motor, DirectX 12, FSR, DLSS, XeSS,
-Visual C++, DirectX antigo e o driver da placa). Clique em Baixar e depois em Instalar.
-O Visual C++ e o DirectX antigo são opcionais: o motor não precisa deles.
+Mostra o que o ROCKSTCHE usa e o que falta no seu PC. Cada linha tem um botão que baixa e instala,
+depois de perguntar. O que vem da internet é conferido antes de entrar na pasta.
+- Para qualquer placa: motor, DirectX 12, SDL 3 (controles), AMD FidelityFX (FSR), Intel XeSS.
+- Para NVIDIA RTX: DLSS, Ray Reconstruction, Streamline (Reflex e gerador de quadros), Frame Warp e o
+  DLSS 5 (render neural). Alguns só servem para certas placas: a linha diz para quais.
+- Itens marcados como não oficiais são feitos ou modificados por outros projetos. São opcionais.
 
 ATUALIZAR O ROCKSTCHE
 O launcher não atualiza sozinho: ele só confere se há versão nova e mostra no botão ao lado de ABRIR JOGO.
-- "Atualizar jogo (versão)": há uma versão nova. Clique, confirme, e ele baixa só o que mudou e abre de novo.
-- "Jogo atualizado": você já está na última.
-- "Verificar atualização": não deu para conferir (sem internet, por exemplo). Clique para tentar de novo.
 Se o jogo está rodando bem, você pode ficar na versão atual e atualizar quando quiser.
 
-SE O JOGO CAIR OU PISCAR DEPOIS DE ATUALIZAR
-Feche tudo e abra pelo ABRIR-MODO-SEGURO.cmd (nesta pasta). Ele desliga as novidades da 1.26.0
-(escrita direta na memória da placa e segunda fila) e da 1.29.0 (memória das cópias, carregamento
-do mundo e nitidez das texturas), as contas rápidas da RX 9000 (1.30.0), a economia de
-memória das placas de 8 GB (1.32.0) a placa em paralelo (1.33.0) e as novidades dos shaders
-e da memória das texturas (1.34.0), e abre sem o mod menu. Na primeira vez assim, o jogo prepara os
-shaders de novo. Se melhorar, mande o log.
+DENTRO DO JOGO
+- F10: configurações do motor.
+- F3: um toque mostra FPS, placa e processador. Outro toque mostra o painel completo. Mais um esconde.
+- Alt + Enter: troca entre janela e tela cheia.
+- Teclado e mouse: veja o GUIA-TECLADO-E-MOUSE.txt.
 
 PLACA DE 8 GB OU POUCO FPS
-- Botão "Configurar para este PC" (aba Jogar): olha o seu PC e sugere as opções. Só muda se você confirmar.
-- "Placa e processador em paralelo" (Configurações → Renderização): no Padrão o jogo mede quem tem
-  folga e, se a placa estiver no limite, liga sozinho na próxima abertura. Em teste. Se uma partida
-  assim cair, ele volta ao normal sozinho.
-- Placas com menos de 10 GB: o motor já economiza memória da placa sozinho. Prefira 1080p, e feche
-  o navegador e o Discord antes de jogar. Se o FPS cair muito depois de um tempo, escolha 2500 MB em
-  Configurações → Renderização → Memória de texturas.
-- Mais FPS em qualquer placa: em Upscaler, escolha "FSR 3.1 (mais FPS, imagem menos limpa)".
-
-DENTRO DO JOGO
-- F10: configurações do motor. As opções aparecem à direita e só muda a que você escolher.
-  A aba DUALSENSE ajusta gatilhos, vibração, zona morta, luz e botões do controle.
-- F3: painel de FPS, memória RAM e memória da placa.
-- Alt + Enter: troca entre janela e tela cheia.
-- A imagem treme só quando você se mexe, numa TV ou monitor de 60 Hz? No F10, ponha o Limite de
-  taxa de quadros em 30 e a Geração de quadros em 2x.
-Os controles de teclado e mouse estão em GUIA-TECLADO-E-MOUSE.txt.
+- Prefira 1080p e feche o navegador e o Discord antes de jogar.
+- Em Upscaler, escolha uma qualidade mais leve ou o "FSR 3.1" (mais FPS, imagem menos limpa).
 
 MOD MENU (KEROSENE)
-O mod menu Kerosene já vem no pacote, ligado e em português. É só para o modo história.
+O mod menu Kerosene vem no pacote, ligado e em português. É só para o modo história.
 - Abra no jogo com F4 (no controle, RB + seta esquerda). Setas andam, Enter escolhe, Backspace volta.
-- F5: primeira pessoa. F8: esconde os avisos. F9: câmera livre. F11: voar. F12: criar e mover objetos.
-- Com ele ligado, as setas do teclado ficam só para o menu; o direcional do jogo continua nas teclas 1 a 4.
-- Para desligar: Configurações → Controles → Mod Menu → Desligado. Os seus outros mods continuam funcionando.
+- Com ele ligado, as setas do teclado ficam só para o menu; o direcional do jogo fica nas teclas 1 a 4.
+- Para desligar: Configurações → Jogo e som → Mod Menu → Desligado. Seus outros mods continuam funcionando.
 - Dinheiro, roupas e personagem podem ficar gravados no save: guarde uma cópia antes de mexer.
 
 CHIMAS GEN (GERAÇÃO DE QUADROS PRÓPRIA, EM TESTE)
-A Chimas Gen é a geração de quadros feita pelo ROCKSTCHE: uma IA treinada só com
-imagens do jogo, que cria um quadro entre dois e deixa menos fantasma nas partes que se
-mexem. Ela dobra os quadros (2x) e gasta cerca de 3,5 ms por quadro gerado.
-- Para ligar: na aba Configurações, em Geração de quadros, escolha "Chimas Gen (teste, IA
-  própria)". Dentro do jogo dá para trocar no F10 (Gerador de quadros) e comparar com o FSR.
-- Precisa de um upscaler ligado (FSR, por exemplo), como as outras gerações de quadros.
-- O F3 mostra "Chimas Gen 2x" e o tempo dela quando estiver ligada.
-- Usa o DirectML que já vem no Windows (nada para instalar). Os pesos da IA são o arquivo
-  chimasgen.bin, nesta pasta. Se algo falhar, o motor volta sozinho aos quadros normais.
-
-SAVE DE 70% PARA TESTAR
-O pacote traz um save com 70% do jogo (pasta save-70).
-- O jogo sempre começa com o seu save (perfil "Principal"; sem save, começa do zero).
-- O de 70% aparece como o perfil "perfil70" na aba Jogar (quadro "Perfil de save") e na aba Perfis.
-  Escolha ele lá (com o jogo fechado) só para testar. Para voltar, escolha "Principal".
+É a geração de quadros feita pelo ROCKSTCHE: uma IA treinada só com imagens do jogo.
+Ligue em Configurações → Geração de quadros, ou no F10. Usa o DirectML que já vem no Windows.
+Os pesos da IA são os arquivos chimasgen.bin e chimasgen-2x.bin, nesta pasta.
 
 PERFIS DE SAVE
-Na aba Jogar (quadro "Perfil de save") ou na aba Perfis, escolha qual save o jogo usa (com o jogo fechado).
-"Novo perfil" cria um save vazio com o nome que você digitar.
+Na aba Jogar (quadro "Perfil de save") ou na aba Perfis, escolha qual save o jogo usa, com o jogo fechado.
+"Novo perfil" cria um save vazio. O perfil "perfil70" tem um save com 70% do jogo, só para testar.
+O jogo sempre começa com o seu save (perfil "Principal").
 
 REQUISITOS
-- Placa de vídeo com o driver atualizado. AMD Radeon (RX 6000, RX 7000 ou RX 9000):
-  funcionando. NVIDIA: em ajustes e teste (se cair, mande o log).
-  NVIDIA RTX: em Configurações → Renderização, o Upscaler "Padrão" usa o DLSS, que já vem
-  na pasta dlss do pacote. Se o DLSS não ligar, o motor usa o FSR no lugar.
-- Windows 11 e 16 GB de RAM ou mais (o jogo usa cerca de 12 GB).
-- Arquivo de paginação do Windows ligado.
+- Placa de vídeo com o driver atualizado. AMD Radeon RX 6000, RX 7000 ou RX 9000: funcionando.
+  NVIDIA GeForce RTX: já roda (confirmado numa RTX 3060). Outros modelos e os recursos extras ainda
+  estão em ajustes e teste: se cair, mande o log.
+- Windows 11 e 16 GB de RAM ou mais. Arquivo de paginação do Windows ligado.
 
 O QUE VEM NO PACOTE
 - ROCKSTCHE.exe: o launcher (rockstche-capa.png é a imagem da aba Jogar).
@@ -103,14 +73,14 @@ O QUE VEM NO PACOTE
 - msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll: bibliotecas do Visual C++ da Microsoft.
 - shader-replace\: shaders corrigidos que o motor usa no lugar de alguns do jogo.
 - fidelityfx-fsr4\: bibliotecas AMD FidelityFX (FSR), com a licença da AMD.
-- dlss\: NVIDIA DLSS (nvngx_dlss.dll e nvngx_dlssg.dll), da NVIDIA Corporation, com a
-  licença da NVIDIA (veja dlss\LEIA-ME-DLSS.txt). Não fazem parte do ROCKSTCHE nem da GPL.
-  Este programa usa a tecnologia NVIDIA DLSS. NVIDIA e DLSS são marcas da NVIDIA Corporation.
+- sdl\: SDL 3 (controles), com a licença dela.
+- xess\: Intel XeSS, com a licença da Intel.
+- dlss\: NVIDIA DLSS, da NVIDIA Corporation (veja dlss\LEIA-ME-DLSS.txt). Não faz parte do ROCKSTCHE
+  nem da GPL. NVIDIA, GeForce, RTX e DLSS são marcas da NVIDIA Corporation.
+- mods\: o mod menu Kerosene e o ViceHook, que o carrega. São projetos de terceiros, com licença
+  própria (em mods\Kerosene\licencas). Não fazem parte do ROCKSTCHE.
 - save-70\: o save de 70% para testar.
-- mods\: o mod menu Kerosene 0.12.1 e o ViceHook, que o carrega. São projetos de terceiros, com
-  licença própria (MIT e outras, em mods\Kerosene\licencas). Não fazem parte do ROCKSTCHE.
-- chimasgen.bin: os pesos da IA Chimas Gen (geração de quadros própria do ROCKSTCHE).
-- fontes\: código-fonte do motor (fontes\motor) e do launcher (fontes\scarlett-launcher.cpp).
+- fontes\: código-fonte do motor e do launcher.
 
 Os arquivos do jogo não vêm no pacote: ficam na sua própria instalação.
 
@@ -118,5 +88,3 @@ COMPILAR O MOTOR
 Instale o Visual Studio (Desenvolvimento para desktop com C++) e o Rust (https://rustup.rs).
 Na pasta fontes\motor: cargo build --release --locked -p rockstche
 Renomeie target\release\rockstche.exe para ROCKSTCHE-motor.exe e coloque-o ao lado do ROCKSTCHE.exe.
-
-Motor NVIDIA RTX em teste. O launcher seleciona o motor pela GPU de alto desempenho do Windows. As opções ficam em Configurações > Motor NVIDIA. Cache e saves NVIDIA ficam em %LOCALAPPDATA%\ScarlettPC\nvidia.

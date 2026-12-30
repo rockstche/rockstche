@@ -21,9 +21,10 @@ pub mod lifecycle;
 pub mod media;
 pub mod net;
 pub mod placement;
+pub mod spatial;
+mod spatial_core;
 pub mod speech;
 pub mod storage;
-pub mod theme;
 pub mod waits;
 pub mod xasync;
 pub mod xg;
@@ -56,17 +57,9 @@ pub(crate) fn all() -> Vec<HleModule> {
         lifecycle::module(),
         net::module(),
         placement::module(),
+        spatial::module(),
         waits::module(),
         xmem::module(),
         xsystem::module(),
     ]
-}
-
-/// `ROCKSTCHE_TRAINER=1` (off by default): maps a shared controller page at `0x5A52_4F58_0000`
-/// for mod menus (Z-ROX) so controller navigation inside the menu is held back from the title.
-pub(crate) fn trainer() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("ROCKSTCHE_TRAINER").is_some_and(|v| v == "1")
-    })
 }

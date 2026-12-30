@@ -12,6 +12,16 @@ pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
 }
 
+/// The `SizeOfImage` of the image mapped at `base` (from rockstchecity/rockstche#1525).
+pub(crate) fn image_size(base: usize) -> usize {
+    // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and the
+    // 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
+    unsafe {
+        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+        ((nt + 0x50) as *const u32).read_unaligned() as usize
+    }
+}
+
 pub fn main_image() -> Option<usize> {
     match MAIN_IMAGE_BASE.load(Ordering::Acquire) {
         0 => None,
@@ -84,6 +94,10 @@ pub struct Title {
     pub storage_bytes: u64,
 }
 
+/// The settings file's name. (`settings.ini` beside it is the earlier
+/// engine's, whose options are others; it stays as it is, for going back.)
+pub const SETTINGS_FILE: &str = "rockstche.ini";
+
 impl Title {
     /// Id, store id and storage quota from the manifest (zero or empty
     /// where it has none); the storage folder is left for the caller.
@@ -95,7 +109,9 @@ impl Title {
                 .find(|(p, _)| p == path)
                 .map(|(_, text)| text.as_str())
         };
-        let id = get("Game/TitleId").and_then(|v| u32::from_str_radix(v, 16).ok());
+        let id = get("Game/TitleId")
+            .filter(|v| v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|v| u32::from_str_radix(v, 16).ok());
         let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
         Title {
             id: id.unwrap_or(0),
@@ -114,7 +130,13 @@ impl Title {
     /// The layer's settings file for the title (`crate::settings`): beside
     /// the saves.
     pub fn settings_file(&self) -> PathBuf {
-        self.storage.with_file_name("settings.ini")
+        self.storage.with_file_name(SETTINGS_FILE)
+    }
+
+    /// Where the game window was last (`rockstche_gpu::windowplace`): beside
+    /// the settings.
+    pub fn window_file(&self) -> PathBuf {
+        self.storage.with_file_name("game-window.json")
     }
 }
 
@@ -181,32 +203,101 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Gives the process the console's millisecond timers. Titles pace
-/// themselves with short waits (the title's audio mixer sleeps
-/// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
-/// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
-/// and Windows 11 drops that request while the window is hidden unless the
-/// process opts out. Process-wide, for the whole run.
+/// Titles pace themselves with short waits (about 4 ms per 5.3 ms mixer
+/// block). Keep millisecond timers even when the window is occluded.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
+
+    disable_ecoqos();
+    // SAFETY: process-wide timer resolution request.
+    unsafe {
+        timeBeginPeriod(1);
+    }
+}
+
+/// ROCKSTCHE_DISABLE_ECOQOS=0 leaves execution speed to Windows while retaining
+/// the timer request. Supply the entire control mask in one process update.
+pub fn disable_ecoqos() {
+    let setting = std::env::var("ROCKSTCHE_DISABLE_ECOQOS").ok();
+    configure_throttling(setting.as_deref(), set_power_throttling);
+}
+
+fn configure_throttling(setting: Option<&str>, mut apply: impl FnMut(u32) -> bool) {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+    };
+    if setting.map(str::trim) == Some("0") {
+        apply(TIMER);
+    } else if !apply(SPEED | TIMER) {
+        // If the combined update is rejected, apply each opt-out independently
+        // so the 1 ms mixer timer opt-out is never dropped silently.
+        apply(SPEED);
+        apply(TIMER);
+    }
+}
+
+fn set_power_throttling(mask: u32) -> bool {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
     };
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ControlMask: mask,
         StateMask: 0,
     };
-    // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
+    // SAFETY: the current process pseudo-handle and state are valid for this call.
+    let ok = unsafe {
         SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
             (&raw const keep).cast(),
             size_of_val(&keep) as u32,
-        );
-        timeBeginPeriod(1);
+        )
+    };
+    if ok == 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::debug!(mask, %error, "could not set process power throttling");
+    }
+    ok != 0
+}
+
+#[cfg(test)]
+#[test]
+fn ecoqos_opt_out_preserves_timers_and_handles_older_windows() {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+    };
+    let masks = |setting, success| {
+        let mut calls = Vec::new();
+        configure_throttling(setting, |mask| {
+            calls.push(mask);
+            success
+        });
+        calls
+    };
+    assert_eq!(masks(None, true), [SPEED | TIMER]);
+    assert_eq!(masks(Some("1"), false), [SPEED | TIMER, SPEED, TIMER]);
+    assert_eq!(masks(Some(" 0 "), true), [TIMER]);
+    assert_eq!(masks(Some("0"), false), [TIMER]);
+}
+
+#[cfg(test)]
+mod title_id_tests {
+    use super::Title;
+
+    fn id(text: &str) -> u32 {
+        Title::from_manifest(&format!("<Game><TitleId>{text}</TitleId></Game>")).id
+    }
+
+    #[test]
+    fn title_id_is_plain_hex() {
+        assert_eq!(id("4D5307E6"), 0x4D5307E6);
+        assert_eq!(id("1f"), 0x1F);
+        // from_str_radix accepts a leading sign; a title id has none.
+        assert_eq!(id("+1F"), 0);
+        assert_eq!(id("+"), 0);
     }
 }

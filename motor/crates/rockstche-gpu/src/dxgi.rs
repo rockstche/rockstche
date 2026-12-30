@@ -131,8 +131,6 @@ struct AdapterDescription {
 }
 const _: () = assert!(size_of::<AdapterDescription>() == 0x130);
 
-const AMD: u32 = 0x1002;
-
 extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
@@ -146,7 +144,7 @@ extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) ->
     let (gpu_optimal, standard) = crate::console::current().title_memory();
     let description = AdapterDescription {
         name,
-        vendor: AMD,
+        vendor: crate::vendor::AMD,
         device: 0,
         subsystem: 0,
         revision: 0,
@@ -233,9 +231,10 @@ fn display_size() -> (u32, u32) {
     })
 }
 
-/// The console's mode list: one 4K mode at 60 Hz, or at 120 Hz with a
-/// frame-rate cap over 60 (the title looks for a 120 Hz one to allow 120 Hz
-/// frame intervals, at every change of its cap).
+/// The console's mode list: one 4K mode at 60 Hz (the title looks
+/// for a 120 Hz one to allow 120 Hz frame intervals).
+/// shortcut: fixed mode, not the host display's; report the host's rates if
+/// a title paces by them.
 extern "system" fn modes(
     _: This,
     _format: u32,
@@ -259,7 +258,7 @@ extern "system" fn modes(
     let mode = Mode {
         width,
         height,
-        refresh: [crate::frame::display_rate(), 1],
+        refresh: [60, 1],
         format: 0,
         scanlines: 1, // progressive
         scaling: 0,

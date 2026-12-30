@@ -1,52 +1,70 @@
 GUIA DE TECLADO E MOUSE - ROCKSTCHE
 ===================================
 
-Cada tecla abaixo faz o mesmo que o botao do controle de Xbox indicado ao lado.
-
-ANTES DE COMECAR
-----------------
-- Espere os shaders terminarem de montar (a contagem no alto da tela) e
-  clique com o botao esquerdo dentro da janela do jogo para prender o mouse.
-- Para soltar o mouse: F6, F10 (abre as configuracoes do motor) ou Alt + Tab.
-- F1 liga e desliga o mouse e teclado (para jogar so no controle, por exemplo).
+- Clique com o botao esquerdo dentro da janela do jogo para prender o mouse.
+- Para soltar o mouse: F6, F10 (configuracoes do motor) ou Alt + Tab.
 - Se um controle estiver ligado, ele tambem funciona (Xbox, DualSense e DualShock 4).
+- Para trocar as teclas: F10 -> Controles, dentro do jogo.
+- As teclas abaixo sao as que ja vem prontas.
 
 
-A PE E DIRIGINDO
-----------------
-Tecla / Mouse                    Controle        O que faz
--------------------------------  --------------  -----------------------------------
-W A S D                          Analogico esq.  Andar / virar o carro
-Mover o mouse (ou I J K L)       Analogico dir.  Camera / mirar
-Botao esquerdo (ou W)            RT              Atirar / acelerar
-Botao direito (ou S)             LT              Mirar / frear e dar re
-Shift esquerdo                   A               Correr
-Espaco                           X               Pular / freio de mao
-R ou Backspace                   B               Recarregar / voltar
-F                                Y               Entrar / sair de veiculo
-E                                Direcional ->   Interagir
-Tab ou botao lateral 4           LB              Roda de armas
-Q ou botao lateral 5             RB              Se proteger (cobertura)
-Rodinha do mouse                 Direcional <->  Trocar de arma
-Ctrl esquerdo                    L3              Agachar / modo furtivo
-C ou botao do meio               R3              Olhar para tras
-1 2 3 4 (ou as setas)            Direcional      Celular e direcional
-V                                View            Trocar a camera
-Esc, P ou M                      Menu            Pausa / mapa
+A PE
+----
+W A S D                          Andar
+Mouse                            Camera / mirar
+Botao esquerdo                   Atirar
+Botao direito                    Mirar
+Shift                            Correr
+Espaco                           Pular
+Ctrl                             Agachar / mergulhar
+R                                Recarregar
+F                                Entrar no veiculo
+E                                Interagir
+Tab                              Roda de armas
+Rodinha do mouse                 Trocar de arma
+Q ou botao lateral 5             Se proteger (cobertura)
+G                                Arremesso rapido
+X                                Trocar o ombro da mira
+C ou botao do meio               Olhar para tras
+Caps Lock ou botao lateral 4     Foco
+V                                Trocar a camera
 
 
-MENUS DO JOGO
--------------
-Setas                            Direcional      Andar pelas opcoes
-Enter                            A               Confirmar
-Backspace                        B               Voltar / cancelar
-Esc                              Menu            Fechar / pausar
+DIRIGINDO
+---------
+W / S                            Acelerar / frear e dar re
+A / D                            Virar
+Espaco                           Freio de mao
+H                                Farois
+N                                Buzina
+Botao direito                    Mirar do veiculo
+F                                Sair do veiculo
+
+
+VOANDO
+------
+Q / E                            Virar para a esquerda / direita
+Shift / Ctrl                     Descer / levantar o nariz
+G                                Trem de pouso
+
+
+CELULAR E MENUS
+---------------
+Setas (ou 1 2 3 4, veja abaixo)  Direcional: celular e opcoes
+Enter                            Confirmar
+Backspace                        Voltar
+Esc                              Pausa / mapa
+
+Com o mod menu Kerosene ligado, as setas ficam so para ele. No jogo, o
+direcional passa para as teclas 1 (cima), 2 (baixo), 3 (esquerda), 4 (direita).
 
 
 TECLAS DO MOTOR (nao sao do jogo)
 ---------------------------------
-F1                               Liga / desliga mouse e teclado
+F10                              Configuracoes do ROCKSTCHE
+F3                               Painel de FPS: simples, completo, escondido
+F4                               Mod menu Kerosene (se estiver ligado)
 F6                               Solta / prende o mouse
-F10                              Configuracoes do ROCKSTCHE (solta o mouse)
-F3                               Mostra / esconde o painel de desempenho
+F7                               Primeira pessoa
+[ e ]                            Sensibilidade da mira, menos e mais
 Alt + Enter                      Troca entre janela e tela cheia

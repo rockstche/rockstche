@@ -24,12 +24,10 @@ struct Pc {
 
 enum class Tier { Low, Entry, Mid, High };
 
-// One choice. In the launcher's profile, "" takes the line away (the default); in the
-// F10 menu's file (`f10`), the value is the option's own text.
+// One choice: a line of the launcher's profile; "" takes it away (the default).
 struct Pick {
     std::string key;
     std::string value;
-    bool f10 = false;
 };
 
 inline std::wstring Upper(std::wstring text)
@@ -114,35 +112,32 @@ inline std::vector<Pick> For(const Pc& pc, const std::string& frames)
         else part = "qualidade";
     } else part = tier == Tier::Entry ? "equilibrio" : "desempenho";
     std::vector<Pick> out{{"RTCHE_RESOLUCAO", size}, {"RTCHE_QUALIDADE", part}};
-    out.push_back({"RTCHE_JOGO_ROCKSTCHE_RESOLUTION", ""}); // F10's lines: the lists' own
-    out.push_back({"RTCHE_JOGO_ROCKSTCHE_UPSCALER", ""});
-    out.push_back({"RTCHE_JOGO_ROCKSTCHE_UPSCALER_SCALE", ""});
-    out.push_back({"RTCHE_JOGO_ROCKSTCHE_FSR_VERSION", ""});
     // DLSS by default on an RTX. FSR 4 where it is light (RX 9000) or there is room for
     // it; FSR 3.1 was 4 FPS faster on an RX 7800 XT.
     out.push_back({"RTCHE_UPSCALER", rtx ? "" : rdna4 || (amd && tier == Tier::High) ? "fsr" : "fsr31"});
     out.push_back({"RTCHE_CONSOLE", ""});
     out.push_back({"RTCHE_TEXTURAS", ""}); // automatic, by the card's memory
-    out.push_back({"RTCHE_JOGO_ROCKSTCHE_TEXTURE_DETAIL", pc.cardMB > 0 && pc.cardMB < 7 * 1024 ? "1 level down" : ""});
+    out.push_back({"RTCHE_VRAM", ""});
+    out.push_back({"RTCHE_OPCAO_texture_detail", pc.cardMB > 0 && pc.cardMB < 7 * 1024 ? "1 level down" : ""});
     // Generated frames take memory; a choice made already stays.
     if (tight) out.push_back({"RTCHE_FG", "0"});
     else if (frames.empty() && amd && tier >= Tier::Mid) out.push_back({"RTCHE_FG", "fsr3"});
 
-    // F10: people and cars by the processor and the card, distance by the card.
+    // People and cars by the processor and the card, distance by the card.
     int people = pc.threads == 0 || pc.threads > 8 ? 100 : pc.threads > 4 ? 75 : 50;
     if (Has(Upper(pc.processor), L"XEON") && Has(Upper(pc.processor), L"E5-")) people = (std::min)(people, 75); // many threads, each slow
     if (tier == Tier::Entry) people = (std::min)(people, 75);
     if (tier == Tier::Low) people = (std::min)(people, 50);
     const std::string crowd = people == 100 ? "" : std::to_string(people) + "%";
-    out.push_back({"RTCHE_JOGO_ROCKSTCHE_CROWD_DENSITY", crowd});
-    out.push_back({"RTCHE_JOGO_ROCKSTCHE_TRAFFIC_DENSITY", crowd});
-    out.push_back({"RTCHE_JOGO_ROCKSTCHE_DRAW_SCALE", tier == Tier::Low ? "60%" : tier == Tier::Entry ? "70%" : ""});
+    out.push_back({"RTCHE_OPCAO_crowd_density", crowd});
+    out.push_back({"RTCHE_OPCAO_traffic_density", crowd});
+    out.push_back({"RTCHE_OPCAO_draw_scale", tier == Tier::Low ? "60%" : tier == Tier::Entry ? "70%" : ""});
     // (The game asks for high shadows; medium is what a lighter port ships with.)
     // An RX 9060 XT with 16 GB keeps the game's own: same frame rate reported, better picture.
-    const char* shadows = tier == Tier::High || (rdna4 && tier == Tier::Mid && pc.cardMB >= 12 * 1024) ? "default" : tier == Tier::Low ? "low" : "medium";
-    out.push_back({"directional_shadow_quality", shadows, true});
-    out.push_back({"local_shadow_quality", shadows, true});
-    out.push_back({"shadow_grass_shadows", tier <= Tier::Entry ? "low" : "default", true});
+    const char* shadows = tier == Tier::High || (rdna4 && tier == Tier::Mid && pc.cardMB >= 12 * 1024) ? "" : tier == Tier::Low ? "low" : "medium";
+    out.push_back({"RTCHE_OPCAO_directional_shadow_quality", shadows});
+    out.push_back({"RTCHE_OPCAO_local_shadow_quality", shadows});
+    out.push_back({"RTCHE_OPCAO_shadow_grass_shadows", tier <= Tier::Entry ? "low" : ""});
     return out;
 }
 

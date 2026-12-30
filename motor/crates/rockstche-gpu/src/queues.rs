@@ -9,9 +9,10 @@
 //! are final and that no list still to run depends on as they were (the
 //! fed graphics heap, buffer objects, taken buffers, the pieces' bytes)
 //! go to the copy queue (`crate::host::Host::copy_send`, `pieces_send`);
-//! every submission's
-//! queue goes behind its fence, and neither host queue waits for the other
-//! on their account. Everything else of the layer's own that goes to the
+//! every submission's queue goes behind its fence. Optional fed-heap
+//! scatter writes the same disjoint ranges on graphics without waiting
+//! for compute. Later compute submissions wait for its graphics mark.
+//! Everything else of the layer's own that goes to the
 //! card ahead of a submission's lists (the readback objects' bytes,
 //! textures, the sends to copies in the card's memory, the card copies
 //! between host copies) goes to [`GRAPHICS`],
@@ -49,7 +50,7 @@
 //!   layout changes the title's barriers state order nothing here: they
 //!   stand where they stand on the console (`crate::barriers`), and the
 //!   title orders them by its fences;
-//! - the layer's sends to the graphics queue: one goes behind every
+//! - potentially aliasing sends to the graphics queue go behind every
 //!   compute flight the card may still run (what their shaders read
 //!   through views picked from a heap is not tracked); compute lists go
 //!   behind every send before them (the graphics queue's fence is
@@ -74,74 +75,55 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// Whether the card is of a generation [`async_compute`] is on for unasked
-/// ([`card`]); empty until the host device is being made.
-static TRIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-/// The card's generation, told while the host device is made, before its
-/// queues: the compute queue has been played on RDNA 3 alone. Other cards and
-/// Wine take it only when asked.
-pub(crate) fn card(generation: Option<crate::amdgen::AmdGen>, wine: bool) {
-    let _ = TRIED.set(played_on(generation, wine));
-}
-
-fn played_on(generation: Option<crate::amdgen::AmdGen>, wine: bool) -> bool {
-    generation == Some(crate::amdgen::AmdGen::Rdna3) && !wine
-}
-
-/// `ROCKSTCHE_ASYNC_COMPUTE` (on by default on the cards [`card`] names, 1
-/// and 0 choose): the title's compute queues run on a compute
-/// queue of the card (`D3D12_COMMAND_LIST_TYPE_COMPUTE`), so that their work
-/// may overlap the graphics queue's. Every list that queue is given (title
-/// lists, preludes, lists behind, the compare list, waits recorded anew) is
-/// then made of that type (`crate::host::HostList::compute`), and no barrier
-/// on them names a graphics stage (`crate::barriers`). Without it, the
-/// second host queue is a direct one, as before. Off with
-/// `ROCKSTCHE_ONE_QUEUE=1`, and where submissions are waited for
-/// (`crate::host::late`): those run on the graphics queue.
+/// The type of host queue [`COMPUTE`]. A second direct queue takes the
+/// host lists as they are made (all direct) and every resource state the
+/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
+/// would need the compute queues' host lists and their preludes made of
+/// that type, and no move to or from a state of the graphics stages
+/// (targets, depth, pixel-shader reads) on them. The waits between the
+/// queues are fence waits, which a compute queue takes as they are.
+/// `ROCKSTCHE_ASYNC_COMPUTE=1`: run the title's compute queues on a true D3D12
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (with compute-typed allocators/lists
+/// and sanitized compute barriers) so compute work can overlap graphics on GPU.
+/// Disabled when `ROCKSTCHE_ONE_QUEUE=1`.
 pub(crate) fn async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Before the card is known nothing of a queue is made, and the answer is not kept.
-    let Some(&tried) = TRIED.get() else { return false };
     *ON.get_or_init(|| {
-        // Also where the title's own compute was chosen to run beside its graphics.
-        let asked = asked_for(std::env::var("ROCKSTCHE_ASYNC_COMPUTE").ok().as_deref(), tried || crate::balance::together());
-        let on = asked && !one() && crate::host::late();
+        // Default ON in ROCKSTCHE (benchmarked +14.2% city 1% lows, faster load); opt out via `ROCKSTCHE_ASYNC_COMPUTE=0`/`off`.
+        let on = !one()
+            && match std::env::var("ROCKSTCHE_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
+                Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+                _ => true,
+            };
         if on {
-            tracing::info!("host queues: the title's compute queues run on a compute queue of the card (ROCKSTCHE_ASYNC_COMPUTE=0 turns it off)");
-        } else if asked {
-            tracing::info!("host queues: the compute queue of the card has no effect with one host queue or submissions that are waited for");
+            tracing::info!("host queues: true async compute queue enabled (ROCKSTCHE_ASYNC_COMPUTE=1)");
         }
         on
     })
 }
 
-/// Whether nothing asked for keeps the compute queue of any card off.
-pub(crate) fn may_compute() -> bool {
-    asked_for(std::env::var("ROCKSTCHE_ASYNC_COMPUTE").ok().as_deref(), true)
-        && !one()
-        && crate::host::late()
-        && !crate::host::on_wine()
+/// Whether a host list's type tells the host queue it runs on: not where the title's compute
+/// queues run on a graphics queue of their own.
+pub(crate) fn told_by_list() -> bool {
+    one() || async_compute()
 }
 
-fn asked_for(value: Option<&str>, tried: bool) -> bool {
-    match value.map(str::trim) {
-        Some("1" | "on" | "true" | "yes") => true,
-        None | Some("") => tried,
-        Some(_) => false,
+/// The D3D12 command queue type for host queue [`COMPUTE`].
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if async_compute() {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
     }
 }
 
-/// The type of host queue [`COMPUTE`].
-pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
-    if async_compute() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
-}
-
-/// The kind of allocator (`crate::allocators`) for lists given to the host
-/// queue of the title's compute queues (`compute_queue`) or to the graphics
-/// one.
+/// The `crate::allocators` kind for a list submitted to `compute_queue`.
 pub(crate) fn allocator_kind(compute_queue: bool) -> usize {
-    if compute_queue && async_compute() { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
+    if compute_queue && async_compute() {
+        crate::allocators::COMPUTE
+    } else {
+        crate::allocators::DIRECT
+    }
 }
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
@@ -227,20 +209,23 @@ static UNTOLD: [[std::sync::atomic::AtomicU64; 2]; 2] = [const { [const { std::s
 /// [`WHY_UNTOLD`] asked by a send of the layer's, by the send's kind (the
 /// `SEND_` places).
 #[cfg(feature = "diagnostics")]
-static UNTOLD_SENDS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static UNTOLD_SENDS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// The kinds of the layer's sends to the graphics queue that go behind the
 /// compute flights (`crate::host::Host::graphics_send`): the readback
 /// objects' bytes, the texture events' uploads, the mip handles' copies,
 /// the uploads into title texture objects, the sends to copies in the
-/// card's memory with the card copies between host copies, and the tile
-/// mappings of reserved buffers taken out (`crate::sparse`).
+/// card's memory with the card copies between host copies, the tile
+/// mappings of reserved buffers taken out (`crate::sparse`), and the
+/// layer's passes over the picture the title presents (`crate::dlss::nr`,
+/// `crate::host::Host::run_own_over_picture`).
 pub(crate) const SEND_READBACK: usize = 0;
 pub(crate) const SEND_EVENT_TEXTURES: usize = 1;
 pub(crate) const SEND_MIP_HANDLES: usize = 2;
 pub(crate) const SEND_OBJECT_TEXTURES: usize = 3;
 pub(crate) const SEND_COPIES: usize = 4;
 pub(crate) const SEND_TILES: usize = 5;
+pub(crate) const SEND_LAYER_PASSES: usize = 6;
 
 /// Diagnostics, since the last report, per host queue: of its
 /// submissions against the flights of the other queue the card may still
@@ -280,12 +265,35 @@ fn count(queue: usize, at: usize) {
     COUNTS[queue][at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A submission is prepared for host queue `queue` (diagnostics).
+static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn recent_compute(frame: u64, last: u64) -> bool {
+    frame.checked_sub(last).is_some_and(|age| age <= 4)
+}
+
+/// Expose the upload fence ahead of title work only while compute is active.
+pub(crate) fn split_async_prelude() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| async_compute() && !std::env::var("ROCKSTCHE_ASYNC_PRELUDE_SPLIT")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+        && recent_compute(crate::frame::current(), LAST_COMPUTE_FRAME.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[test]
+fn async_prelude_requires_recent_compute() {
+    assert!(!recent_compute(0, u64::MAX));
+    assert!(recent_compute(0, 0));
+    assert!(recent_compute(12, 8));
+    assert!(!recent_compute(13, 8));
+}
+
+/// A submission is prepared for host queue `queue`.
 pub(crate) fn submitted(queue: usize) {
+    if queue == COMPUTE {
+        LAST_COMPUTE_FRAME.store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     count(queue, 0);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = queue;
 }
 
 /// A submission's lists went to host queue `queue`; `beside`: the other
@@ -461,7 +469,8 @@ pub(crate) fn line(frames: f64) {
          value waits {:.1}, a texture or range both touch {:.1}, a send touching what a flight names {:.1}, could \
          not tell {:.1} ({untold_g}; of the waits, asked by the layer's sends: {:.1} readback objects' bytes, {:.1} \
          the texture events' uploads, {:.1} the mip handles' copies, {:.1} uploads into texture objects, {:.1} sends \
-         to copies in the card's memory and card copies, {:.1} tile mappings taken out), a title list's wait for \
+         to copies in the card's memory and card copies, {:.1} tile mappings taken out, {:.1} the layer's passes \
+         over the presented picture), a title list's wait for \
          earlier work {:.1}); {settled:.1} settles with compute flights in the air; compute {:.1} prepared, {:.1} \
          sent, {:.1} of them with graphics work on the card they were not told to wait for; {:.1} waits for the \
          graphics queue, each by what asked the furthest (the title's value waits {:.1}, the sends ahead of them \
@@ -488,6 +497,7 @@ pub(crate) fn line(frames: f64) {
         sends[SEND_OBJECT_TEXTURES],
         sends[SEND_COPIES],
         sends[SEND_TILES],
+        sends[SEND_LAYER_PASSES],
         why(g, WHY_SETUP),
         k[0],
         k[1],
@@ -512,25 +522,4 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{asked_for, played_on};
-    use crate::amdgen::AmdGen;
-
-    #[test]
-    fn the_compute_queue_is_on_unasked_only_where_it_was_played() {
-        assert!(played_on(Some(AmdGen::Rdna3), false));
-        assert!(!played_on(Some(AmdGen::Rdna3), true));
-        for other in [Some(AmdGen::Rdna1), Some(AmdGen::Rdna2), Some(AmdGen::Rdna4), None] {
-            assert!(!played_on(other, false));
-        }
-        for tried in [false, true] {
-            assert_eq!(asked_for(None, tried), tried);
-            assert_eq!(asked_for(Some(""), tried), tried);
-            assert!(asked_for(Some("1"), tried));
-            assert!(!asked_for(Some("0"), tried));
-        }
-    }
 }

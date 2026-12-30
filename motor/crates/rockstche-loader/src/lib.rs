@@ -21,17 +21,23 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+pub mod callhook;
 mod console_insn;
 mod crash;
+mod frame_batch_take;
+mod parachute_guard;
+mod kind_lookup_guard;
+mod script_guard;
+mod script_report;
+mod empty_object;
 mod detour;
+pub mod vehicle_notch;
 mod hooks;
 pub mod prepare;
 mod after;
-pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
-mod scriptguard;
 mod stacks;
 mod threads;
 mod thunks;
@@ -39,19 +45,24 @@ mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
 mod windows;
-pub mod zeroloops;
 
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    card_wait_from, locate, log_crash, log_crashes_to, note_title_output, print_crash, report_crashes, report_unhandled,
+    report_unhandled_crashes, save_crash, PsoContext, PsoPhase, PsoKind, PsoStage, with_pso_context,
 };
+pub use frame_batch_take::enable_frame_batch_take;
+pub use parachute_guard::{enable_parachute_guard, enable_script_list_guard};
+pub use kind_lookup_guard::enable_kind_lookup_guard;
+pub use script_guard::{enable_script_guard, script_guard_notice};
+pub use script_report::report_script_faults;
 pub use after::call_after;
-pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
+pub use detour::{DetourError, call_site, call_stub, detour, jump_site, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
-pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
+pub use hooks::watchdog_heartbeat;
 pub use resolve::{ImportResolver, Provenance, Resolution};
-pub use stacks::{dump_stacks, dump_stacks_on_schedule, profile_on_schedule, say_list_stacks};
+pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
 pub use tls::title_tls_index;

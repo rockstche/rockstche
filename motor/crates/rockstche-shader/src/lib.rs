@@ -17,12 +17,34 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+pub mod wide_tiles;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
+
+// Adapted from another port of the same code, GPL-3 (see ORIGENS.md).
+/// Pipeline workers catch translation panics and reuse the thread. Restore
+/// each temporary mode on unwind too, before another shader can inherit it.
+fn with_translation_setting<T: Copy + 'static, R>(
+    key: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    value: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore<'a, T: Copy>(&'a std::cell::Cell<T>, T);
+    impl<T: Copy> Drop for Restore<'_, T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    key.with(|cell| {
+        let _restore = Restore(cell, cell.replace(value));
+        f()
+    })
+}
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {
@@ -38,142 +60,207 @@ pub enum ShaderError {
 }
 
 /// The translator's own sources, by which translations kept on disk tell
-/// whether this translator made them (`rockstche-gpu` `shader_cache`): the
-/// BLAKE3 (hex) of every source file of the crate but the data files of
-/// the rules by hash (`emit/by_hash/*.rs` and `emit/sites/table.rs`, the
-/// tables read by the code of `emit::by_hash` and `emit::sites`: each
-/// translation is kept by what of them applies to its program instead,
-/// [`emit::rules_for`]), each as its tokens without comments, doc comments
-/// and `#[cfg(test)]` items (`build.rs`, `src_hash.rs`). A rebuild that
-/// changed no token of the code keeps them (the fork rockstche-amd, 4436f8f1);
-/// a change to comments, documentation or tests alone does too.
-pub const SOURCES: &str = env!("ROCKSTCHE_SHADER_SOURCES");
-
-/// How many files [`SOURCES`] is the digest of.
-pub const SOURCE_FILES: &str = env!("ROCKSTCHE_SHADER_SOURCE_FILES");
-
-/// The switches the translation of a shader reads (`ROCKSTCHE_...`): part of
-/// what a kept translation was made with.
-/// `ROCKSTCHE_F16_NATIVE` (on by default; `0`/`off` off): the console's 16-bit float
-/// results narrowed by a shorter sequence that gives the same bits as the emulation
-/// (taken from another port of the same code, GPL-3). In [`SWITCHES`], so the cache keys on it.
-pub fn f16_native() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !matches!(std::env::var("ROCKSTCHE_F16_NATIVE").as_deref(), Ok("0" | "off" | "false")))
+/// whether this translator made them (`rockstche-gpu` `shader_cache`): a
+/// rebuild that changed no file here keeps them (the fork rockstche-amd,
+/// 4436f8f1). Every source file of the crate but the data files of the
+/// rules by hash (`emit/by_hash/*.rs` and `emit/sites/table.rs`, the
+/// tables read by the code of `emit::by_hash` and `emit::sites`): each
+/// translation is kept by what of them applies to its program instead
+/// ([`emit::rules_for`]).
+pub fn sources() -> &'static [&'static str] {
+    &[
+        include_str!("bvh.rs"),
+        include_str!("dxbc.rs"),
+        include_str!("dxil.rs"),
+        include_str!("emit/abi.rs"),
+        include_str!("emit/alike.rs"),
+        include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/loops.rs"),
+        include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/amd_branches.rs"),
+        include_str!("emit/bitcode/opt/guarded.rs"),
+        include_str!("emit/bitcode/opt/values.rs"),
+        include_str!("emit/bitcode/opt/values/audit.rs"),
+        // A single-wave compute group with a divergent loop barrier can need
+        // lane pairs even without an entry in the rules by hash.
+        include_str!("emit/bitcode/pairs.rs"),
+        include_str!("emit/by_hash.rs"),
+        include_str!("emit/container.rs"),
+        include_str!("emit/counted.rs"),
+        include_str!("emit/f16native.rs"),
+        include_str!("emit/halves.rs"),
+        include_str!("emit/host.rs"),
+        include_str!("emit/interphigh.rs"),
+        include_str!("emit/intersect.rs"),
+        include_str!("emit/key.rs"),
+        include_str!("emit/lower.rs"),
+        include_str!("emit/made.rs"),
+        include_str!("emit/meshcounts.rs"),
+        include_str!("emit/meshexact.rs"),
+        include_str!("emit/mod.rs"),
+        include_str!("emit/own_bits.rs"),
+        include_str!("emit/postfx.rs"),
+        include_str!("emit/rect.rs"),
+        include_str!("emit/rayquery.rs"),
+        include_str!("emit/sampler.rs"),
+        include_str!("emit/shader.rs"),
+        include_str!("emit/shader/nonuniform.rs"),
+        include_str!("emit/sites.rs"),
+        include_str!("emit/threading.rs"),
+        include_str!("emit/validator.rs"),
+        include_str!("emit/wave.rs"),
+        include_str!("gfx10/fields.rs"),
+        include_str!("gfx10/mod.rs"),
+        include_str!("gfx10/opcodes.rs"),
+        include_str!("gfx10/sp3.rs"),
+        include_str!("io.rs"),
+        include_str!("ir.rs"),
+        include_str!("lib.rs"),
+        include_str!("native.rs"),
+        include_str!("resource.rs"),
+        include_str!("spill.rs"),
+        include_str!("structure.rs"),
+        include_str!("wide_tiles.rs"),
+    ]
 }
 
+/// The switches the translation of a shader reads (`ROCKSTCHE_...`): part of
+/// what a kept translation was made with. The screen effect options
+/// (`ROCKSTCHE_DEPTH_OF_FIELD`, `ROCKSTCHE_VIGNETTE`, `ROCKSTCHE_DARK_EDGES` and their `F10`
+/// rows) are not among them: the translator reads none of them, `rockstche-gpu`'s
+/// `shader_cache` takes them from the settings and keys only the programs they change
+/// ([`emit::with_postfx_strips`]). Both caches include the effective
+/// [`emit::shader_opt`] mask directly, so `ROCKSTCHE_AMD_FAST_FP` changes their
+/// keys through the raw override as well as the effective mask.
 pub const SWITCHES: &[&str] = &[
-    "ROCKSTCHE_INTERP_HIGH_HALF",
+    "ROCKSTCHE_ABI_WIDE_LOADS",
+    "ROCKSTCHE_ADA_FEEDBACK",
+    "ROCKSTCHE_BINDLESS_WIDE",
+    "ROCKSTCHE_BOUNDED_ROOT_BYTES",
+    "ROCKSTCHE_BUNDLE_TABLE_SRVS",
     "ROCKSTCHE_BVH_FENCES",
-    "ROCKSTCHE_COHERENT_VIEWS",
-    "ROCKSTCHE_COMPUTE_WAVE32",
     "ROCKSTCHE_CLASSIFIER_UINT",
-    "ROCKSTCHE_JOIN_EDGES",
-    "ROCKSTCHE_LOOP_EXIT",
-    "ROCKSTCHE_LOOP_FOLD",
-    "ROCKSTCHE_DEFER_DISCARDS",
+    "ROCKSTCHE_COHERENT_VIEWS",
+    "ROCKSTCHE_EARLY_DEPTH_RECOVER",
+    "ROCKSTCHE_EXACT_VIEW_ID",
+    "ROCKSTCHE_EXEC_CLEANUP",
+    "ROCKSTCHE_EXEC_EDGES",
     "ROCKSTCHE_F16_NATIVE",
+    "ROCKSTCHE_FORWARD_RAW_LANES",
+    "ROCKSTCHE_GFX_REG_OPT",
+    "ROCKSTCHE_HALF_INDEX",
     "ROCKSTCHE_HEAP_FIRST_LANE",
     "ROCKSTCHE_HEAP_NONUNIFORM",
-    "ROCKSTCHE_HOST_WAVE",
+    "ROCKSTCHE_INPUT_CASTS",
+    "ROCKSTCHE_INTERP_HIGH_HALF",
+    "ROCKSTCHE_JOINED_TABLES",
+    "ROCKSTCHE_JOIN_EDGES",
+    "ROCKSTCHE_LIGHTING_GATES",
+    "ROCKSTCHE_LOCAL_INPUTS",
+    "ROCKSTCHE_LOCAL_LANE_READS",
+    "ROCKSTCHE_LOOP_EXIT",
+    "ROCKSTCHE_LOOP_LIGHTING_GATES",
     "ROCKSTCHE_LOOP_REPORT",
-    "ROCKSTCHE_LOOP_TAILS",
-    "ROCKSTCHE_MESH_COUNTS",
+    "ROCKSTCHE_LOOP_SHAPE",
+    "ROCKSTCHE_LOOP_SHAPE_DEMOTE",
+    "ROCKSTCHE_LOOP_SHAPE_OFF",
+    "ROCKSTCHE_MATERIAL_READS",
     "ROCKSTCHE_MESH_EDGE_FLAGS",
+    "ROCKSTCHE_MESH_EXACT",
+    "ROCKSTCHE_MESH_THREAD_BOUNDS",
+    "ROCKSTCHE_NEXTGEN_CODEGEN",
+    "ROCKSTCHE_NO_LIVE_QUADS",
+    "ROCKSTCHE_PACKED_SHIFTS",
+    "ROCKSTCHE_PAIRED_SHADOWS",
+    "ROCKSTCHE_PINGPONG_EXCHANGE",
+    "ROCKSTCHE_PIXEL_WAVE_SKIP",
+    "ROCKSTCHE_PLAIN_INTS",
+    "ROCKSTCHE_PROMOTED_CBV_SHIFT",
+    "ROCKSTCHE_PROMOTE_BINDINGS",
+    "ROCKSTCHE_PROMOTE_CBVS",
+    "ROCKSTCHE_PROMOTE_SAMPLERS",
+    "ROCKSTCHE_PROMOTE_SRVS",
+    "ROCKSTCHE_PROMOTE_TABLE_SRVS",
+    "ROCKSTCHE_PROMOTE_TABLE_UAVS",
+    "ROCKSTCHE_REMATERIALIZE",
+    "ROCKSTCHE_ROOT_BUDGET_GUARD",
+    "ROCKSTCHE_SCHED_LOADS",
     "ROCKSTCHE_SHADER_LOOP_LIMIT",
     "ROCKSTCHE_SHADER_OPT",
+    "ROCKSTCHE_SHADOW_CS_RELIEF",
+    "ROCKSTCHE_STAGE_WEIGHTS",
+    "ROCKSTCHE_UNIFIED_ABI_PLANNER",
     "ROCKSTCHE_UNIFORM_FIRST_LANE",
+    "ROCKSTCHE_WAVE32_INTRINSICS",
+    "ROCKSTCHE_WAVE_FAST_SKIP",
+    "ROCKSTCHE_WAVE_UNIFORM_OPT",
 ];
 
-#[cfg(test)]
-#[path = "../src_hash.rs"]
-mod src_hash;
+/// Keep the paired-code allocator fallback and the three paired shadow routes
+/// independently reversible via `ROCKSTCHE_PAIRED_SHADOWS=0` (adapted from
+/// @frizzynero / nerofrizzy/Whiskey v0.1.1).
+pub(crate) fn paired_shadows() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("ROCKSTCHE_PAIRED_SHADOWS")
+            .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+    })
+}
 
 #[cfg(test)]
-mod src_hash_tests {
-    use super::src_hash::{canonical, digest};
+mod sources_completeness_tests {
+    use std::path::{Path, PathBuf};
 
-    /// The files build.rs keys on, in its order: sorted in each folder,
-    /// folders where they sort, without the rules' data files.
-    fn keyed(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        let mut entries: Vec<_> = std::fs::read_dir(root.join(dir)).unwrap().map(|e| e.unwrap().path()).collect();
+    fn collect_rs(dir: &Path, root: &Path, out: &mut Vec<String>) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
         entries.sort();
         for path in entries {
-            let rel = path.strip_prefix(root).unwrap().to_path_buf();
-            let name = rel.to_string_lossy().replace('\\', "/");
             if path.is_dir() {
-                if name != "src/emit/by_hash" {
-                    keyed(root, &rel, out);
-                }
-            } else if name.ends_with(".rs") && name != "src/emit/sites/table.rs" {
+                collect_rs(&path, root, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 out.push(rel);
             }
         }
     }
 
     #[test]
-    fn the_key_is_the_digest_of_the_sources_as_they_are() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    fn sources_includes_emit_abi_and_every_non_table_translator_file() {
+        let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
-        keyed(root, std::path::Path::new("src"), &mut files);
-        assert!(files.iter().any(|f| f.ends_with("emit/lower.rs")));
-        assert!(!files.iter().any(|f| f.to_string_lossy().replace('\\', "/").contains("emit/by_hash/")));
-        assert_eq!(digest(root, &files).unwrap(), super::SOURCES);
-    }
-
-    const CODE: &str = "pub fn f(a: u32) -> u32 {\n    a + 1\n}\n";
-
-    #[test]
-    fn comments_doc_comments_and_layout_do_not_count() {
-        let commented = "//! The module.\n\n/// Adds one.\npub fn f(a: u32) -> u32 { // here\n    /* the sum */ a\n        + 1\n}\n";
-        assert_eq!(canonical(commented).unwrap(), canonical(CODE).unwrap());
-    }
-
-    #[test]
-    fn test_only_items_do_not_count() {
-        let tested = format!(
-            "{CODE}#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{ assert_eq!(super::f(1), 2); }}\n}}\n\
-             #[cfg(test)]\nconst N: usize = 3;\nstruct S;\nimpl S {{\n    #[cfg(test)]\n    fn only_in_tests() {{}}\n}}\n"
+        collect_rs(&src_root, &src_root, &mut files);
+        let listed = super::sources();
+        // Explicitly verify the new promoted-ABI planner is hashed into shader cache keys.
+        let abi_src = std::fs::read_to_string(src_root.join("emit/abi.rs")).unwrap();
+        assert!(
+            listed.iter().any(|&s| s == abi_src),
+            "rockstche_shader::sources() must include emit/abi.rs"
         );
-        let plain = format!("{CODE}struct S;\nimpl S {{}}\n");
-        assert_eq!(canonical(&tested).unwrap(), canonical(&plain).unwrap());
-    }
-
-    #[test]
-    fn code_counts() {
-        let base = canonical(CODE).unwrap();
-        assert_ne!(canonical("pub fn f(a: u32) -> u32 {\n    a + 2\n}\n").unwrap(), base);
-        assert_ne!(canonical("pub fn f(a: u32) -> u32 {\n    a - 1\n}\n").unwrap(), base);
-        assert_ne!(canonical("pub fn g(a: u32) -> u32 {\n    a + 1\n}\n").unwrap(), base);
-        assert_ne!(canonical("fn h(a: &mut u32) { *a += 1; }").unwrap(), canonical("fn h(a: &mut u32) { *a -= 1; }").unwrap());
-        // A string's contents count, a doc comment's do not.
-        assert_ne!(canonical("const S: &str = \"a\";").unwrap(), canonical("const S: &str = \"b\";").unwrap());
-        assert_eq!(canonical("/// a\nconst S: u8 = 1;").unwrap(), canonical("/// b\nconst S: u8 = 1;").unwrap());
-    }
-
-    #[test]
-    fn other_conditions_than_test_count() {
-        let plain = canonical("fn f() {}\n").unwrap();
-        assert_ne!(canonical("fn f() {}\n#[cfg(not(test))]\nfn g() {}\n").unwrap(), plain);
-        assert_ne!(canonical("fn f() {}\n#[cfg(all(test, windows))]\nfn g() {}\n").unwrap(), plain);
-        assert_ne!(canonical("fn f() {}\n#[cfg_attr(test, allow(dead_code))]\nfn g() {}\n").unwrap(), plain);
-    }
-
-    /// Every file the key is made of parses (one that did not would go in
-    /// as its text, `digest`, and a comment in it would count). The rules'
-    /// data files are expressions `include!`d where they are read, not files.
-    #[test]
-    fn every_keyed_file_parses() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut files = Vec::new();
-        keyed(root, std::path::Path::new("src"), &mut files);
-        for file in &files {
-            let text = std::fs::read_to_string(root.join(file)).unwrap();
-            assert!(canonical(&text).is_ok(), "{} does not parse", file.display());
+        for rel in files {
+            // Excluded per sources() contract: per-hash rule tables and test-only files.
+            if rel.starts_with("emit/by_hash/")
+                || rel == "emit/sites/table.rs"
+                || rel.ends_with("_tests.rs")
+                // rr-raw:begin
+                || rel.ends_with("/rr_raw.rs")
+                // rr-raw:end
+                || rel.ends_with("/tests.rs")
+            {
+                continue;
+            }
+            let content = std::fs::read_to_string(src_root.join(&rel)).unwrap();
+            assert!(
+                listed.iter().any(|&s| s == content),
+                "rockstche_shader::sources() is missing {rel}"
+            );
         }
-        assert!(files.len() > 30, "{} files", files.len());
-        assert_eq!(super::SOURCES.len(), 64);
-        assert_eq!(super::SOURCE_FILES.parse::<usize>().unwrap(), files.len());
     }
 }
-

@@ -133,7 +133,6 @@ pub(super) fn scan(hash: u64, stage: HwStage, p: &Program) {
 }
 
 /// The tally as one line (`None` with the switch off).
-#[allow(dead_code)]
 pub fn summary() -> Option<String> {
     let mode = interp_high_half();
     if mode == InterpHigh::Off {

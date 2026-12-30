@@ -15,9 +15,6 @@ use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-#[path = "../chimasup/rede.rs"]
-pub(crate) mod upscaler;
-
 pub(crate) type R<T> = Result<T, String>;
 
 fn e<T>(r: windows::core::Result<T>, ctx: &str) -> R<T> {
